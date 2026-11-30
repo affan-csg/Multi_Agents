@@ -22,9 +22,9 @@ from rich.console import Console
 from rich.table import Table
 
 from . import (contacts as contacts_mod, db, discover as discover_mod, export,
-               pipeline, qualify as qualify_mod)
+               pipeline, qualify as qualify_mod, re_research as re_research_mod)
 from .config import load_config
-from .discovery import DiscoveryError
+from .discovery import DiscoveryError, research as research_mod
 from .models import provenance_value
 
 app = typer.Typer(add_completion=False, help="CSG Research/ICP Agent")
@@ -571,6 +571,91 @@ def contacts(
         for domain, detail in stats["error_details"].items():
             console.print(f"  [red]{domain}[/red]: {detail}")
     conn.close()
+
+
+@app.command("re-research")
+def re_research_cmd(
+    limit: Optional[int] = typer.Option(None, "--limit", "-n", help="Maximum companies to plan."),
+    max_calls: int = typer.Option(re_research_mod.DEFAULT_MAX_CALLS, "--max-calls",
+                                  help="Total Gemini call budget for the plan."),
+    min_age_hours: float = typer.Option(re_research_mod.DEFAULT_MIN_AGE_HOURS, "--min-age-hours",
+                                        help="Skip companies researched more recently than this."),
+    force: bool = typer.Option(False, "--force", help="Plan companies even if recently researched."),
+    execute: bool = typer.Option(False, "--execute",
+                                 help="Actually run the plan (default is a read-only dry run)."),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Skip the confirmation prompt when executing."),
+    as_json: bool = typer.Option(False, "--json", help="Print the plan/result as JSON."),
+) -> None:
+    """Plan (and optionally run) targeted re-research for stale or incomplete companies.
+
+    Dry run by default: it reads stored research state only and prints what it
+    would do. No provider call is made unless --execute is passed and the plan
+    is confirmed.
+    """
+    conn = db.connect()
+    try:
+        companies = db.all_companies(conn)
+        built = re_research_mod.plan(
+            companies, limit=limit, max_calls=max_calls,
+            min_age_hours=min_age_hours, force=force,
+        )
+        if as_json:
+            # Exactly one JSON document on stdout, so scripts can pipe it
+            # straight into a JSON parser; the human banner is text-mode only.
+            typer.echo(json.dumps(built.as_dict()))
+        else:
+            console.print(
+                f"[bold]re-research plan[/bold]  eligible={len(built.candidates)}  "
+                f"estimated_calls={built.estimated_calls}  budget={built.max_calls}"
+            )
+            for candidate in built.candidates:
+                reasons = "; ".join(
+                    re_research_mod.REASON_LABELS.get(reason, reason)
+                    for reason in candidate.reasons
+                )
+                console.print(
+                    f"  [cyan]{candidate.domain}[/cyan]  {candidate.estimated_calls} call(s)  {reasons}"
+                )
+            if built.skipped:
+                console.print(f"  [dim]{len(built.skipped)} skipped (use --json for details)[/dim]")
+
+        if not execute:
+            if not as_json:
+                console.print(
+                    "[dim]dry run: no provider calls made. Pass --execute to run the plan.[/dim]"
+                )
+            return
+
+        def confirm(text: str) -> bool:
+            if yes:
+                return True
+            return typer.confirm(text + chr(10) + "Proceed?", default=False)
+
+        def enrich(company):
+            return asyncio.run(research_mod.enrich_company_firmographics(company))
+
+        report = re_research_mod.execute(
+            built, execute=True, confirm=confirm,
+            load=lambda domain: db.get_company(conn, domain),
+            save=lambda company: db.upsert_company(conn, company),
+            enrich=enrich,
+        )
+        if as_json:
+            typer.echo(json.dumps(report))
+        elif not report.get("executed"):
+            console.print(f"[yellow]not executed[/yellow]: {report.get('stopped')}")
+        else:
+            totals = report.get("totals", {})
+            console.print(
+                f"[green]enriched[/green] {totals.get('enriched', 0)}  "
+                f"[yellow]failed[/yellow] {totals.get('failed', 0)}  "
+                f"calls {totals.get('calls', 0)}"
+            )
+            for result in report["results"]:
+                detail = f" ({result['failure_reason']})" if result.get("failure_reason") else ""
+                console.print(f"  {result['domain']}: {result['outcome']}{detail}")
+    finally:
+        conn.close()
 
 
 if __name__ == "__main__":

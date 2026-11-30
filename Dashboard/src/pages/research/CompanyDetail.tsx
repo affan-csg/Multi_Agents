@@ -2,6 +2,8 @@ import { researchApi, type CompanyDetail as Detail, type ProvenanceValue } from 
 import { useCachedFetch } from "../../hooks/useCachedFetch";
 import { AtsBadge, Avatar, CompanyDetailSkeleton, EmptyState, Icon, relativeTime } from "../../components/ui";
 import { ResearchAssessmentPanel } from "../../components/ResearchAssessment";
+import { ResearchDossierPanel } from "../../components/ResearchDossier";
+import { companyTypeLabel } from "./companyType";
 
 function provenanceTitle(p: ProvenanceValue<unknown>): string {
   const method = p.method ?? "unknown";
@@ -161,7 +163,7 @@ export function CompanyDetail({ runId, domain, busy, onBack, onQualify, onContac
               )}
               {company.company_type && identityValue(company.company_type) && (
                 <span className="meta-chip" title={provenanceTitle(company.company_type)}>
-                  {identityValue(company.company_type)}
+                  {companyTypeLabel(identityValue(company.company_type))}
                 </span>
               )}
               {company.business_category && identityValue(company.business_category) && (
@@ -202,6 +204,8 @@ export function CompanyDetail({ runId, domain, busy, onBack, onQualify, onContac
         outcomes={company.research_outcomes}
         researchEvidence={company.research_evidence}
       />
+
+      <ResearchDossierPanel runId={runId} domain={domain} />
 
       <div className="detail-grid">
         <div className="card">

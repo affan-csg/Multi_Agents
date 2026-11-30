@@ -28,6 +28,7 @@ from .ats import normalize_domain
 from .config import load_config, update_icp_basics
 from .discovery import DiscoveryError
 from .discovery.research import present_discover_result, present_stored_enrichment_summary
+from .dossier import build_dossier, dossier_summary
 from . import jobs
 from .diagnostics import log_event
 from .gemini_queue import GeminiQuotaBlocked, GeminiRetryLater, resume_global_quota, scheduler_status
@@ -748,8 +749,12 @@ def company_detail(run_id: str, domain: str) -> dict[str, Any]:
         company_payload["research_outcomes"] = present_stored_enrichment_summary(
             company_payload.get("research_outcomes") or {},
         )
+        # The dossier is assembled from the same stored research the payload
+        # already carries; the detail response only needs its compact summary.
+        dossier = build_dossier(company, postings=postings)
         return {
             "company": company_payload,
+            "research_dossier": dossier_summary(dossier),
             "score": scores[0] if scores else None,
             "postings": [p.model_dump(mode="json") for p in postings],
             "qualification": qual,
@@ -767,6 +772,33 @@ def company_detail(run_id: str, domain: str) -> dict[str, Any]:
             # required for outreach readiness, LinkedIn is a bonus signal.
             **Prospect.compute_outreach_flags(people),
         }
+    finally:
+        conn.close()
+
+
+@app.get("/runs/{run_id}/companies/{domain}/dossier")
+def company_research_dossier(run_id: str, domain: str) -> dict[str, Any]:
+    """The Company Research Dossier, assembled from already-stored research.
+
+    Read-only and additive: it adds no research, calls no provider and does not
+    touch the company record. ``run_id == 'all'`` resolves the run the same way
+    the company-detail route does, so the Dashboard can use either.
+    """
+    conn = db.connect()
+    try:
+        company = db.get_company(conn, domain)
+        if not company:
+            raise HTTPException(404, f"{domain} not found")
+        if run_id == "all":
+            matches = [r for r in db.latest_scores_per_domain(conn) if r["domain"] == domain]
+            effective_run_id = matches[0]["run_id"] if matches else None
+        else:
+            effective_run_id = run_id
+        if effective_run_id:
+            postings = db.get_validated_postings(conn, domain, run_id=effective_run_id)
+        else:
+            postings = db.get_validated_postings(conn, domain)
+        return build_dossier(company, postings=postings)
     finally:
         conn.close()
 

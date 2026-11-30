@@ -27,6 +27,7 @@ from dotenv import load_dotenv
 from .config import PROJECT_ROOT
 from .diagnostics import log_event
 from .models import Company, JobPosting, ScoreResult
+from .normalization import normalize_company_type_row
 from .posting_validation import is_current_validated_posting
 from .research_assessment import CompanyResearchAssessment
 
@@ -364,15 +365,36 @@ def get_company(conn: SupabaseConn, domain: str) -> Optional[Company]:
     return _row_to_company(rows[0]) if rows else None
 
 
+COMPANY_PAGE_SIZE = 1000
+
+
 def all_companies(conn: SupabaseConn) -> list[Company]:
-    rows = conn.select("companies", order="domain.asc")
+    """Every company, paged past PostgREST's server-side row cap.
+
+    A single unpaged select is silently truncated at the project's
+    ``db-max-rows`` (1000 by default), which would hide most of the table from
+    the bulk re-research planner.
+    """
+    rows: list[dict[str, Any]] = []
+    while True:
+        batch = conn.select(
+            "companies", order="domain.asc",
+            limit=COMPANY_PAGE_SIZE, offset=len(rows),
+        )
+        rows.extend(batch)
+        if len(batch) < COMPANY_PAGE_SIZE:
+            break
     return [_row_to_company(r) for r in rows]
 
 
 def _row_to_company(row: dict[str, Any]) -> Company:
     return Company(
         domain=row["domain"], name=row.get("name"), website=row.get("website"),
-        headquarters=row.get("headquarters"), company_type=row.get("company_type"),
+        headquarters=row.get("headquarters"),
+        # Rows written before write-time canonicalization still hold raw
+        # wordings ("small business"); normalize on read so they classify
+        # without a data migration.
+        company_type=normalize_company_type_row(row.get("company_type")),
         business_category=row.get("business_category"),
         employee_count=row.get("employee_count"),
         revenue=row.get("revenue"), funding=row.get("funding"),
@@ -482,7 +504,16 @@ def upsert_postings(conn: SupabaseConn, postings: Iterable[JobPosting]) -> int:
             "employment_type": p.employment_type, "url": p.url,
             "posted_at": _iso(p.posted_at) or (prior["posted_at"] if prior else None),
             "first_seen": prior["first_seen"] if prior else now, "last_seen": now,
-            "description": p.description, "raw_json": p.raw,
+            "description": p.description,
+            # practice_areas rides inside raw_json (no schema change); the
+            # single practice_area column stays the primary label.
+            "raw_json": {
+                **(p.raw or {}),
+                "practice_areas": (
+                    p.practice_areas
+                    or list((p.raw or {}).get("practice_areas") or [])
+                ),
+            },
             "delivery_fit": p.delivery_fit, "practice_area": p.practice_area,
             "source": p.source,
         })
@@ -493,6 +524,8 @@ def upsert_postings(conn: SupabaseConn, postings: Iterable[JobPosting]) -> int:
 
 def _row_to_posting(r: dict[str, Any]) -> JobPosting:
     source = r.get("source") or "ats"
+    raw = r.get("raw_json") or r.get("raw") or {}
+    practice_areas = raw.get("practice_areas") if isinstance(raw, dict) else None
     # The DB's ats_provider column holds a source sentinel ("careers_page" /
     # "web_search") for non-ATS postings (see upsert_postings) -- translate
     # that back to a real AtsProvider|None on the model.
@@ -503,8 +536,9 @@ def _row_to_posting(r: dict[str, Any]) -> JobPosting:
         employment_type=r.get("employment_type"), url=r.get("url"),
         posted_at=_parse(r.get("posted_at")), first_seen=_parse(r.get("first_seen")),
         description=r.get("description") or "",
-        raw=r.get("raw_json") or r.get("raw") or {},
+        raw=raw,
         delivery_fit=r.get("delivery_fit"), practice_area=r.get("practice_area"),
+        practice_areas=[k for k in (practice_areas or []) if isinstance(k, str)],
     )
 
 

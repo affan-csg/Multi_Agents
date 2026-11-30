@@ -268,7 +268,12 @@ def test_response_size_and_content_type_limits(monkeypatch):
 
     large, image = asyncio.run(run())
 
-    assert large.error == "too_large"
+    # A body over the cap is kept as a bounded prefix: large real-world sites
+    # are not unreachable pages, and only the tail is lost.
+    assert large.error == ""
+    assert large.status == 200
+    assert large.truncated is True
+    assert len(large.body) <= 1000
     assert image.error == "invalid_content_type"
 
 

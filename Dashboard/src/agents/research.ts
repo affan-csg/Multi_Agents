@@ -271,6 +271,98 @@ export interface CompanyResearchAssessment extends CompanyResearchAssessmentSumm
   evidence: CompanyEvidence[];
 }
 
+export interface ResearchDossierSource {
+  url: string;
+  title?: string | null;
+  source_tier?: number | null;
+  source_tier_label?: string | null;
+  count?: number;
+}
+
+export interface ResearchDossierEntry {
+  field: string;
+  label: string;
+  section: string;
+  status: string;
+  status_label?: string;
+  tone?: string;
+  value?: unknown;
+  display?: string | null;
+  reason?: string | null;
+  source_url?: string | null;
+  excerpt?: string | null;
+  source_tier?: number | null;
+  source_tier_label?: string | null;
+  confidence?: string | null;
+  retrieved_at?: string | null;
+  evidence_count?: number;
+  claims?: unknown[];
+  conflicts?: unknown[];
+  superseded?: unknown[];
+  conflict?: boolean;
+  people?: unknown[];
+  [key: string]: unknown;
+}
+
+export interface ResearchDossierSection {
+  id: string;
+  title: string;
+  subtitle?: string;
+  entries: ResearchDossierEntry[];
+  coverage?: {
+    considered: number; verified: number; carried: number; rejected: number;
+    unavailable: number; not_applicable: number; conflicting: number;
+  };
+}
+
+export interface ResearchDossierConflict {
+  field: string;
+  label?: string;
+  current?: unknown;
+  candidates?: unknown[];
+  [key: string]: unknown;
+}
+
+export interface ResearchDossier {
+  domain: string;
+  name: string | null;
+  version: string;
+  generated_at: string;
+  sections: ResearchDossierSection[];
+  completeness: {
+    summary_status?: string | null;
+    core_counts?: Record<string, number> | null;
+    depth_counts?: Record<string, number> | null;
+    verified_fields?: Record<string, string>;
+    carried_fields?: Record<string, string>;
+    hint_fields?: Record<string, string>;
+    coverage?: ResearchDossierSection["coverage"];
+    request_version?: string | null;
+    research_stages?: string[];
+    stage_failures?: Record<string, string>;
+  };
+  quality: {
+    groups?: Record<string, unknown[]>;
+    conflicts?: unknown[];
+    reconciliation?: Record<string, number>;
+    evidence_items?: number;
+    site_status?: string | null;
+  };
+  sources: ResearchDossierSource[];
+  conflicts: ResearchDossierConflict[];
+  limitations: string[];
+  counts: { sections: number; facts: number; verified: number; conflicting: number; sources: number };
+}
+
+export interface ResearchDossierSummary {
+  version?: string;
+  generated_at?: string;
+  counts?: ResearchDossier["counts"];
+  coverage?: ResearchDossierSection["coverage"];
+  conflicts?: number;
+  limitations?: string[];
+}
+
 export interface CompanyDetail {
   company: {
     domain: string;
@@ -388,6 +480,7 @@ export interface CompanyDetail {
   outreach_ready?: boolean;
   has_linkedin_contact?: boolean;
   research_assessment?: CompanyResearchAssessment | null;
+  research_dossier?: ResearchDossierSummary | null;
 }
 
 export interface CompanyFilter {
@@ -584,6 +677,9 @@ export const researchApi = {
 
   companyDetail: (runId: string, domain: string) =>
     req<CompanyDetail>(`/runs/${runId}/companies/${domain}`),
+
+  companyDossier: (runId: string, domain: string) =>
+    req<ResearchDossier>(`/runs/${runId}/companies/${domain}/dossier`),
 
   suppress: (runId: string, domain: string, reason: string) =>
     req<{ status: string }>(`/runs/${runId}/suppression`, {

@@ -409,7 +409,10 @@ def test_full_research_campaign_persists_and_serves_complete_company_records(mon
     assert stats.discovered == 7
     assert stats.duplicates_existing == 0
     assert len(conn.select("companies")) == 7
-    assert gemini.calls.count("retry.example") == 1
+    # Staged research costs one call per field family plus the gap-fill call;
+    # the point of the assertion is that retry.example was enriched once, not
+    # re-enriched on top of its recovered result.
+    assert gemini.calls.count("retry.example") == 1 + len(research._STAGE_ORDER)
     assert checkpoints["enrich:flaky.example"]["status"] == "failed"
     assert checkpoints["enrich:siteonly.example"]["status"] == "done"
     assert checkpoints["enrich:hiring.example"]["payload"]["reason"] is None

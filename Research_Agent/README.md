@@ -82,6 +82,8 @@ csg contacts --run <run_id>                 # HR contact discovery via Hunter.io
 csg export --run <run_id>                   # re-export CSV/JSONL
 csg suppress <domain>                       # never process this domain (existing client / DNC)
 csg dedupe-report                           # read-only: list stored companies that look like duplicates
+csg re-research                             # dry run: which companies need research, and its call cost
+csg re-research --execute --limit 5         # spend calls on the first 5 planned companies (asks first)
 ```
 
 **A qualification attempt is never silently dropped on failure.** Every
@@ -192,6 +194,27 @@ Inspect the shared controller at `GET /gemini-queue`; resume blocked work with
 quota reset status. A stalled run can still be resumed for only its incomplete
 domains (no re-discovery). See
 [WORKFLOW.md](WORKFLOW.md#resuming--discoverresume_stalled) for the mechanics.
+
+## Company Research Dossier and safe re-research
+
+Every company detail response carries a compact `research_dossier`, and the
+full dossier is available read-only at
+`GET /runs/{run_id}/companies/{domain}/dossier` (pass `run_id=all` to resolve
+the latest scored run). It assembles six sections — overview, operations,
+leadership, financials, hiring, quality — from already-stored research only:
+each fact keeps its source URL, excerpt and source tier, unavailable and
+rejected fields carry their reason, conflicts and superseded values stay
+visible, and completeness counts come from the persisted outcome summary.
+The Dashboard's Company Detail page renders the same structure.
+
+`csg re-research` plans a targeted repair pass without spending anything. It
+reads stored state, explains per company why research is needed (older request
+model, incomplete or failed research, unresolved applicable gaps), estimates
+the call cost, honours a total `--max-calls` budget, and skips companies
+researched within `--min-age-hours`. Nothing runs unless `--execute` is passed
+and the printed plan is confirmed (or `--yes`); each company is saved on its
+own so one failure cannot lose the others. A field already asked in a completed
+gap call is never paid for twice.
 
 ## Outreach hand-off
 

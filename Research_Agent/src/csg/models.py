@@ -170,6 +170,9 @@ class JobPosting(BaseModel):
     raw: dict[str, Any] = Field(default_factory=dict)
     delivery_fit: Optional[str] = None
     practice_area: Optional[str] = None
+    # Every practice area this req matches; `practice_area` stays the primary
+    # label for compatibility. Persisted inside raw_json, so no schema change.
+    practice_areas: list[str] = Field(default_factory=list)
 
     def age_days(self, now: datetime) -> Optional[float]:
         """Age from the ATS posting date; falls back to our first observation.

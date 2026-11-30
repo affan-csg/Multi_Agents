@@ -153,7 +153,7 @@ def disqualify(cfg: Config, company: Company, postings: list[JobPosting]) -> Opt
         if share >= float(dq["competitor_recruiter_req_share"]):
             return f"competitor: {share:.0%} of reqs are recruiting roles ({recruiter_reqs}/{len(postings)})"
 
-        relevant = [p for p in postings if cfg.classify(p.title)]
+        relevant = [p for p in postings if cfg.classify(p.title, _posting_context(p))]
         if len(relevant) < int(dq["min_relevant_reqs"]):
             return f"no reqs in enabled practice areas (0 of {len(postings)})"
 
@@ -468,21 +468,31 @@ def _csg_delivery_fit(cfg: Config, postings: list[JobPosting], m: dict[str, Any]
 # entry point
 # --------------------------------------------------------------------------
 
+def _posting_context(posting: JobPosting) -> str:
+    """Extra text a practice-area classification may use beyond the title.
+
+    A vague title ("Member of Technical Staff") only classifies from the
+    department/description, so scoring and pipeline must look at the same
+    text or they disagree about which reqs are relevant.
+    """
+    return f"{posting.department or ''} {posting.description or ''}"
+
 def compute_metrics(cfg: Config, postings: list[JobPosting], now: datetime) -> dict[str, Any]:
     ages = [a for a in (p.age_days(now) for p in postings) if a is not None]
-    relevant = [p for p in postings if cfg.classify(p.title)]
+    relevant = [p for p in postings if cfg.classify(p.title, _posting_context(p))]
 
     area_counts: dict[str, int] = {}
     weighted_relevant = 0.0
     for p in postings:
-        keys = cfg.classify(p.title)
+        context = _posting_context(p)
+        keys = cfg.classify(p.title, context)
         for key in keys:
             area_counts[key] = area_counts.get(key, 0) + 1
         if keys:
             # Highest-weight matched practice counts toward relevant share, so a
             # req in a CSG-emphasized practice (AI/ML, weight 1.3) contributes
             # more than one in a lower-priority practice (non_tech_ops, 0.5).
-            weighted_relevant += cfg.match_weight(p.title)
+            weighted_relevant += cfg.match_weight(p.title, context)
 
     locations = {p.location.strip() for p in postings if p.location and p.location.strip()}
 

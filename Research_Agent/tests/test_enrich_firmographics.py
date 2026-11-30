@@ -726,7 +726,7 @@ def test_real_sailpoint_result_preserves_public_company_type_and_provenance():
 
     assert company.website.value == "https://www.sailpoint.com"
     assert company.headquarters.value["city"] == "Austin"
-    assert company.company_type.value == "Public Company"
+    assert company.company_type.value == "public_company"
 
 
 def test_grounding_metadata_accepts_object_and_dictionary_shapes():
@@ -1176,7 +1176,9 @@ def test_transient_connection_error_retries_same_key_before_fallback(gemini_keys
     reason = asyncio.run(research.enrich_company_firmographics(company))
 
     assert reason is None
-    assert calls["n"] == 2
+    # One dropped connection retried on the same key, then the four staged
+    # calls (see tests/test_research_phase2.py for the staging itself).
+    assert calls["n"] == 5
     assert company.employee_count.source == "gemini_grounded_search"
 
 
@@ -1434,7 +1436,10 @@ def test_gemini_transient_429_retries_once_on_same_key(gemini_keys, monkeypatch)
 
     company = _company()
     assert asyncio.run(research.enrich_company_firmographics(company)) is None
-    assert calls["count"] == 2
+    # One rate-limited attempt retried on the same key, then the four staged
+    # calls (three field families plus the gap-fill the payload's nulls ask
+    # for) -- the retry is what this test is about, not the stage count.
+    assert calls["count"] == 5
     assert company.employee_count.value == 500
 
 
@@ -1875,7 +1880,7 @@ def test_prose_findings_before_json_are_grounded_and_accepted(gemini_keys, monke
     assert company.industry == "Cybersecurity"
     assert company.business_category.value == "Cybersecurity"
     assert company.business_category.url == "https://acme.com/about"
-    assert company.company_type.value == "Private Company"
+    assert company.company_type.value == "private_company"
     assert company.employee_count.value == 1200
     assert company.revenue.value == "$50M"
     for field in ("industry", "business_category", "company_classification",

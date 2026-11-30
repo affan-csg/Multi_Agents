@@ -79,7 +79,7 @@ def _run_pipeline(monkeypatch, *, hiring_signal, postings, score_error=None):
         http={"user_agent": "test", "per_host_delay_seconds": 0, "timeout_seconds": 1,
               "cache_ttl_hours": 1, "max_concurrency": 1},
         raw={"profile": "test"},
-        classify=lambda _title: [],
+        classify=lambda _title, _context="": [],
     )
     stats = asyncio.run(pipeline.run(cfg, [Company(domain="acme.example")], conn, "run-1"))
     return stats

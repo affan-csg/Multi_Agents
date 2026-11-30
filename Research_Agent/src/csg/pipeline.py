@@ -125,8 +125,14 @@ async def _process_one(
 
     if postings:
         for p in postings:
-            keys = cfg.classify(p.title)
+            # Department/description give a vague title a second chance, and
+            # every match is kept so practice overlap is not thrown away.
+            keys = cfg.classify(
+                p.title, f"{p.department or ''} {p.description or ''}",
+            )
             p.practice_area = keys[0] if keys else None
+            p.practice_areas = keys
+            p.raw = {**(p.raw or {}), "practice_areas": keys}
             p.delivery_fit = delivery.classify(p.title, p.description, p.location or "")
             validation = p.raw.get("_csg_validation") or {}
             if validation:

@@ -40,7 +40,8 @@ from .discovery import (DiscoveryError, WebSearchProvider, deduplicate_and_resol
                         enrich_company_firmographics)
 from .discovery import site_profile
 from .discovery.research import (
-    enrichment_completeness, is_field_level_enrichment_reason,
+    ENRICH_REQUEST_VERSION, enrichment_completeness,
+    is_field_level_enrichment_reason,
     present_discover_result, present_stored_enrichment_summary,
     stored_enrichment_is_terminal,
 )
@@ -64,7 +65,6 @@ ENRICH_TIMEOUT_SECONDS = 180.0
 # may be retried once by a newer worker even if an older worker already
 # recorded an empty needs_review result.
 ENRICHMENT_RECOVERY_VERSION = "2026-11-zero-evidence-v1"
-ENRICH_REQUEST_VERSION = "2026-11-async-grounded-v1"
 # The official-site pass makes several small public requests (robots, home,
 # about/team/contact/careers) with per-request timeouts of its own. This outer
 # bound only stops a pathological site from holding an enrichment slot.
@@ -386,14 +386,20 @@ def _needs_enrichment(existing: Optional[Company]) -> bool:
     """Enrich unless persisted field outcomes prove the research is terminal."""
     if existing is None:
         return True
-    return not stored_enrichment_is_terminal(existing.research_outcomes.get("_summary"))
+    return not stored_enrichment_is_terminal(
+        existing.research_outcomes.get("_summary"),
+        request_version=ENRICH_REQUEST_VERSION,
+    )
 
 
 def _needs_identity_enrichment(existing: Optional[Company]) -> bool:
     """Use the same persisted terminal state for identity and firmographic work."""
     if existing is None:
         return True
-    return not stored_enrichment_is_terminal(existing.research_outcomes.get("_summary"))
+    return not stored_enrichment_is_terminal(
+        existing.research_outcomes.get("_summary"),
+        request_version=ENRICH_REQUEST_VERSION,
+    )
 
 
 def _restore_discovery_manifest(

@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from typing import Callable
@@ -238,7 +239,13 @@ def verify_worker(url: str, *, timeout: float = DEFAULT_HEALTH_CHECK_TIMEOUT, au
     # verification fails closed. The request URL and token audience are kept
     # separate so the exact revision URL can be checked while the service URL
     # is used as the ID-token audience.
-    token_audience = audience if audience else url
+    if not audience:
+        parsed = urllib.parse.urlparse(url)
+        host = parsed.hostname or ""
+        if "---" in host:
+            host = host.split("---", 1)[1]
+        audience = f"{parsed.scheme}://{host}" if host else url
+    token_audience = audience
     token = None
     try:
         token = mint_identity_token(token_audience)

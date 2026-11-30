@@ -217,18 +217,50 @@ class Config:
     def area_weight(self) -> dict[str, float]:
         return {a.key: a.weight for a in self.enabled_areas}
 
-    def classify(self, title: str) -> list[str]:
-        """Return the practice-area keys a req title matches (enabled only)."""
-        return [a.key for a in self.enabled_areas if a.matches(title)]
+    def classify(self, title: str, context: str = "") -> list[str]:
+        """Return every practice-area key a req matches (enabled only).
 
-    def match_weight(self, title: str) -> float:
+        Direct pattern matches on the title win outright. When the title alone
+        matches nothing, broader role-family keywords are matched over the
+        title plus `context` (department, description) so a vague title is not
+        silently left unclassified. Returns *all* matches: a req can sit in
+        more than one practice, and keeping only the first label discarded
+        that overlap.
+        """
+        direct = [a.key for a in self.enabled_areas if a.matches(title or "")]
+        if direct:
+            return direct
+        # Broader fallback: match on common role-family keywords. Order is
+        # specificity order -- the first key is the primary label callers
+        # store, so the broadest family (software_dev) comes last.
+        lowered = f"{title or ''} {context or ''}".lower()
+        enabled = {a.key for a in self.enabled_areas}
+        fallback_keys: list[str] = []
+        _FALLBACK_KEYWORDS = {
+            "ai_ml": ("ai ", "machine learning", "ml ", "data scien"),
+            "data_engineering": ("data engineer", "data platform", "etl", "pipeline"),
+            "devops": ("devops", "sre", "site reliability", "infrastructure"),
+            "cloud": ("cloud",),
+            "cybersecurity_grc": ("security", "cyber", "grc", "compliance"),
+            "product_pm_ba_qa": ("product manager", "product owner", "business analyst", "qa ", "quality assurance", "scrum master"),
+            "non_tech_ops": ("marketing", "finance", "operations", "customer success", "account executive", "business development", "demand generation", "channel sales", "content", "communications", "analyst", "manager, design"),
+            "software_dev": ("engineer", "developer", "programmer", "swe"),
+        }
+        for key, keywords in _FALLBACK_KEYWORDS.items():
+            if key not in enabled:
+                continue
+            if any(re.search(r"\b" + re.escape(kw.strip()) + r"\b", lowered) for kw in keywords):
+                fallback_keys.append(key)
+        return fallback_keys
+
+    def match_weight(self, title: str, context: str = "") -> float:
         """Highest practice-area weight among matches; 0.0 if no match.
 
         Used so a req in a CSG-emphasized practice (e.g. AI/ML, weight 1.3)
         counts for more of the "relevant share" than one in a lower-priority
         practice (e.g. non_tech_ops, weight 0.5) -- see scoring.py.
         """
-        keys = self.classify(title)
+        keys = self.classify(title, context)
         if not keys:
             return 0.0
         aw = self.area_weight

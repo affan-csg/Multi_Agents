@@ -389,4 +389,34 @@ def _tavily_search_sync(query: str, api_key: str) -> list[dict]:
 
 
 async def _search_jobs_external(domain: str, name: Optional[str]) -> tuple[list[JobPosting], Optional[str]]:
-    ...
+    """KNOWN LIMITATION (Phase 7): external web-search hiring fallback.
+
+    This capability is intentionally disabled. The previous implementation used
+    Tavily (plus Groq summarisation), which is now forbidden by project policy,
+    so the stage is skipped and a company whose ATS and careers page are both
+    exhausted is reported as ``hiring_signal='unknown'`` rather than silently
+    reported as having no jobs.
+
+    Proposed (NOT implemented) Gemini-grounded alternative, for a future phase:
+
+    * reuse the shared Gemini queue and grounded-search infrastructure that the
+      firmographic research already uses (no new provider, no Tavily/Groq);
+    * issue at most one grounded call per company, and only after both the ATS
+      detection and the careers-page scrape have been exhausted;
+    * require every returned job link to carry a verifiable source URL and
+      excerpt, exactly as firmographic fields do, so a hallucinated posting is
+      rejected instead of being persisted;
+    * gate it behind an explicit opt-in flag (``JOBS_WEB_SEARCH_ENABLED``)
+      defaulting to off, so the approved 4-call/company research budget is
+      never exceeded silently and operators must acknowledge the extra call.
+
+    It is left disabled because (a) it would add a fifth provider call per
+    company on top of the approved research budget, (b) job links discovered
+    this way would need the same source/excerpt verification as firmographic
+    fields, and (c) the current ``unknown`` outcome is honest and preferable to
+    a possibly fabricated "no jobs" answer. Re-enable only after the proposal
+    above is implemented and covered by tests.
+    """
+    raise RuntimeError(
+        "external hiring web search is disabled (known limitation; see docstring)"
+    )
