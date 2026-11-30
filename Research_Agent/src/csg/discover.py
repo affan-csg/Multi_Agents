@@ -40,7 +40,7 @@ from .discovery import (DiscoveryError, WebSearchProvider, deduplicate_and_resol
                         enrich_company_firmographics)
 from .discovery import site_profile
 from .discovery.research import (
-    ENRICH_REQUEST_VERSION, enrichment_completeness,
+    ENRICH_REQUEST_VERSION, completed_enrichment_stages, enrichment_completeness,
     is_field_level_enrichment_reason,
     present_discover_result, present_stored_enrichment_summary,
     stored_enrichment_is_terminal,
@@ -137,7 +137,36 @@ def _is_field_level_enrichment_outcome(reason: Optional[str]) -> bool:
     return is_field_level_enrichment_reason(reason)
 
 
-def _operational_enrichment_summary(reason: str) -> dict[str, Any]:
+def _stage_progress(company: Optional[Company]) -> dict[str, Any]:
+    """Which stages ran, which finished, and any an earlier attempt supplied.
+
+    Read from the per-stage metrics the research stage writes after every call,
+    so a failure at (or after) one stage does not hide the stages before it.
+    """
+    if company is None:
+        return {}
+    metrics = company.research_outcomes.get("_metrics") or {}
+    stage_metrics = [
+        item for item in (metrics.get("stage_metrics") or [])
+        if isinstance(item, dict) and item.get("stage")
+    ]
+    progress: dict[str, Any] = {}
+    if stage_metrics:
+        progress["research_stages"] = [item["stage"] for item in stage_metrics]
+        failures = {
+            item["stage"]: item.get("reason")
+            for item in stage_metrics if item.get("reason")
+        }
+        if failures:
+            progress["stage_failures"] = failures
+    if metrics.get("resumed_stages"):
+        progress["resumed_stages"] = list(metrics["resumed_stages"])
+    return progress
+
+
+def _operational_enrichment_summary(
+    reason: str, company: Optional[Company] = None,
+) -> dict[str, Any]:
     """Provider failure only. Field-validation text stays on the field outcomes."""
     return {
         "status": "failed",
@@ -145,12 +174,55 @@ def _operational_enrichment_summary(reason: str) -> dict[str, Any]:
         "missing_fields": {},
         "blocking_fields": {},
         "review_fields": {},
+        **_stage_progress(company),
     }
+
+
+def _resumable_enrichment_stages(company: Company) -> list[str]:
+    """Stages a resumed attempt may skip without another provider call.
+
+    Only a resumed attempt qualifies. A fresh re-run of a stored company is
+    meant to attack its recorded gaps -- including fields whose stage already
+    completed -- and nothing is skipped when the earlier attempt accepted no
+    fact at all: an empty result is a provider outage, not finished work (see
+    ``_zero_evidence_review``).
+    """
+    if not _has_accepted_research(company.research_outcomes):
+        return []
+    return completed_enrichment_stages(company)
+
+
+_OPERATOR_FACT_FIELDS = (
+    "website", "headquarters", "company_type", "business_category",
+    "employee_count", "revenue", "funding",
+)
+
+
+def _carry_operator_facts(restored: Company, current: Optional[Company]) -> None:
+    """Keep operator-entered facts the restored checkpoint snapshot predates.
+
+    A checkpoint payload replaces the whole company, which bypasses the guard
+    ``_apply_firmographics``/``save_fact`` apply to a value with no checkable
+    source URL: an operator-entered value must never be replaced by a provider
+    claim. Copy those fields back from the live row so a retry cannot overwrite
+    an edit made after the checkpoint was written.
+    """
+    if current is None:
+        return
+    for field in _OPERATOR_FACT_FIELDS:
+        value = getattr(current, field)
+        if value is None:
+            continue
+        url = getattr(value, "url", None)
+        if isinstance(url, str) and url:
+            continue
+        setattr(restored, field, value)
 
 
 def _restore_checkpoint_company(checkpoint: dict[str, Any], fallback: Company) -> Company:
     saved = checkpoint.get("payload") or {}
     company = Company.model_validate(saved.get("company") or fallback.model_dump(mode="json"))
+    _carry_operator_facts(company, fallback)
     company.research_outcomes = present_stored_enrichment_summary(company.research_outcomes)
     return company
 
@@ -439,7 +511,7 @@ async def _profile_official_site(
         if failure_reason:
             company.research_outcomes["_summary"] = {
                 **enrichment_completeness(company),
-                **_operational_enrichment_summary(failure_reason),
+                **_operational_enrichment_summary(failure_reason, company),
             }
         return
     if not site_profile.normalize_domain(company.domain or ""):
@@ -455,7 +527,7 @@ async def _profile_official_site(
             company.research_outcomes["_summary"] = (
                 {
                     **enrichment_completeness(company),
-                    **_operational_enrichment_summary(failure_reason),
+                    **_operational_enrichment_summary(failure_reason, company),
                 }
                 if failure_reason else enrichment_completeness(company)
             )
@@ -489,7 +561,7 @@ async def _profile_official_site(
         # result so the summary stays non-terminal and a later run retries.
         company.research_outcomes["_summary"] = {
             **enrichment_completeness(company),
-            **_operational_enrichment_summary(failure_reason),
+            **_operational_enrichment_summary(failure_reason, company),
         }
     else:
         company.research_outcomes["_summary"] = enrichment_completeness(company)
@@ -518,6 +590,10 @@ async def _enrich_all(
     pairs: list[tuple[Any, Company]] = []
     todo: list[Company] = []
     resumed_gemini: set[str] = set()
+    # Stages an interrupted/failed attempt already completed, so the resumed
+    # attempt starts at the stage that stopped it instead of paying for the
+    # whole pipeline again.
+    resume_stages_by_domain: dict[str, list[str]] = {}
     skipped = 0
     failures: dict[str, int] = {}
 
@@ -565,20 +641,28 @@ async def _enrich_all(
             or checkpoint.get("status") == "researched"
         ):
             saved = checkpoint.get("payload") or {}
+            _current_company = company
             company = Company.model_validate(saved.get("company") or company.model_dump(mode="json"))
+            _carry_operator_facts(company, _current_company)
             if checkpoint.get("status") == "researched":
                 resumed_gemini.add(company.domain)
+            else:
+                resume_stages_by_domain[company.domain] = _resumable_enrichment_stages(company)
             todo.append(company)
             pairs.append((c, company))
             continue
         if checkpoint and checkpoint.get("status") == "started":
             reason = "interrupted"
             saved = checkpoint.get("payload") or {}
+            _current_company = company
             company = Company.model_validate(saved.get("company") or company.model_dump(mode="json"))
+            _carry_operator_facts(company, _current_company)
             company.research_outcomes["_summary"] = {
                 **enrichment_completeness(company), "status": "partial",
                 "failure_reason": reason,
+                **_stage_progress(company),
             }
+            resume_stages_by_domain[company.domain] = _resumable_enrichment_stages(company)
             if checkpoint_save and not checkpoint_save(
                 f"enrich:{c.domain}", "failed",
                 {"company": company.model_dump(mode="json"), "reason": reason,
@@ -615,7 +699,28 @@ async def _enrich_all(
                 on_progress("enrich", done, len(todo), f"researching {company.domain}")
             checkpoint_key = f"enrich:{company.domain}"
             resumed = company.domain in resumed_gemini
+            resume_stages = [] if resumed else resume_stages_by_domain.get(company.domain, [])
             reason: Optional[str] = None
+
+            def save_stage_progress(stage: str, stage_reason: Optional[str]) -> None:
+                """Checkpoint every finished stage, not only the whole company.
+
+                The company dump carries ``_metrics.stage_metrics``; that is
+                what lets a restarted worker skip the stages already paid for
+                and resume at the one that stopped this attempt.
+                """
+                if not checkpoint_save:
+                    return
+                if not checkpoint_save(checkpoint_key, "started", {
+                    "company": company.model_dump(mode="json"),
+                    "run_id": run_id,
+                    "worker_version": worker_version(),
+                    "request_version": ENRICH_REQUEST_VERSION,
+                    "stage": stage,
+                    "stage_reason": stage_reason,
+                }):
+                    raise asyncio.CancelledError()
+
             if not resumed and checkpoint_save and not checkpoint_save(checkpoint_key, "started", {
                 "company": company.model_dump(mode="json"),
                 "run_id": run_id,
@@ -630,15 +735,17 @@ async def _enrich_all(
                         enrich_company_firmographics, company, run_id=run_id,
                         timeout_seconds=ENRICH_TIMEOUT_SECONDS,
                         late_grace_seconds=LATE_RESPONSE_GRACE_SECONDS,
+                        resume_stages=resume_stages,
+                        stage_callback=save_stage_progress,
                     )
-                    # The queue owns the soft deadline and late grace; this is
-                    # only a hard safety net for a compatibility shim that
-                    # ignores its timeout. Real production calls are async and
-                    # cancellable, so no provider thread survives this bound.
-                    reason = await asyncio.wait_for(
-                        enrichment,
-                        timeout=ENRICH_TIMEOUT_SECONDS + LATE_RESPONSE_GRACE_SECONDS + 1.0,
-                    )
+                    # Each stage owns its own execution budget (see
+                    # enrich_company_firmographics). There is deliberately no
+                    # outer cap here: a single 226s limit used to cancel the
+                    # whole pipeline (identity + financials + profile) before
+                    # later stages could run. The job lease and heartbeat keep
+                    # the worker alive while those stages run, and the provider
+                    # call's own timeout bounds each one.
+                    reason = await enrichment
                 if ensure_owned:
                     ensure_owned()
                 completeness = enrichment_completeness(company)
@@ -653,7 +760,7 @@ async def _enrich_all(
                     company.research_outcomes["_summary"] = completeness
                 if reason:
                     failures[reason] = failures.get(reason, 0) + 1
-                    company.research_outcomes["_summary"] = _operational_enrichment_summary(reason)
+                    company.research_outcomes["_summary"] = _operational_enrichment_summary(reason, company)
                 elif not resumed:
                     # Gemini has completed and its result is durable before the
                     # site pass starts. A restart can therefore resume at the
@@ -680,7 +787,7 @@ async def _enrich_all(
                 raise
             except (asyncio.TimeoutError, TimeoutError):
                 reason = "timeout"
-                company.research_outcomes["_summary"] = _operational_enrichment_summary(reason)
+                company.research_outcomes["_summary"] = _operational_enrichment_summary(reason, company)
                 print(f"  [WARN] enrichment timed out after {ENRICH_TIMEOUT_SECONDS:.0f}s "
                       f"(plus {LATE_RESPONSE_GRACE_SECONDS:.0f}s grace) for {company.domain}")
                 log_event("enrichment_timeout", domain=company.domain, run_id=run_id,
@@ -690,7 +797,7 @@ async def _enrich_all(
                 failures[reason] = failures.get(reason, 0) + 1
             except Exception as exc:  # a failed lookup must not kill the run
                 reason = classify_error(exc)
-                company.research_outcomes["_summary"] = _operational_enrichment_summary(reason)
+                company.research_outcomes["_summary"] = _operational_enrichment_summary(reason, company)
                 print(f"  [WARN] enrichment failed for {company.domain} ({reason}): "
                       f"{type(exc).__name__}: {exc}")
                 failures[reason] = failures.get(reason, 0) + 1

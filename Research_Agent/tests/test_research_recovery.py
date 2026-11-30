@@ -111,6 +111,115 @@ def test_metrics_carry_per_stage_diagnostics(gemini_keys, monkeypatch):
     assert isinstance(metrics["gap_attempts"], dict)
 
 
+def test_resume_skips_stages_an_earlier_attempt_completed(gemini_keys, monkeypatch):
+    calls: list[str] = []
+
+    async def fake_stage(company, stage, fields, prompt, **_kwargs):
+        calls.append(stage)
+        return research._stage_result(None, 1, set())
+
+    monkeypatch.setattr(research, "_enrich_stage", fake_stage)
+    company = Company(domain="acme.com", name="Acme")
+    for field in research._STAGE_FIELDS["identity"]:
+        company.research_outcomes[field] = {"status": "searched_but_not_found"}
+    company.research_outcomes["official_website"] = {
+        "status": "accepted_and_mapped", "criterion": "automatic_website",
+    }
+    company.research_outcomes["_metrics"] = {
+        "request_version": research.ENRICH_REQUEST_VERSION,
+        "stage_metrics": [
+            {"stage": "identity", "calls": 2, "reason": None, "elapsed_ms": 4200},
+            {"stage": "financials", "calls": 1, "reason": "timeout", "elapsed_ms": 180000},
+        ],
+    }
+
+    completed = research.completed_enrichment_stages(company)
+    assert completed == ["identity"]
+
+    assert asyncio.run(
+        research.enrich_company_firmographics(company, resume_stages=completed)
+    ) is None
+
+    # Only the stage that stopped the earlier attempt is paid for again.
+    assert "identity" not in calls
+    assert calls[0] == "financials"
+    # The skipped stage keeps its facts and its recorded cost.
+    assert company.research_outcomes["official_website"]["status"] == "accepted_and_mapped"
+    metrics = company.research_outcomes["_metrics"]
+    identity = metrics["stage_metrics"][0]
+    assert identity["reused"] is True
+    assert identity["calls"] == 2
+    assert metrics["resumed_stages"] == ["identity"]
+    assert company.research_outcomes["_summary"]["resumed_stages"] == ["identity"]
+
+
+def test_a_stage_that_came_back_without_grounding_is_researched_again():
+    company = Company(domain="acme.com", name="Acme")
+    for stage in ("identity", "financials"):
+        for field in research._STAGE_FIELDS[stage]:
+            company.research_outcomes[field] = {"status": "searched_but_not_found"}
+    company.research_outcomes["_metrics"] = {
+        "request_version": research.ENRICH_REQUEST_VERSION,
+        "stage_metrics": [
+            {"stage": "identity", "calls": 1, "reason": None},
+            {"stage": "financials", "calls": 1, "reason": None},
+        ],
+    }
+    company.research_outcomes["_grounding"] = {
+        "available": False, "unavailable_stages": ["financials"],
+    }
+
+    assert research.completed_enrichment_stages(company) == ["identity"]
+
+
+def test_stages_from_an_older_research_version_are_not_reused():
+    company = Company(domain="acme.com", name="Acme")
+    for field in research._STAGE_FIELDS["identity"]:
+        company.research_outcomes[field] = {"status": "searched_but_not_found"}
+    company.research_outcomes["_metrics"] = {
+        "request_version": "2026-10-older-prompts",
+        "stage_metrics": [{"stage": "identity", "calls": 1, "reason": None}],
+    }
+
+    assert research.completed_enrichment_stages(company) == []
+
+
+def test_a_completed_stage_whose_outcomes_were_reset_is_not_reused():
+    company = Company(domain="acme.com", name="Acme")
+    for field in research._STAGE_FIELDS["identity"]:
+        company.research_outcomes[field] = {"status": "searched_but_not_found"}
+    for field in research._STAGE_FIELDS["financials"]:
+        company.research_outcomes[field] = {
+            "status": "not_searched", "reason": "search did not complete",
+        }
+    company.research_outcomes["_metrics"] = {
+        "request_version": research.ENRICH_REQUEST_VERSION,
+        "stage_metrics": [
+            {"stage": "identity", "calls": 1, "reason": None},
+            {"stage": "financials", "calls": 1, "reason": None},
+        ],
+    }
+
+    assert research.completed_enrichment_stages(company) == ["identity"]
+
+
+def test_stage_callback_reports_every_stage_result(gemini_keys, monkeypatch):
+    async def fake_stage(company, stage, fields, prompt, **_kwargs):
+        return research._stage_result(
+            "timeout" if stage == "financials" else None, 1, set(),
+        )
+
+    monkeypatch.setattr(research, "_enrich_stage", fake_stage)
+    company = Company(domain="acme.com", name="Acme")
+    events: list[tuple[str, str | None]] = []
+
+    asyncio.run(research.enrich_company_firmographics(
+        company, stage_callback=lambda stage, reason: events.append((stage, reason)),
+    ))
+
+    assert events == [("identity", None), ("financials", "timeout")]
+
+
 def test_a_new_run_does_not_inherit_an_old_schema_gap_list(gemini_keys, monkeypatch):
     async def fake_stage(company, stage, fields, prompt, **_kwargs):
         return research._stage_result(None, 1, set())

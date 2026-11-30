@@ -165,12 +165,15 @@ def test_enrichment_timeout_is_counted_and_reports_progress(monkeypatch):
     )
     progress = []
 
-    async def never_finishes(company):
-        await asyncio.Event().wait()
+    # Each stage now owns its timeout budget (gemini_queue), so a provider
+    # timeout arrives as this exception instead of an outer wait_for cancelling
+    # the whole enrichment pipeline.
+    async def times_out(company, **_kwargs):
+        raise asyncio.TimeoutError()
 
     monkeypatch.setattr(discover, "ENRICH_TIMEOUT_SECONDS", 0.01)
     monkeypatch.setattr(discover, "LATE_RESPONSE_GRACE_SECONDS", 0.01)
-    monkeypatch.setattr(discover, "enrich_company_firmographics", never_finishes)
+    monkeypatch.setattr(discover, "enrich_company_firmographics", times_out)
 
     pairs, skipped, failures = asyncio.run(discover._enrich_all(
         FakeConn(), [candidate], "GA", lambda *event: progress.append(event),
@@ -189,12 +192,12 @@ def test_enrichment_timeout_cancellation_does_not_mutate_company(monkeypatch):
     )
     checkpoints = {}
 
-    async def never_finishes(company):
-        await asyncio.Event().wait()
+    async def times_out(company, **_kwargs):
+        raise asyncio.TimeoutError()
 
     monkeypatch.setattr(discover, "ENRICH_TIMEOUT_SECONDS", 0.01)
     monkeypatch.setattr(discover, "LATE_RESPONSE_GRACE_SECONDS", 0.01)
-    monkeypatch.setattr(discover, "enrich_company_firmographics", never_finishes)
+    monkeypatch.setattr(discover, "enrich_company_firmographics", times_out)
 
     pairs, _skipped, failures = asyncio.run(discover._enrich_all(
         FakeConn(), [candidate], "GA", None,

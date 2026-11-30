@@ -396,6 +396,18 @@ export interface CompanyDetail {
         blocking?: number;
       };
       evidence_keys?: string[];
+      /** Stage progress of firmographic research: stages run, the ones that
+       *  failed, and the ones an earlier attempt already paid for. */
+      research_stages?: string[];
+      stage_failures?: Record<string, string>;
+      resumed_stages?: string[];
+      stage_metrics?: Array<{
+        stage?: string;
+        calls?: number;
+        reason?: string | null;
+        elapsed_ms?: number;
+        reused?: boolean;
+      }>;
       missing_fields?: Record<string, string>;
       review_fields?: Record<string, string>;
       blocking_fields?: Record<string, string>;

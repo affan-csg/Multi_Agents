@@ -20,7 +20,7 @@ import time as _time
 import unicodedata
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import Any, Callable, Iterable, Optional
 
 import httpx
 
@@ -3712,6 +3712,58 @@ _STAGE_FIELDS: dict[str, tuple[str, ...]] = {
 }
 _STAGE_ORDER: tuple[str, ...] = ("identity", "financials", "profile")
 GAP_FILL_STAGE = "gap_fill"
+
+
+def _stage_outcomes_intact(company: Company, stage: str) -> bool:
+    """Whether the stage's own results are still on the company.
+
+    A completed stage wrote an outcome for each of its fields. If those rows
+    were reset to ``not_searched`` (the state every enrichment call stamps on
+    fields it has not touched), the stage's output is gone and replaying its
+    facts would only hide the loss; research it again instead.
+    """
+    outcomes = company.research_outcomes
+    if stage == GAP_FILL_STAGE:
+        return bool(_gap_attempts(company))
+    fields = _STAGE_FIELDS.get(stage, ())
+    return bool(fields) and all(
+        isinstance(outcomes.get(field), dict)
+        and outcomes[field].get("status") not in (None, "not_searched")
+        for field in fields
+    )
+
+
+def completed_enrichment_stages(company: Company) -> list[str]:
+    """Stages an earlier attempt already paid for, in pipeline order.
+
+    ``_write_enrichment_state`` records one ``stage_metrics`` entry per call,
+    with a ``reason`` when the stage failed. Only a stage without a reason
+    completed. A stage whose response arrived without provider grounding also
+    completed, but nothing in it could be verified, so it is deliberately left
+    out and researched again.
+
+    "Completed" alone is not enough to reuse a stage. The metrics must have
+    been written by the current ``ENRICH_REQUEST_VERSION`` (a new prompt,
+    schema or field family makes the earlier answer stale) and the stage's
+    own field outcomes must still be present on the company.
+    """
+    metrics = company.research_outcomes.get("_metrics") or {}
+    if metrics.get("request_version") != ENRICH_REQUEST_VERSION:
+        return []
+    grounding = company.research_outcomes.get("_grounding") or {}
+    ungrounded = set(grounding.get("unavailable_stages") or [])
+    done = {
+        item.get("stage")
+        for item in (metrics.get("stage_metrics") or [])
+        if isinstance(item, dict) and not item.get("reason")
+    }
+    return [
+        stage for stage in (*_STAGE_ORDER, GAP_FILL_STAGE)
+        if stage in done and stage not in ungrounded
+        and _stage_outcomes_intact(company, stage)
+    ]
+
+
 # Only demoting fields earn the extra targeted call: a qualitative claim that
 # failed validation is already recorded for a reviewer, and chasing it again
 # spends a request without changing whether the company is trustworthy.
@@ -4049,6 +4101,7 @@ def _write_enrichment_state(
     failures: dict[str, str],
     stage_metrics: Optional[list[dict[str, Any]]] = None,
     gap_attempts: Optional[dict[str, Any]] = None,
+    resumed_stages: Optional[list[str]] = None,
 ) -> dict[str, Any]:
     """Persist the company's summary after every stage.
 
@@ -4059,6 +4112,8 @@ def _write_enrichment_state(
     summary["research_stages"] = list(stages)
     if failures:
         summary["stage_failures"] = dict(failures)
+    if resumed_stages:
+        summary["resumed_stages"] = list(resumed_stages)
     rejected = summary.get("grounding_rejected_fields") or {}
     metrics: dict[str, Any] = {
         "provider": "gemini",
@@ -4072,6 +4127,8 @@ def _write_enrichment_state(
     }
     if stage_metrics is not None:
         metrics["stage_metrics"] = list(stage_metrics)
+    if resumed_stages:
+        metrics["resumed_stages"] = list(resumed_stages)
     if gap_attempts is not None:
         metrics["gap_attempts"] = dict(gap_attempts)
     company.research_outcomes["_metrics"] = metrics
@@ -4084,6 +4141,8 @@ async def enrich_company_firmographics(
     run_id: Optional[str] = None,
     timeout_seconds: float = 180.0,
     late_grace_seconds: float | None = None,
+    resume_stages: Optional[Iterable[str]] = None,
+    stage_callback: Optional[Callable[[str, Optional[str]], None]] = None,
 ) -> Optional[str]:
     """Enrich a company with real firmographic data via staged Gemini calls.
 
@@ -4097,6 +4156,13 @@ async def enrich_company_firmographics(
     unverified. A stage that fails keeps every earlier stage's facts, and the
     summary is written after each stage, so a partial failure is resumable
     instead of costing the whole company.
+
+    ``resume_stages`` names stages an earlier attempt completed (see
+    ``completed_enrichment_stages``): they are not called again, their facts
+    and metrics are kept, and only the stage that stopped the earlier attempt
+    -- plus everything after it -- is researched. ``stage_callback`` is called
+    after every stage with ``(stage, reason)`` so the caller can checkpoint
+    progress mid-pipeline instead of only once the company finishes.
 
     Returns the first stage failure reason, or None when every stage completed.
     """
@@ -4117,6 +4183,15 @@ async def enrich_company_firmographics(
     failures: dict[str, str] = {}
     first_failure: Optional[str] = None
     name = company.name or company.domain.split(".")[0]
+    order = (*_STAGE_ORDER, GAP_FILL_STAGE)
+    resumed = {stage for stage in (resume_stages or ()) if stage in order}
+    # Metrics of the attempt being resumed: a reused stage keeps the calls and
+    # time it actually spent then, so the record still adds up.
+    previous_stage_metrics = {
+        item["stage"]: item
+        for item in ((company.research_outcomes.get("_metrics") or {}).get("stage_metrics") or [])
+        if isinstance(item, dict) and item.get("stage")
+    }
 
     async def run_stage(stage: str, fields: tuple[str, ...]) -> bool:
         nonlocal calls, first_failure
@@ -4148,6 +4223,7 @@ async def enrich_company_firmographics(
             failures=failures,
             stage_metrics=stage_metrics,
             gap_attempts=_gap_attempts(company),
+            resumed_stages=[stage for stage in order if stage in resumed],
         )
         if result["reason"]:
             print(
@@ -4155,9 +4231,21 @@ async def enrich_company_firmographics(
                 f"{result['reason']}; keeping {summary['counts']['verified']} "
                 f"verified field(s) from earlier stages"
             )
+        if stage_callback:
+            stage_callback(stage, result["reason"])
         return result["reason"] is None
 
     for stage in _STAGE_ORDER:
+        if stage in resumed:
+            # Paid for by the attempt being resumed; its facts are already on
+            # the company, so calling the provider again would only buy them a
+            # second time (and could overwrite them with less).
+            previous = previous_stage_metrics.get(stage) or {
+                "stage": stage, "calls": 0, "elapsed_ms": 0,
+            }
+            stage_metrics.append({**previous, "reason": None, "reused": True})
+            stages_run.append(stage)
+            continue
         if not await run_stage(stage, _STAGE_FIELDS[stage]):
             break
     else:
@@ -4180,6 +4268,7 @@ async def enrich_company_firmographics(
         failures=failures,
         stage_metrics=stage_metrics,
         gap_attempts=_gap_attempts(company),
+        resumed_stages=[stage for stage in order if stage in resumed],
     )
     summary["reconciliation"] = reconciliation.reconciliation_summary(report)
     summary["conflict_fields"] = list(report["conflict_fields"])

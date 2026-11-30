@@ -379,6 +379,93 @@ def test_interrupted_enrichment_is_retried_after_worker_restart(monkeypatch):
     assert saved["payload"]["company"]["employee_count"]["value"] == 50
 
 
+def test_failed_stage_checkpoint_resumes_at_the_stage_that_stopped_it(monkeypatch):
+    candidate = CompanyCandidate(
+        domain="acme.example",
+        name="Acme",
+        source="test",
+        discovered_at=datetime.now(timezone.utc),
+    )
+    from csg.discovery import research as research_module
+
+    prior = Company(domain="acme.example", name="Acme")
+    prior.research_outcomes = {
+        **{
+            field: {"status": "searched_but_not_found"}
+            for field in research_module._STAGE_FIELDS["identity"]
+        },
+        "official_website": {
+            "status": "accepted_and_mapped", "criterion": "automatic_website",
+        },
+        "_metrics": {
+            "request_version": discover.ENRICH_REQUEST_VERSION,
+            "stage_metrics": [
+                {"stage": "identity", "calls": 1, "reason": None, "elapsed_ms": 10},
+            ],
+        },
+    }
+    saved = {
+        "status": "failed",
+        "payload": {
+            "company": prior.model_dump(mode="json"),
+            "reason": "timeout",
+            "completeness": {},
+        },
+    }
+    resume_args: list[list[str]] = []
+
+    class EmptyCompanyConn:
+        def select(self, table, **_params):
+            return []
+
+    async def enrich(company, **kwargs):
+        resume_args.append(list(kwargs.get("resume_stages") or []))
+        company.research_outcomes["_summary"] = {
+            "status": "complete", "missing_fields": {}, "blocking_fields": {},
+        }
+        return None
+
+    monkeypatch.setattr(discover, "enrich_company_firmographics", enrich)
+
+    result = asyncio.run(discover._enrich_all(
+        EmptyCompanyConn(), [candidate], "US", None,
+        checkpoint_load=lambda _key: saved,
+        checkpoint_save=lambda _key, status, payload: saved.update(status=status, payload=payload) is None,
+    ))
+
+    # The completed identity stage is not researched (or paid for) twice.
+    assert resume_args == [["identity"]]
+    assert result[2] == {}
+    assert saved["status"] == "done"
+
+
+def test_checkpoint_restore_keeps_an_operator_entered_fact():
+    from csg.models import ProvenanceValue
+
+    operator = ProvenanceValue(
+        value={"city": "Atlanta", "state": "GA"}, source="manual",
+        method="reported", confidence="high",
+    )
+    current = Company(domain="acme.example", name="Acme", headquarters=operator)
+    snapshot = Company(
+        domain="acme.example", name="Acme",
+        headquarters=ProvenanceValue(
+            value={"city": "Austin", "state": "TX"},
+            source="gemini_grounded_search",
+            url="https://acme.example/about",
+        ),
+    )
+
+    restored = discover._restore_checkpoint_company(
+        {"status": "done", "payload": {"company": snapshot.model_dump(mode="json")}},
+        current,
+    )
+
+    # A retry cannot replace an operator value with an older provider snapshot.
+    assert restored.headquarters.value == {"city": "Atlanta", "state": "GA"}
+    assert restored.headquarters.source == "manual"
+
+
 def test_worker_health_and_readiness_are_available():
     health = worker.healthz()
     assert health["status"] == "ok"

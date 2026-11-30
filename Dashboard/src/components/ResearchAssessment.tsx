@@ -102,6 +102,35 @@ const OPERATIONAL_REASON_LABEL: Record<string, string> = {
 
 type SiteProfile = NonNullable<ResearchOutcomes["_site_profile"]>;
 
+const STAGE_LABEL: Record<string, string> = {
+  identity: "Identity",
+  financials: "Financials",
+  profile: "Profile",
+  gap_fill: "Gap fill",
+};
+
+/** One row per firmographic stage, from the per-stage metrics when present and
+ *  from the summary's stage list for records written before those existed. */
+function researchStageRows(outcomes?: ResearchOutcomes) {
+  const metrics = outcomes?._metrics?.stage_metrics || [];
+  const failures = outcomes?._summary?.stage_failures || {};
+  if (metrics.length > 0) {
+    return metrics.map((item) => ({
+      stage: String(item.stage || ""),
+      reason: item.reason ? String(item.reason) : failures[String(item.stage)] || null,
+      calls: typeof item.calls === "number" ? item.calls : undefined,
+      reused: Boolean(item.reused),
+    }));
+  }
+  const resumed = outcomes?._summary?.resumed_stages || [];
+  return (outcomes?._summary?.research_stages || []).map((stage) => ({
+    stage,
+    reason: failures[stage] || null,
+    calls: undefined,
+    reused: resumed.includes(stage),
+  }));
+}
+
 const SITE_STATUS_LABEL: Record<string, string> = {
   ok: "Official site read",
   error: "Official site could not be read",
@@ -185,6 +214,7 @@ export function FieldResearchOutcomes({
     detail,
   );
   const overallReason = overallStatus === "failed" ? outcomes?._summary?.failure_reason : undefined;
+  const stageRows = researchStageRows(outcomes);
   return (
     <div className="assessment-block">
       <h4>Field research outcomes</h4>
@@ -202,6 +232,23 @@ export function FieldResearchOutcomes({
       {outcomes?._summary?.counts && <p className="assessment-muted">
         {`Verified in this run: ${outcomes._summary.counts.verified ?? 0} · Carried forward: ${outcomes._summary.counts.carried_forward ?? 0} · Discovery hints (unverified): ${outcomes._summary.counts.discovery_hints ?? 0} · Not publicly available: ${outcomes._summary.counts.searched_but_not_found ?? 0} · Needs review: ${outcomes._summary.counts.found_but_rejected ?? 0}`}
       </p>}
+      {stageRows.length > 0 && (
+        <div className="assessment-block">
+          <h4>Research progress</h4>
+          <ul className="assessment-evidence-links">
+            {stageRows.map((row, index) => (
+              <li key={`${row.stage}-${index}`}>
+                <strong>{STAGE_LABEL[row.stage] || formatAssessmentValue(row.stage)}</strong>
+                {row.reason
+                  ? ` · did not complete (${OPERATIONAL_REASON_LABEL[row.reason] || formatAssessmentValue(row.reason)})`
+                  : " · completed"}
+                {row.reused ? " · reused from the earlier attempt" : ""}
+                {row.calls !== undefined ? ` · ${row.calls} provider call${row.calls === 1 ? "" : "s"}` : ""}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
       <ul className="assessment-criteria">
         {RESEARCH_FIELDS.map(([field, label]) => {
           const outcome = outcomes?.[field];
