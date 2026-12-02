@@ -467,6 +467,28 @@ def test_dashboard_auth(monkeypatch):
     assert hook.status_code != 503 and hook.json().get("detail") != "Unauthorized"
 
 
+def test_resume_subset_requires_the_dashboard_token(monkeypatch):
+    """The domain-scoped resume selector must not open an unauthenticated write
+    path: POST /research/runs/{id}/resume stays behind the dashboard token, and
+    an optional JSON body does not change that."""
+    monkeypatch.setenv("DASHBOARD_PASSWORD", "pw-for-test")
+    client = TestClient(server_app.app)
+    body = {"domains": ["callrail.com"]}
+
+    denied = client.post("/research/runs/disc-x/resume", json=body)
+    assert denied.status_code == 401
+    assert denied.json().get("detail") == "Unauthorized"
+
+    assert client.post("/research/runs/disc-x/resume").status_code == 401
+
+    token = client.post("/auth/login", json={"password": "pw-for-test"}).json()["token"]
+    allowed = client.post(
+        "/research/runs/disc-x/resume", json=body,
+        headers={"Authorization": f"Bearer {token}", "Idempotency-Key": "auth-test"},
+    )
+    assert allowed.status_code != 401
+
+
 def test_dashboard_auth_fails_closed_without_password(monkeypatch):
     monkeypatch.delenv("DASHBOARD_PASSWORD", raising=False)
     client = TestClient(server_app.app)

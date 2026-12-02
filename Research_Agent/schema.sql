@@ -245,6 +245,77 @@ CREATE INDEX IF NOT EXISTS idx_agent_jobs_status ON agent_jobs(status, updated_a
 CREATE INDEX IF NOT EXISTS idx_agent_jobs_run ON agent_jobs(run_id);
 CREATE INDEX IF NOT EXISTS idx_agent_jobs_quota_blocked ON agent_jobs(status, quota_blocked_until);
 
+-- Atomic admission for domain-scoped resume jobs (identical to migration 015).
+-- One transaction-scoped advisory lock per requested domain (sorted) plus one
+-- per Idempotency-Key, so the overlap check and the INSERT cannot interleave:
+-- two simultaneous requests can never both queue work over the same company.
+CREATE OR REPLACE FUNCTION enqueue_resume_job(
+    p_job_id TEXT,
+    p_run_id TEXT,
+    p_domains TEXT[],
+    p_total INTEGER,
+    p_idempotency_key TEXT DEFAULT NULL
+) RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+    existing JSONB;
+    conflicting JSONB;
+BEGIN
+    -- Same key twice (concurrently or not): the first committed row wins.
+    IF p_idempotency_key IS NOT NULL THEN
+        PERFORM pg_advisory_xact_lock(hashtextextended('csg:resume-key:' || p_idempotency_key, 0));
+
+        SELECT to_jsonb(j) INTO existing
+          FROM public.agent_jobs j
+         WHERE j.idempotency_key = p_idempotency_key;
+        IF existing IS NOT NULL THEN
+            RETURN jsonb_build_object('status', 'existing', 'job', existing);
+        END IF;
+    END IF;
+
+    -- Sorted acquisition: two requests sharing a domain serialize on it, and
+    -- two requests with overlapping-but-different sets cannot deadlock.
+    PERFORM pg_advisory_xact_lock(hashtextextended('csg:resume:' || keys.d, 0))
+       FROM (SELECT DISTINCT d FROM unnest(p_domains) AS d ORDER BY d) AS keys;
+
+    SELECT jsonb_agg(jsonb_build_object(
+               'job_id', j.job_id,
+               'status', j.status,
+               'domains', COALESCE(j.request_payload->'domains', '[]'::jsonb)))
+      INTO conflicting
+      FROM public.agent_jobs j
+     WHERE j.run_id = p_run_id
+       AND j.kind = 'discover'
+       AND j.status IN ('pending', 'running', 'quota_blocked')
+       AND EXISTS (
+           SELECT 1
+             FROM jsonb_array_elements_text(COALESCE(j.request_payload->'domains', '[]'::jsonb)) AS d
+            WHERE d = ANY (p_domains)
+       );
+    IF conflicting IS NOT NULL THEN
+        RETURN jsonb_build_object('status', 'conflict', 'jobs', conflicting);
+    END IF;
+
+    INSERT INTO public.agent_jobs
+        (job_id, kind, run_id, status, done, total, request_payload,
+         idempotency_key, created_at, updated_at)
+    VALUES
+        (p_job_id, 'discover', p_run_id, 'pending', 0, p_total,
+         jsonb_build_object('run_id', p_run_id, 'domains', to_jsonb(p_domains)),
+         p_idempotency_key, NOW(), NOW());
+
+    RETURN jsonb_build_object('status', 'queued', 'job_id', p_job_id);
+END;
+$$;
+
+REVOKE ALL ON FUNCTION enqueue_resume_job(TEXT, TEXT, TEXT[], INTEGER, TEXT)
+    FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION enqueue_resume_job(TEXT, TEXT, TEXT[], INTEGER, TEXT)
+    TO service_role;
+
 CREATE TABLE IF NOT EXISTS agent_job_checkpoints (
     job_id TEXT NOT NULL REFERENCES agent_jobs(job_id) ON DELETE CASCADE,
     checkpoint_key TEXT NOT NULL,

@@ -184,7 +184,7 @@ Both agents use PostgreSQL via Supabase PostgREST (service-role key, backend onl
 - `draft_versions`, `learning_insights`, `learning_events` — Learning Agent
 - `campaign_optimization_insights`, `optimization_recommendation_adoptions` — Optimization layer
 
-Migrations are numbered in `migrations/NNN_*.sql` and tracked in git. Research has 001-014 (including both 006 files; 014 adds `companies.business_category`); 010 adds owner-fenced durable job checkpoints used by the independent `csg.worker` Cloud Run service. Outreach has 001-010, `014_sender_email.sql`, `015_calendly_deleted_events.sql` and the optional `014b_backfill_sender_email.sql` (only valid if every past send came from the single default account); 011-013 were folded into `schema.sql` and deleted. `schema.sql` in each agent is the full current schema and is safe to re-run on an existing project.
+Migrations are numbered in `migrations/NNN_*.sql` and tracked in git. Research has 001-015 (including both 006 files; 014 adds `companies.business_category`; 015 adds `enqueue_resume_job`, the advisory-lock admission function for domain-scoped resume jobs -- the API falls back to its pre-015 reserve/arbitrate path when the function is absent, so code and schema can be applied in either order); 010 adds owner-fenced durable job checkpoints used by the independent `csg.worker` Cloud Run service. Outreach has 001-010, `014_sender_email.sql`, `015_calendly_deleted_events.sql` and the optional `014b_backfill_sender_email.sql` (only valid if every past send came from the single default account); 011-013 were folded into `schema.sql` and deleted. `schema.sql` in each agent is the full current schema and is safe to re-run on an existing project.
 
 ## Common issues & solutions
 

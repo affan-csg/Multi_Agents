@@ -8,7 +8,9 @@ progress from the Supabase ledger, so API instances can scale independently.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
+import time
 import logging
 import os
 import threading
@@ -22,7 +24,7 @@ from fastapi import FastAPI, Header, HTTPException, Response, WebSocket, WebSock
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, model_validator
 
-from . import contacts as contacts_mod, db, discover as discover_mod, qualify as qualify_mod
+from . import contacts as contacts_mod, db, dedupe as dedupe_mod, discover as discover_mod, qualify as qualify_mod
 from . import export_excel, export_pdf
 from .ats import normalize_domain
 from .config import load_config, update_icp_basics
@@ -39,6 +41,27 @@ from .outreach_client import OutreachClientError
 _MAIN_LOOP: Optional[asyncio.AbstractEventLoop] = None
 _RECOVERY_INTERVAL_SECONDS = 15
 _JOB_HEARTBEAT_INTERVAL_SECONDS = min(60, jobs.LEASE_SECONDS // 3)
+
+# --- domain-scoped resume ---------------------------------------------------
+# Ceiling on distinct stalled domains a single resume may select. The limit is
+# on distinct work, not raw list length: duplicates collapse while normalizing.
+MAX_RESUME_DOMAINS = 3
+# Status a resume job is created in while its overlap is being arbitrated. No
+# worker claims it (jobs.recoverable only looks at pending/stale-running/
+# expiring-quota_blocked), so a request that dies mid-arbitration can never
+# leave spend the worker would pick up later.
+_RESUME_RESERVATION_STATUS = "reserving"
+# A reservation older than this belongs to a request that never finished
+# (process died); it no longer blocks a new resume and is ignored.
+_RESUME_RESERVATION_STALE_SECONDS = 120
+# PostgREST has no cross-row transaction, so two requests that insert a
+# reservation at almost the same moment can each read the run before the other
+# has inserted -- and then both promote. Waiting briefly before arbitrating lets
+# both rows land first, so every racer sees the same committed set and the
+# job-id tie-break in _release_reservation decides for all of them. The cost is
+# a sub-second delay on a human-triggered resume only.
+_RESUME_ARBITRATION_SETTLE_SECONDS = 0.15
+_RESUME_LIVE_STATUSES = ("pending", "running", "quota_blocked")
 logger = logging.getLogger(__name__)
 
 
@@ -290,6 +313,17 @@ class SaveRequest(BaseModel):
 
 class RenameRunRequest(BaseModel):
     label: str
+
+
+class ResumeRequest(BaseModel):
+    """Optional body for POST /runs/{run_id}/resume.
+
+    Omitted entirely = resume every stalled domain, exactly as before. When
+    present, `domains` must be a non-empty subset of the run's current stalled
+    set (see api.MAX_RESUME_DOMAINS), so a controlled 2-3 company validation can
+    run without touching the rest of the run.
+    """
+    domains: Optional[list[str]] = None
 
 
 class ResearchAssessmentCreateRequest(ResearchAssessmentInput):
@@ -591,12 +625,435 @@ def rename_run(run_id: str, req: RenameRunRequest) -> dict[str, str]:
         conn.close()
 
 
+def _as_utc(value: Any) -> Optional[datetime]:
+    if isinstance(value, datetime):
+        moment = value
+    elif isinstance(value, str) and value:
+        moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    else:
+        return None
+    return moment.replace(tzinfo=timezone.utc) if moment.tzinfo is None else moment.astimezone(timezone.utc)
+
+
+def _normalized(value: Any) -> str:
+    return dedupe_mod.normalize_domain(value)
+
+
+def _domains_of(payload: Any) -> list[str]:
+    """Domains recorded on a job payload, normalized; tolerant of junk because
+    historical payloads are not guaranteed to match what this route writes."""
+    if not isinstance(payload, dict):
+        return []
+    raw = payload.get("domains")
+    if not isinstance(raw, list):
+        return []
+    out: list[str] = []
+    for value in raw:
+        if not isinstance(value, str):
+            continue
+        domain = _normalized(value)
+        if domain and domain not in out:
+            out.append(domain)
+    return out
+
+
+def _selected_resume_domains(req: "ResumeRequest") -> list[str]:
+    """Normalize/validate a caller-supplied subset. Raises 400 on anything the
+    caller can fix; membership against the run's stalled set is checked by the
+    route, which already has it."""
+    raw = req.domains
+    if raw is None:
+        raise HTTPException(400, "domains is required: omit the body to resume every stalled company")
+    if not raw:
+        raise HTTPException(400, "domains must list at least one stalled company")
+    selected: list[str] = []
+    invalid: list[str] = []
+    for value in raw:
+        domain = _normalized(value)
+        if not domain:
+            invalid.append(str(value))
+            continue
+        if domain not in selected:
+            selected.append(domain)
+    if invalid:
+        raise HTTPException(400, detail={
+            "error": "invalid_domains", "domains": invalid,
+            "message": "every domain must be a host name, e.g. 'example.com'",
+        })
+    if len(selected) > MAX_RESUME_DOMAINS:
+        raise HTTPException(400, detail={
+            "error": "too_many_domains", "domains": selected, "max_domains": MAX_RESUME_DOMAINS,
+            "message": f"at most {MAX_RESUME_DOMAINS} distinct companies can be resumed at once",
+        })
+    return selected
+
+
+def _live_resume_jobs(conn: db.SupabaseConn, run_id: str) -> list[dict[str, Any]]:
+    """Jobs for this run that could still write enrichment/scoring for a domain.
+
+    Discover jobs only: they are the ones that carry a domain list. A reservation
+    counts as live only while it is fresh -- an older one belongs to a request
+    whose process died, and must not block this run forever.
+    """
+    rows = conn.select(
+        "agent_jobs", run_id=f"eq.{run_id}",
+        select="job_id,kind,status,request_payload,created_at,updated_at",
+        order="created_at.desc", limit=200,
+    )
+    now = datetime.now(timezone.utc)
+    live: list[dict[str, Any]] = []
+    for row in rows:
+        if row.get("kind") != "discover":
+            continue
+        status = row.get("status")
+        if status in _RESUME_LIVE_STATUSES:
+            live.append(row)
+            continue
+        if status == _RESUME_RESERVATION_STATUS:
+            seen = _as_utc(row.get("updated_at")) or _as_utc(row.get("created_at"))
+            if seen is not None and (now - seen).total_seconds() <= _RESUME_RESERVATION_STALE_SECONDS:
+                live.append(row)
+    return live
+
+
+def _resume_overlap(conn: db.SupabaseConn, run_id: str, domains: list[str], *,
+                    exclude_job_id: Optional[str] = None,
+                    include_reservations: bool = True) -> list[dict[str, Any]]:
+    """Live jobs for this run that cover any of `domains`.
+
+    `include_reservations=False` is the pre-insert fast path: before this request
+    owns a job id it cannot take part in the tie-break between racing
+    reservations, so another reservation must not short-circuit it -- only
+    committed work (`pending`/`running`/`quota_blocked`) can.
+    """
+    wanted = set(domains)
+    rows = _live_resume_jobs(conn, run_id)
+    if not include_reservations:
+        rows = [row for row in rows if row.get("status") in _RESUME_LIVE_STATUSES]
+    return [
+        row for row in rows
+        if row.get("job_id") != exclude_job_id
+        and wanted & set(_domains_of(row.get("request_payload")))
+    ]
+
+
+def _overlap_detail(rows: list[dict[str, Any]], domains: list[str]) -> dict[str, Any]:
+    overlapping = sorted({d for row in rows for d in _domains_of(row.get("request_payload"))} & set(domains))
+    return {
+        "error": "overlapping_job_live",
+        "message": "another job for this run is already working on these companies",
+        "domains": overlapping,
+        "jobs": [
+            {"job_id": row.get("job_id"), "status": row.get("status"),
+             "domains": _domains_of(row.get("request_payload"))}
+            for row in rows
+        ],
+    }
+
+
+def _released(conn: db.SupabaseConn, job_id: str) -> bool:
+    """True when a reservation no longer needs releasing: another writer already
+    promoted it (a same-key retry, or the winner of an insert race)."""
+    rows = conn.select("agent_jobs", job_id=f"eq.{job_id}", select="status", limit=1)
+    status = rows[0].get("status") if rows else None
+    return status is not None and status not in (_RESUME_RESERVATION_STATUS, "cancelled")
+
+
+def _release_reservation(conn: db.SupabaseConn, job_id: str, run_id: str,
+                         selected: list[str], *, settle: bool = False) -> tuple[bool, Optional[dict[str, Any]]]:
+    """Arbitrate one reservation against everything committed for this run, then
+    promote it to "pending" if it wins.
+
+    Returns `(released, conflict)`; `conflict` is the 409 detail when it loses.
+    Two cases return `released=True` with no conflict: this call promoted the
+    row, or a concurrent call (same key) had already released it -- both mean the
+    job is queued exactly once.
+
+    Ties between *racing reservations* (two requests with different keys that
+    both inserted before either arbitrated) are broken deterministically on the
+    lower job_id instead of both aborting, which would otherwise leave neither
+    request queued. Committed work (`pending`/`running`/`quota_blocked`) always
+    wins over a fresh reservation: that job is already going to run.
+
+    `settle` waits out `_RESUME_ARBITRATION_SETTLE_SECONDS` before reading, so a
+    rival that inserted microseconds after this request is still visible. With
+    no such window, a racer whose read lands in that gap sees nothing, promotes,
+    and leaves two jobs queued over the same companies.
+    """
+    if settle and _RESUME_ARBITRATION_SETTLE_SECONDS:
+        time.sleep(_RESUME_ARBITRATION_SETTLE_SECONDS)
+    rows = _resume_overlap(conn, run_id, selected, exclude_job_id=job_id)
+    blocking = [row for row in rows if row.get("status") in _RESUME_LIVE_STATUSES]
+    if blocking:
+        return False, _overlap_detail(blocking, selected)
+    reserving = [row for row in rows if row.get("status") == _RESUME_RESERVATION_STATUS]
+    if any(str(row.get("job_id")) < job_id for row in reserving):
+        return False, _overlap_detail(reserving, selected)
+    promoted = conn.update_returning(
+        "agent_jobs",
+        {"status": "pending", "updated_at": datetime.now(timezone.utc).isoformat()},
+        job_id=f"eq.{job_id}", status=f"eq.{_RESUME_RESERVATION_STATUS}",
+    )
+    if promoted or _released(conn, job_id):
+        return True, None
+    return False, {
+        "error": "resume_reservation_lost", "job_id": job_id,
+        "message": "the queued job changed state before it could be released to the worker",
+    }
+
+
+def _resume_replay(row: dict[str, Any], run_id: str, selected: list[str],
+                   stalled_count: int, conn: Optional[db.SupabaseConn] = None) -> dict[str, Any]:
+    """Answer a repeated Idempotency-Key. jobs.create matches keys only, so the
+    stored payload has to be compared here -- a reused key with a different
+    company set must never silently hand back the earlier job."""
+    stored = _domains_of(row.get("request_payload"))
+    if row.get("run_id") != run_id or set(stored) != set(selected):
+        raise HTTPException(409, detail={
+            "error": "idempotency_key_conflict",
+            "message": "this Idempotency-Key was already used for a different request",
+            "job_id": row.get("job_id"), "run_id": run_id,
+            "stored_domains": sorted(stored), "requested_domains": sorted(selected),
+        })
+    if row.get("status") == _RESUME_RESERVATION_STATUS and conn is not None:
+        # The key was claimed by an attempt that never finished queueing it (its
+        # process died, or this is the loser of the insert race and the winner
+        # has not released it yet). Finish the arbitration now: handing back a
+        # "reserving" job_id would tell the caller a resume was queued that no
+        # worker can ever claim.
+        job_id = row["job_id"]
+        try:
+            released, conflict = _release_reservation(conn, job_id, run_id, selected)
+            if not released:
+                raise HTTPException(409, detail=conflict or {
+                    "error": "resume_reservation_lost", "job_id": job_id,
+                    "message": "the queued job could not be released to the worker",
+                })
+        except Exception:
+            _abort_reservation(conn, job_id)
+            raise
+    return {"job_id": row["job_id"], "run_id": run_id, "stalled_count": stalled_count,
+            "selected_domains": list(selected), "idempotent_replay": True}
+
+
+def _abort_reservation(conn: db.SupabaseConn, job_id: str) -> None:
+    """Cancel our own un-promoted reservation so nothing is left claimable.
+
+    Conditional on the row still being "reserving": if it was promoted or
+    cancelled concurrently there is nothing of ours left to undo.
+    """
+    now = datetime.now(timezone.utc).isoformat()
+    with contextlib.suppress(Exception):
+        conn.update_returning(
+            "agent_jobs",
+            {"status": "cancelled", "error": "Resume request lost arbitration before it was queued.",
+             "finished_at": now, "updated_at": now},
+            job_id=f"eq.{job_id}", status=f"eq.{_RESUME_RESERVATION_STATUS}",
+        )
+
+
+def _rpc_unavailable(exc: Exception) -> bool:
+    """True when the database has not had migration 015 applied yet.
+
+    PostgREST answers a missing function with 404 / PGRST202. Treating only that
+    as "fall back" keeps a real failure (constraint, permission, timeout) from
+    being silently downgraded to the weaker path.
+    """
+    text = str(exc)
+    return "PGRST202" in text or (
+        "enqueue_resume_job" in text and ("404" in text or "Could not find the function" in text)
+    )
+
+
+def _admit_resume(conn: db.SupabaseConn, run_id: str, domains: list[str],
+                  idempotency_key: Optional[str]) -> dict[str, Any]:
+    """Queue work through the database's atomic admission function.
+
+    enqueue_resume_job (migration 015) takes a transaction-scoped advisory lock
+    per requested domain -- and one per Idempotency-Key -- then checks overlap
+    and inserts inside that single transaction. Two simultaneous requests are
+    serialized by the database itself, so no timing window exists in which both
+    could queue work over the same company, and a request that dies releases its
+    lock on rollback instead of leaving a reservation behind.
+
+    Both resume flavours go through it: a subset, and a whole-run resume whose
+    `domains` are every currently stalled company. That is what stops a full-run
+    resume and a scoped one from being admitted at the same time.
+    """
+    return conn.rpc("enqueue_resume_job", {
+        "p_job_id": str(uuid.uuid4()),
+        "p_run_id": run_id,
+        "p_domains": list(domains),
+        "p_total": len(domains),
+        "p_idempotency_key": idempotency_key,
+    })
+
+
+def _admission_conflict(outcome: dict[str, Any], run_id: str, domains: list[str]) -> dict[str, Any]:
+    """Shape the function's `conflict` result like the older overlap detail."""
+    rows = [
+        {"job_id": job.get("job_id"), "status": job.get("status"),
+         "request_payload": {"run_id": run_id, "domains": list(job.get("domains") or [])}}
+        for job in outcome.get("jobs") or []
+    ]
+    return _overlap_detail(rows, domains)
+
+
+def _start_scoped_resume(conn: db.SupabaseConn, run_id: str, selected: list[str],
+                         stalled_count: int, idempotency_key: Optional[str]) -> dict[str, Any]:
+    """Queue a resume for a validated subset, atomically with overlap detection."""
+    if not idempotency_key:
+        raise HTTPException(400, detail={
+            "error": "idempotency_key_required",
+            "message": "resuming a subset of domains requires an Idempotency-Key header",
+        })
+    existing = conn.select("agent_jobs", idempotency_key=f"eq.{idempotency_key}", limit=1)
+    if existing:
+        return _resume_replay(existing[0], run_id, selected, stalled_count, conn)
+
+    try:
+        outcome = _admit_resume(conn, run_id, selected, idempotency_key) or {}
+    except Exception as exc:
+        if not _rpc_unavailable(exc):
+            raise
+        logger.warning("enqueue_resume_job is not installed (%s); using the reservation fallback", exc)
+        return _start_scoped_resume_fallback(conn, run_id, selected, stalled_count, idempotency_key)
+
+    status = outcome.get("status")
+    if status == "queued":
+        job_id = outcome["job_id"]
+        log_event("resume_job_created", run_id=run_id, job_id=job_id,
+                  stalled_count=stalled_count, selected_domains=list(selected),
+                  scoped=True, arbiter="database_lock")
+        return {"job_id": job_id, "run_id": run_id, "stalled_count": stalled_count,
+                "selected_domains": list(selected)}
+    if status == "existing":
+        return _resume_replay(outcome["job"], run_id, selected, stalled_count, conn)
+    if status == "conflict":
+        raise HTTPException(409, detail=_admission_conflict(outcome, run_id, selected))
+    raise HTTPException(500, detail={
+        "error": "unexpected_admission_result",
+        "message": "the resume admission function returned an unrecognized result",
+    })
+
+
+def _start_full_resume(conn: db.SupabaseConn, run_id: str, stalled: list[str],
+                       idempotency_key: Optional[str]) -> dict[str, Any]:
+    """Resume every stalled company, through the same admission as a subset.
+
+    The response keeps the original three fields, and with nothing overlapping
+    the result is exactly what it always was: one pending job over all stalled
+    domains, no idempotency key required. What changes is that a full-run resume
+    can no longer be admitted while a scoped (or another full-run) job is live
+    over any of those companies -- it returns 409 instead of silently queueing
+    duplicate work.
+    """
+    try:
+        outcome = _admit_resume(conn, run_id, stalled, idempotency_key) or {}
+    except Exception as exc:
+        if not _rpc_unavailable(exc):
+            raise
+        logger.warning("enqueue_resume_job is not installed (%s); using the fallback", exc)
+        return _start_full_resume_fallback(conn, run_id, stalled, idempotency_key)
+
+    status = outcome.get("status")
+    if status == "queued":
+        job_id = outcome["job_id"]
+        # Telemetry keeps only the size here: a full-run payload can be long.
+        log_event("resume_job_created", run_id=run_id, job_id=job_id,
+                  stalled_count=len(stalled), scoped=False, arbiter="database_lock")
+        return {"job_id": job_id, "run_id": run_id, "stalled_count": len(stalled)}
+    if status == "existing":
+        # Same key as an earlier request: hand back that job, as jobs.create did.
+        return {"job_id": outcome["job"]["job_id"], "run_id": run_id,
+                "stalled_count": len(stalled)}
+    if status == "conflict":
+        raise HTTPException(409, detail=_admission_conflict(outcome, run_id, stalled))
+    raise HTTPException(500, detail={
+        "error": "unexpected_admission_result",
+        "message": "the resume admission function returned an unrecognized result",
+    })
+
+
+def _start_full_resume_fallback(conn: db.SupabaseConn, run_id: str, stalled: list[str],
+                                idempotency_key: Optional[str]) -> dict[str, Any]:
+    """Pre-015 path for a whole-run resume.
+
+    LIMITATION, stated plainly: without enqueue_resume_job there is no lock, so
+    this can only refuse a *detected* overlap -- it cannot make two interleaved
+    requests mutually exclusive. A full-run and a scoped request that pass their
+    checks at the same moment can still both be queued. It never claims
+    otherwise: the 409 is returned whenever a live job is visible, and the log
+    records that the weaker path was used.
+    """
+    overlap = _resume_overlap(conn, run_id, stalled)
+    if overlap:
+        raise HTTPException(409, detail=_overlap_detail(overlap, stalled))
+
+    job = _new_job(kind="discover", run_id=run_id,
+                   payload={"run_id": run_id, "domains": stalled},
+                   idempotency_key=idempotency_key, total=len(stalled))
+    return {"job_id": job.job_id, "run_id": run_id, "stalled_count": len(stalled)}
+
+
+def _start_scoped_resume_fallback(conn: db.SupabaseConn, run_id: str, selected: list[str],
+                                  stalled_count: int, idempotency_key: Optional[str]) -> dict[str, Any]:
+    """Pre-015 path: reserve -> arbitrate -> promote, with a settle window.
+
+    Used only when the database has no enqueue_resume_job function, so code and
+    schema can be deployed in either order. It is best-effort by construction
+    (PostgREST has no multi-statement transaction); the database function is the
+    correctness guarantee.
+    """
+    overlap = _resume_overlap(conn, run_id, selected, include_reservations=False)
+    if overlap:
+        raise HTTPException(409, detail=_overlap_detail(overlap, selected))
+
+    row = jobs.create(
+        conn, kind="discover", run_id=run_id,
+        payload={"run_id": run_id, "domains": list(selected)},
+        total=len(selected), idempotency_key=idempotency_key,
+        status=_RESUME_RESERVATION_STATUS,
+    )
+    if not row.get("_created", True):
+        # Lost the insert race for this key: the winner's row is authoritative.
+        return _resume_replay(row, run_id, selected, stalled_count, conn)
+
+    job_id = row["job_id"]
+    try:
+        released, conflict = _release_reservation(conn, job_id, run_id, selected, settle=True)
+        if not released:
+            raise HTTPException(409, detail=conflict or {
+                "error": "resume_reservation_lost", "job_id": job_id,
+                "message": "the queued job changed state before it could be released to the worker",
+            })
+    except Exception:
+        _abort_reservation(conn, job_id)
+        raise
+
+    log_event("resume_job_created", run_id=run_id, job_id=job_id,
+              stalled_count=stalled_count, selected_domains=list(selected), scoped=True)
+    return {"job_id": job_id, "run_id": run_id, "stalled_count": stalled_count,
+            "selected_domains": list(selected)}
+
+
 @app.post("/runs/{run_id}/resume")
-def resume_run(run_id: str, idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key")) -> dict[str, Any]:
+def resume_run(run_id: str, req: Optional[ResumeRequest] = None,
+               idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key")) -> dict[str, Any]:
     """Continue a stalled run when Gemini processing previously failed.
 
     Re-enriches only the selected domains and reruns them through the scoring
     pipeline under the same run_id. Tavily/Groq fallback processing is disabled.
+
+    With no body this resumes every stalled company, unchanged -- same request
+    contract, same response fields. With `{"domains": [...]}` it resumes only
+    that subset, which must be drawn from the run's current stalled set and
+    needs an Idempotency-Key.
+
+    Both flavours go through the same admission (migration 015's
+    enqueue_resume_job), so a full-run resume and a scoped one can never both be
+    queued over the same company: the second returns 409 with the overlapping
+    job and domains.
     """
     if run_id == "all":
         raise HTTPException(400, "'all' is not a real run and cannot be resumed")
@@ -608,12 +1065,19 @@ def resume_run(run_id: str, idempotency_key: Optional[str] = Header(default=None
         stalled = db.stalled_companies(conn, run_id)
         if not stalled:
             raise HTTPException(400, "this run has nothing left to resume -- every company was already researched")
+        if req is not None:
+            selected = _selected_resume_domains(req)
+            not_stalled = [domain for domain in selected if domain not in set(stalled)]
+            if not_stalled:
+                raise HTTPException(400, detail={
+                    "error": "domains_not_stalled", "domains": not_stalled,
+                    "stalled_count": len(stalled),
+                    "message": "every domain must be currently stalled in this run",
+                })
+            return _start_scoped_resume(conn, run_id, selected, len(stalled), idempotency_key)
+        return _start_full_resume(conn, run_id, stalled, idempotency_key)
     finally:
         conn.close()
-
-    job = _new_job(kind="discover", run_id=run_id, payload={"run_id": run_id, "domains": stalled},
-                   idempotency_key=idempotency_key, total=len(stalled))
-    return {"job_id": job.job_id, "run_id": run_id, "stalled_count": len(stalled)}
 
 
 def _delete_from_outreach(run_id: str) -> Optional[dict[str, Any]]:

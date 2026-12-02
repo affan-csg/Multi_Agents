@@ -26,12 +26,18 @@ def create(
     run_id: Optional[str] = None,
     total: int = 0,
     idempotency_key: Optional[str] = None,
+    status: str = "pending",
 ) -> dict[str, Any]:
+    """Insert a durable job row. `status` defaults to "pending", which is what
+    every existing caller wants; the domain-scoped resume path opens its rows
+    as "reserving" so the worker cannot claim them until arbitration finishes
+    (see api._start_scoped_resume).
+    """
     job_id = str(uuid.uuid4())
     now = utcnow()
     row = {
         "job_id": job_id, "kind": kind, "run_id": run_id,
-        "status": "pending", "done": 0, "total": total,
+        "status": status, "done": 0, "total": total,
         "request_payload": payload, "idempotency_key": idempotency_key,
         "created_at": _iso(now), "updated_at": _iso(now),
     }
