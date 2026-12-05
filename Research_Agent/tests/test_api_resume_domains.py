@@ -682,8 +682,8 @@ def test_replay_of_an_orphaned_reservation_yields_to_a_live_job(conn, client):
 
 def test_scoped_job_enriches_exactly_the_selected_domains(conn, client, monkeypatch):
     """The worker's resume runner receives the queued subset, and its checkpoint
-    adapter is bound to this job -- so a scoped job can only reach its own
-    `enrich:<domain>` keys and never a sibling's."""
+    loader resolves keys across the original discovery job and the resume job
+    via get_checkpoint_for_resume (run_id, resume_job_id, key)."""
     _resume(client, {"domains": ["callrail.com", "bark.us"]}, key="subset-dispatch")
     row = conn.tables["agent_jobs"][-1]
     queued = row["request_payload"]["domains"]
@@ -711,14 +711,106 @@ def test_scoped_job_enriches_exactly_the_selected_domains(conn, client, monkeypa
     monkeypatch.setattr(api, "load_config", lambda: object())
     monkeypatch.setattr(api, "_start_job_heartbeat", lambda _job, _worker_id: None)
     monkeypatch.setattr(api.Job, "publish", lambda self, worker_id, **updates: True)
-    monkeypatch.setattr(api.jobs, "get_checkpoint", lambda _conn, job_id, key: seen_checkpoints.append((job_id, key)))
+    monkeypatch.setattr(api.jobs, "get_checkpoint_for_resume",
+                        lambda _conn, run_id, resume_job_id, key: seen_checkpoints.append((run_id, resume_job_id, key)))
 
     job = api.Job(job_id=row["job_id"], kind="discover", run_id=RUN, loop=None)
     api._run_resume_job(job, RUN, queued)
 
     assert seen_resume == {"run_id": RUN, "domains": ["callrail.com", "bark.us"]}
-    assert seen_checkpoints == [(row["job_id"], "enrich:bark.us")]
+    assert seen_checkpoints == [(RUN, row["job_id"], "enrich:bark.us")]
     assert "onetrust.com" not in seen_resume["domains"]
+
+
+def test_resume_checkpoint_resolves_across_original_and_resume_job_ids():
+    """D0 regression: a checkpoint written by the original discovery job must be
+    visible to a resume job with a different job_id via get_checkpoint_for_resume.
+
+    PK is (job_id, checkpoint_key), so get_checkpoint(resume_id, key) would find
+    nothing.  get_checkpoint_for_resume falls back to scanning other discover
+    jobs in the same run."""
+    original_job_id = "job-original-disc"
+    resume_job_id = "job-resume-new-uuid"
+
+    conn = _FakeConn({
+        "agent_jobs": [
+            {
+                "job_id": original_job_id, "kind": "discover", "run_id": RUN,
+                "status": "done", "done": 10, "total": 10,
+                "request_payload": {}, "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-01T00:10:00Z",
+            },
+            {
+                "job_id": resume_job_id, "kind": "discover", "run_id": RUN,
+                "status": "running", "done": 0, "total": 2,
+                "request_payload": {"domains": ["bark.us"]},
+                "created_at": "2026-01-02T00:00:00Z",
+                "updated_at": "2026-01-02T00:00:00Z",
+            },
+        ],
+        "agent_job_checkpoints": [
+            {
+                "job_id": original_job_id,
+                "checkpoint_key": "enrich:bark.us",
+                "status": "done",
+                "payload": {"summary": "needs_review", "counts": {"verified": 0}},
+            },
+        ],
+    })
+
+    # Resume job finds the checkpoint written by the original job
+    result = jobs.get_checkpoint_for_resume(conn, RUN, resume_job_id, "enrich:bark.us")
+    assert result is not None
+    assert result["job_id"] == original_job_id
+    assert result["checkpoint_key"] == "enrich:bark.us"
+
+    # A key that doesn't exist anywhere returns None
+    result = jobs.get_checkpoint_for_resume(conn, RUN, resume_job_id, "enrich:nonexistent.com")
+    assert result is None
+
+
+def test_resume_checkpoint_prefers_own_job_over_original():
+    """When the resume job has already written its own checkpoint for a domain,
+    that takes precedence over the original job's checkpoint."""
+    original_job_id = "job-original"
+    resume_job_id = "job-resume"
+
+    conn = _FakeConn({
+        "agent_jobs": [
+            {
+                "job_id": original_job_id, "kind": "discover", "run_id": RUN,
+                "status": "done", "done": 10, "total": 10,
+                "request_payload": {}, "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-01T00:10:00Z",
+            },
+            {
+                "job_id": resume_job_id, "kind": "discover", "run_id": RUN,
+                "status": "running", "done": 0, "total": 1,
+                "request_payload": {"domains": ["bark.us"]},
+                "created_at": "2026-01-02T00:00:00Z",
+                "updated_at": "2026-01-02T00:00:00Z",
+            },
+        ],
+        "agent_job_checkpoints": [
+            {
+                "job_id": original_job_id,
+                "checkpoint_key": "enrich:bark.us",
+                "status": "done",
+                "payload": {"summary": "needs_review", "counts": {"verified": 0}},
+            },
+            {
+                "job_id": resume_job_id,
+                "checkpoint_key": "enrich:bark.us",
+                "status": "done",
+                "payload": {"summary": "complete", "counts": {"verified": 5}},
+            },
+        ],
+    })
+
+    result = jobs.get_checkpoint_for_resume(conn, RUN, resume_job_id, "enrich:bark.us")
+    assert result is not None
+    assert result["job_id"] == resume_job_id
+    assert result["payload"]["summary"] == "complete"
 
 
 def test_scoped_job_is_routed_to_the_resume_runner_by_its_payload(monkeypatch):

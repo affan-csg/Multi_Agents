@@ -254,3 +254,37 @@ def worker_id() -> str:
 
 def new_run_id() -> str:
     return f"disc-{uuid.uuid4().hex}"
+
+
+def get_checkpoint_for_resume(
+    conn: SupabaseConn,
+    run_id: str,
+    resume_job_id: str,
+    checkpoint_key: str,
+) -> Optional[dict[str, Any]]:
+    """Resolve an enrichment checkpoint for a scoped resume.
+
+    Writes remain associated with ``resume_job_id``, but enrichment checkpoints
+    are created by the original discovery job.  Prefer a checkpoint already
+    written by this resume attempt, then fall back to the newest original job
+    row for the same run that still carries the requested key.
+    """
+    exact = get_checkpoint(conn, resume_job_id, checkpoint_key)
+    if exact:
+        return exact
+
+    rows = conn.select(
+        TABLE,
+        run_id=f"eq.{run_id}",
+        kind="eq.discover",
+        order="created_at.desc",
+        limit=100,
+    )
+    for row in rows:
+        job_id = row.get("job_id")
+        if not job_id or job_id == resume_job_id:
+            continue
+        checkpoint = get_checkpoint(conn, job_id, checkpoint_key)
+        if checkpoint:
+            return checkpoint
+    return None

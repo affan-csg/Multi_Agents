@@ -45,9 +45,8 @@ def test_stage_timeout_stops_at_one_call_and_preserves_earlier_values(gemini_key
     failure = asyncio.run(research.enrich_company_firmographics(company))
 
     assert failure == "timeout"
-    # The run stops at the failed stage instead of spending the remaining calls.
-    assert calls == ["identity"]
-    assert company.research_outcomes["_metrics"]["provider_calls"] == 1
+    # Independent stages continue after a failure (D2). All stages attempt.
+    assert calls == ["identity", "financials", "profile", "gap_fill"]
     assert company.research_outcomes["_summary"]["status"] == "research_incomplete"
     # A value established earlier is never lost by the failed re-run.
     assert company.employee_count.value == 50
@@ -85,7 +84,10 @@ def test_a_failed_run_does_not_reask_a_completed_stage(gemini_keys, monkeypatch)
 
     asyncio.run(research.enrich_company_firmographics(company))
 
-    assert calls == ["identity", "financials"]
+    # With independent stages (D2), all stages run even when one fails.
+    assert "identity" in calls
+    assert "financials" in calls
+    assert "profile" in calls
     assert calls.count("identity") == 1
 
 
@@ -217,7 +219,11 @@ def test_stage_callback_reports_every_stage_result(gemini_keys, monkeypatch):
         company, stage_callback=lambda stage, reason: events.append((stage, reason)),
     ))
 
-    assert events == [("identity", None), ("financials", "timeout")]
+    # With independent stages (D2), all stages run. financials fails, others succeed.
+    assert ("identity", None) in events
+    assert ("financials", "timeout") in events
+    assert ("profile", None) in events
+    assert len(events) >= 3
 
 
 def test_a_new_run_does_not_inherit_an_old_schema_gap_list(gemini_keys, monkeypatch):
@@ -233,3 +239,177 @@ def test_a_new_run_does_not_inherit_an_old_schema_gap_list(gemini_keys, monkeypa
     asyncio.run(research.enrich_company_firmographics(company))
 
     assert "_missing_response_fields" not in company.research_outcomes
+
+
+# ---------------------------------------------------------------------------
+# D1 regression: ungrounded and empty stages report honest failure reasons
+# ---------------------------------------------------------------------------
+
+def test_empty_response_stage_reports_empty_response_reason(gemini_keys, monkeypatch):
+    """D1: a stage returning no text must report 'empty_response', not None."""
+    reasons: dict[str, str | None] = {}
+
+    async def fake_stage(company, stage, fields, prompt, **_kwargs):
+        if stage == "identity":
+            return research._stage_result("empty_response", 1, set())
+        return research._stage_result(None, 1, set())
+
+    monkeypatch.setattr(research, "_enrich_stage", fake_stage)
+    company = Company(domain="acme.com", name="Acme")
+
+    result = asyncio.run(research.enrich_company_firmographics(
+        company, stage_callback=lambda s, r: reasons.__setitem__(s, r),
+    ))
+
+    assert result == "empty_response"
+    assert reasons["identity"] == "empty_response"
+    assert reasons["financials"] is None
+    assert reasons["profile"] is None
+
+
+def test_ungrounded_response_stage_reports_ungrounded_reason(gemini_keys, monkeypatch):
+    """D1: a stage with webSearchQueries but no grounding supports must report
+    'ungrounded_response', not None."""
+    reasons: dict[str, str | None] = {}
+
+    async def fake_stage(company, stage, fields, prompt, **_kwargs):
+        if stage == "financials":
+            return research._stage_result("ungrounded_response", 1, set())
+        return research._stage_result(None, 1, set())
+
+    monkeypatch.setattr(research, "_enrich_stage", fake_stage)
+    company = Company(domain="acme.com", name="Acme")
+
+    result = asyncio.run(research.enrich_company_firmographics(
+        company, stage_callback=lambda s, r: reasons.__setitem__(s, r),
+    ))
+
+    assert result == "ungrounded_response"
+    assert reasons["identity"] is None
+    assert reasons["financials"] == "ungrounded_response"
+    assert reasons["profile"] is None
+
+
+# ---------------------------------------------------------------------------
+# D2 regression: independent stages continue after ordinary failures
+# ---------------------------------------------------------------------------
+
+def test_independent_stages_continue_after_ordinary_failure(gemini_keys, monkeypatch):
+    """D2: a failure in an earlier stage must not prevent later stages from
+    running. Only GeminiQuotaBlocked/GeminiRetryLater abort the loop."""
+    stages_run: list[str] = []
+
+    async def fake_stage(company, stage, fields, prompt, **_kwargs):
+        stages_run.append(stage)
+        if stage == "identity":
+            return research._stage_result("request_error", 1, set())
+        return research._stage_result(None, 1, set())
+
+    monkeypatch.setattr(research, "_enrich_stage", fake_stage)
+    company = Company(domain="acme.com", name="Acme")
+
+    result = asyncio.run(research.enrich_company_firmographics(company))
+
+    assert result == "request_error"
+    assert "identity" in stages_run
+    assert "financials" in stages_run
+    assert "profile" in stages_run
+    summary = company.research_outcomes["_summary"]
+    assert summary["stage_failures"]["identity"] == "request_error"
+    assert "financials" not in summary.get("stage_failures", {})
+    assert "profile" not in summary.get("stage_failures", {})
+
+
+def test_gap_fill_runs_even_after_stage_failure(gemini_keys, monkeypatch):
+    """D2: gap-fill must run when gaps remain, regardless of earlier failures."""
+    stages_run: list[str] = []
+
+    async def fake_stage(company, stage, fields, prompt, **_kwargs):
+        stages_run.append(stage)
+        if stage == "financials":
+            return research._stage_result("timeout", 1, set())
+        return research._stage_result(None, 1, set())
+
+    monkeypatch.setattr(research, "_enrich_stage", fake_stage)
+    company = Company(domain="acme.com", name="Acme")
+
+    asyncio.run(research.enrich_company_firmographics(company))
+
+    assert "gap_fill" in stages_run
+
+
+# ---------------------------------------------------------------------------
+# Single-key quota regression: both daily and monthly/project quota errors
+# propagate (pause the job) rather than attempting any key rotation --
+# there is exactly one GEMINI_API_KEY in this architecture.
+# ---------------------------------------------------------------------------
+
+def test_daily_quota_error_propagates_for_queue_to_pause(gemini_keys, monkeypatch):
+    """A daily-quota GeminiQuotaBlocked must propagate out of
+    enrich_company_firmographics so the caller (discover.py/worker) can
+    checkpoint the job as queued and retry after quota resets -- single-key
+    architecture has no second key to try."""
+    from csg.gemini_queue import GeminiQuotaBlocked
+    stages_run: list[str] = []
+
+    async def fake_stage(company, stage, fields, prompt, **_kwargs):
+        stages_run.append(stage)
+        raise GeminiQuotaBlocked("daily_quota")
+
+    monkeypatch.setattr(research, "_enrich_stage", fake_stage)
+    company = Company(domain="acme.com", name="Acme")
+
+    with pytest.raises(GeminiQuotaBlocked, match="daily"):
+        asyncio.run(research.enrich_company_firmographics(company))
+    # Only the first stage is attempted -- no retry against a second key.
+    assert stages_run == ["identity"]
+
+
+def test_monthly_quota_error_reraises_immediately(gemini_keys, monkeypatch):
+    """A GeminiQuotaBlocked with classification='monthly_quota' (project-level)
+    must re-raise immediately -- there is no key to rotate to."""
+    from csg.gemini_queue import GeminiQuotaBlocked
+
+    async def fake_stage(company, stage, fields, prompt, **_kwargs):
+        raise GeminiQuotaBlocked("monthly_quota")
+
+    monkeypatch.setattr(research, "_enrich_stage", fake_stage)
+    company = Company(domain="acme.com", name="Acme")
+
+    with pytest.raises(GeminiQuotaBlocked, match="monthly"):
+        asyncio.run(research.enrich_company_firmographics(company))
+
+
+def test_quota_pause_preserves_earlier_verified_stage_values(gemini_keys, monkeypatch):
+    """When quota is exhausted mid-run, facts verified by earlier stages in
+    this same attempt must survive the pause -- resuming after quota reset
+    must not have to re-pay for already-verified fields."""
+    from csg.gemini_queue import GeminiQuotaBlocked
+
+    async def fake_stage(company, stage, fields, prompt, **_kwargs):
+        if stage == "identity":
+            company.employee_count = ProvenanceValue(
+                value=50, source="gemini_grounded_search",
+                url="https://acme.com/about", confidence="high",
+            )
+            return research._stage_result(None, 1, set())
+        raise GeminiQuotaBlocked("daily_quota")
+
+    monkeypatch.setattr(research, "_enrich_stage", fake_stage)
+    company = Company(domain="acme.com", name="Acme")
+
+    with pytest.raises(GeminiQuotaBlocked):
+        asyncio.run(research.enrich_company_firmographics(company))
+
+    assert company.employee_count.value == 50
+    assert company.employee_count.source == "gemini_grounded_search"
+
+
+def test_single_key_pool_has_no_second_key_to_rotate_to(gemini_keys):
+    """Confirms the key pool built from env in this test fixture holds
+    exactly one key -- the architectural invariant this whole file assumes."""
+    from csg.discovery.gemini_keys import GeminiKeyPool
+
+    pool = GeminiKeyPool.from_env()
+    assert len(pool) == 1
+    assert not pool.should_advance(Exception("daily quota exceeded"))

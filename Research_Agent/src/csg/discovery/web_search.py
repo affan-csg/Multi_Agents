@@ -144,10 +144,7 @@ class WebSearchProvider(DiscoveryProvider):
         self.fetcher = fetcher
         self.cfg = cfg
         self.run_id = run_id
-        # A single explicit api_key (tests, callers that want one fixed key)
-        # bypasses the pool entirely. Otherwise pull every GEMINI_API_KEY*
-        # var from the environment so a quota-exhausted key can fail over to
-        # the next one instead of failing the whole run.
+        # A single explicit api_key (tests) bypasses env lookup.
         self._explicit_key = api_key
         self._pool = None if api_key else GeminiKeyPool.from_env()
 
@@ -156,8 +153,7 @@ class WebSearchProvider(DiscoveryProvider):
         return "gemini_grounded_search"
 
     # Transient connection failures (TLS handshake drops, connection resets)
-    # are unrelated to key quota and resolve on a same-key retry -- distinct
-    # from _pool.should_advance(), which only fires for daily quota exhaustion.
+    # resolve on a same-key retry.
     _NETWORK_RETRIES = 2
     _NETWORK_RETRY_DELAY = 3.0
 
@@ -205,24 +201,9 @@ class WebSearchProvider(DiscoveryProvider):
         if self._explicit_key is not None:
             return call_with_network_retry(self._explicit_key)
 
-        last_exc: Exception | None = None
         for attempt in self._pool.attempts():
-            try:
-                response = call_with_network_retry(attempt.key)
-                if attempt.index > 1:
-                    print(f"  [WebSearchProvider] key {attempt.index}/{attempt.total} succeeded")
-                return response
-            except Exception as exc:
-                last_exc = exc
-                if isinstance(exc, (GeminiQuotaBlocked, GeminiRetryLater)):
-                    raise
-                if self._pool.should_advance(exc):
-                    print(f"  [WebSearchProvider] key {attempt.index}/{attempt.total} "
-                          f"quota exhausted, trying next key")
-                    self._pool.mark_exhausted(attempt.key)
-                    continue
-                raise
-        raise DiscoveryError(self._pool.exhausted_message()) from last_exc
+            return call_with_network_retry(attempt.key)
+        raise DiscoveryError(self._pool.exhausted_message())
 
     async def discover(self, region: str, limit: int = 100) -> List[CompanyCandidate]:
         """Discover real companies via Gemini AI grounded search."""

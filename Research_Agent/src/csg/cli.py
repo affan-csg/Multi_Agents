@@ -22,7 +22,8 @@ from rich.console import Console
 from rich.table import Table
 
 from . import (contacts as contacts_mod, db, discover as discover_mod, export,
-               pipeline, qualify as qualify_mod, re_research as re_research_mod)
+               pipeline, qualify as qualify_mod, re_research as re_research_mod,
+               rescore as rescore_mod)
 from .config import load_config
 from .discovery import DiscoveryError, research as research_mod
 from .models import provenance_value
@@ -583,8 +584,13 @@ def re_research_cmd(
     force: bool = typer.Option(False, "--force", help="Plan companies even if recently researched."),
     execute: bool = typer.Option(False, "--execute",
                                  help="Actually run the plan (default is a read-only dry run)."),
+    rescore: bool = typer.Option(False, "--rescore",
+                                 help="After each successful re-research, rescore the company under "
+                                      "a new synthetic run_id (never overwrites the original score). "
+                                      "Never qualifies -- run `csg qualify --run <id>` separately."),
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip the confirmation prompt when executing."),
     as_json: bool = typer.Option(False, "--json", help="Print the plan/result as JSON."),
+    config: Optional[Path] = typer.Option(None, "--config", help="ICP config path (for --rescore)."),
 ) -> None:
     """Plan (and optionally run) targeted re-research for stale or incomplete companies.
 
@@ -593,6 +599,7 @@ def re_research_cmd(
     is confirmed.
     """
     conn = db.connect()
+    cfg = _cfg(config) if rescore else None
     try:
         companies = db.all_companies(conn)
         built = re_research_mod.plan(
@@ -634,11 +641,15 @@ def re_research_cmd(
         def enrich(company):
             return asyncio.run(research_mod.enrich_company_firmographics(company))
 
+        def run_rescore(company):
+            return asyncio.run(rescore_mod.rescore_domain(conn, cfg, company.domain))
+
         report = re_research_mod.execute(
             built, execute=True, confirm=confirm,
             load=lambda domain: db.get_company(conn, domain),
             save=lambda company: db.upsert_company(conn, company),
             enrich=enrich,
+            rescore=run_rescore if rescore else None,
         )
         if as_json:
             typer.echo(json.dumps(report))
@@ -651,11 +662,76 @@ def re_research_cmd(
                 f"[yellow]failed[/yellow] {totals.get('failed', 0)}  "
                 f"calls {totals.get('calls', 0)}"
             )
+            if rescore:
+                console.print(f"[green]rescored[/green] {totals.get('rescored', 0)}  "
+                              f"[dim]skipped[/dim] {totals.get('rescore_skipped', 0)}")
             for result in report["results"]:
                 detail = f" ({result['failure_reason']})" if result.get("failure_reason") else ""
                 console.print(f"  {result['domain']}: {result['outcome']}{detail}")
+                rr = result.get("rescore")
+                if rr:
+                    rid_part = f" run_id={rr['run_id']}" if rr.get("run_id") else ""
+                    console.print(f"    rescore: {rr['outcome']}{rid_part}")
     finally:
         conn.close()
+
+
+@app.command()
+def rescore(
+    domain: str,
+    run_id: Optional[str] = typer.Option(
+        None, "--run", "-r",
+        help="Reuse this rescore run_id (e.g. to retry qualification) instead of minting a new one.",
+    ),
+    qualify: bool = typer.Option(
+        False, "--qualify",
+        help="Also qualify this company under the rescore run_id (tier A/B, Gemini call, costs quota).",
+    ),
+    config: Optional[Path] = typer.Option(None, "--config"),
+    as_json: bool = typer.Option(False, "--json", help="Print the result as JSON."),
+) -> None:
+    """Rescore one already-researched company under a new synthetic run_id.
+
+    Writes a NEW `scores` row -- the company's original score (from its
+    discovery run) is left untouched, so history is preserved. No `runs` row
+    is created, so this never appears in `csg report`/the Dashboard run list,
+    and it can't be resumed. Pass --run to reuse an existing rescore id, e.g.
+    retrying --qualify after it failed the first time without re-scoring.
+    Skips (does not error) if the domain was never scored before.
+    """
+    conn = db.connect()
+    cfg = _cfg(config)
+    try:
+        result = asyncio.run(rescore_mod.rescore_domain(
+            conn, cfg, domain, run_id=run_id, qualify=qualify,
+        ))
+    finally:
+        conn.close()
+
+    if as_json:
+        typer.echo(json.dumps(result))
+        return
+
+    outcome = result["outcome"]
+    if outcome == "never_scored":
+        console.print(f"[yellow]{domain} has never been scored -- nothing to rescore[/yellow]")
+        raise typer.Exit(0)
+    if outcome == "missing_company":
+        console.print(f"[red]{domain} not found[/red]")
+        raise typer.Exit(1)
+    if outcome == "score_failed":
+        console.print(f"[red]rescoring failed[/red]: {result.get('error')}")
+        raise typer.Exit(1)
+
+    console.print(
+        f"[green]rescored[/green] {domain}  run_id={result['run_id']}  "
+        f"score={result['score']}  tier={result['tier']}"
+        + ("  [yellow]research_incomplete[/yellow]" if result.get("research_incomplete") else "")
+    )
+    if qualify:
+        qr = result.get("qualification", {})
+        console.print(f"  qualification: {qr.get('outcome')}"
+                      + (f" ({qr['reason']})" if qr.get("reason") else ""))
 
 
 if __name__ == "__main__":

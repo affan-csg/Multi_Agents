@@ -684,6 +684,14 @@ def latest_run_id(conn: SupabaseConn) -> Optional[str]:
     return rows[0]["run_id"] if rows else None
 
 
+def latest_score_for_domain(conn: SupabaseConn, domain: str) -> Optional[dict[str, Any]]:
+    """The domain's most recent score row, across every run_id (discovery or
+    rescore) -- used to find the baseline a standalone rescore replaces, and
+    to confirm a domain has been scored at least once before rescoring it."""
+    rows = conn.select("scores", domain=f"eq.{domain}", order="scored_at.desc", limit=1)
+    return rows[0] if rows else None
+
+
 def stalled_companies(conn: SupabaseConn, run_id: str) -> list[str]:
     """Return domains whose latest enrichment checkpoint records a failure.
 
@@ -721,15 +729,30 @@ def stalled_companies(conn: SupabaseConn, run_id: str) -> list[str]:
 
         for domain, (checkpoint, job_status) in latest.items():
             status = checkpoint.get("status")
-            reason = (checkpoint.get("payload") or {}).get("reason")
-            # A field-level reason means the research finished. Quota, timeout,
-            # parse, and transport failures stay resumable.
+            payload = checkpoint.get("payload") or {}
+            reason = payload.get("reason")
             operational = bool(reason) and not is_field_level_enrichment_reason(reason)
+            completeness = payload.get("completeness") or {}
+            completeness_status = completeness.get("status", "")
+            counts = completeness.get("counts") or {}
+            verified = counts.get("verified", -1)
+            # A done checkpoint with zero verified evidence and an incomplete
+            # summary is research that finished but produced nothing useful.
+            # It must be resumable so a later attempt can try again.
+            zero_evidence_incomplete = (
+                status == "done"
+                and not reason
+                and verified == 0
+                and completeness_status in {
+                    "needs_review", "research_incomplete", "partial",
+                }
+            )
             if (
                 status == "queued"
                 or (status == "failed" and (operational or not reason))
                 or (status == "done" and operational)
                 or (status == "started" and job_status in {"done", "error", "cancelled"})
+                or zero_evidence_incomplete
             ):
                 failed.append(domain)
         return sorted(failed)

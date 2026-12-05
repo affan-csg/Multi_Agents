@@ -79,3 +79,21 @@ def disable_official_site_network(request, monkeypatch):
         return None
 
     monkeypatch.setattr(site_profile, "profile_official_site", _disabled)
+
+
+# --- Parallel-stage mode isolation -------------------------------------------
+# research.PARALLEL_STAGES is read once from RESEARCH_PARALLEL_STAGES at
+# import time, so a value left set in the shell environment (e.g. while
+# manually verifying the parallel path) silently flips every test in the
+# session, including ones that mock the sequential _enrich_stage contract and
+# never asked for parallel mode. Pin it to the shipped default here so the
+# ambient environment can never affect a test; tests that want parallel mode
+# opt in explicitly via their own fixture (see test_research_phase2.py's
+# `parallel_stages`), which overrides this with monkeypatch as usual.
+
+@pytest.fixture(autouse=True)
+def default_sequential_stage_mode(monkeypatch):
+    from csg.discovery import research
+
+    monkeypatch.setattr(research, "PARALLEL_STAGES", False)
+    monkeypatch.setattr(research, "SAFE_PARALLEL_STAGES", False)

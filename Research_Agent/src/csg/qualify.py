@@ -110,7 +110,6 @@ class _GeminiBackend:
         self._pool = GeminiKeyPool.from_env()
         if not self._pool:
             self._pool = GeminiKeyPool(keys=[api_key])
-        self._last_daily_exhausted = False
 
     async def complete(self, prompt: str, *, run_id: str | None = None, domain: str | None = None) -> _Qualification:
         from google.genai import types
@@ -141,27 +140,17 @@ class _GeminiBackend:
                         )
             except Exception as exc:
                 last_exc = exc
-                if isinstance(exc, (GeminiQuotaBlocked, GeminiRetryLater)):
+                if isinstance(exc, (GeminiRetryLater, GeminiQuotaBlocked)):
                     raise
-                if self._is_daily_quota_exhausted(exc):
-                    print(f"[qualify] Gemini key {attempt.index}/{attempt.total} "
-                          f"quota exhausted, trying next key", file=sys.stderr)
-                    self._pool.mark_exhausted(attempt.key)
-                    self._last_daily_exhausted = False  # this key's error was consumed here
-                    continue
-                self._last_daily_exhausted = False
                 if self._is_connection_error(exc):
-                    print(f"[qualify] Gemini key {attempt.index}/{attempt.total} "
-                          f"unreachable (connection/TLS error, not quota): {exc}", file=sys.stderr)
+                    print(f"[qualify] Gemini unreachable (connection/TLS error, "
+                          f"not quota): {exc}", file=sys.stderr)
                 raise
             parsed = response.parsed
             if parsed is None:
                 raise QualificationError(f"Gemini returned no parseable output: {response.text!r}")
             return parsed
 
-        # Every key exhausted -- surface via is_retryable's normal contract
-        # (False = do not backoff-retry) so the caller's loop raises cleanly.
-        self._last_daily_exhausted = True
         assert last_exc is not None
         raise last_exc
 
@@ -176,17 +165,10 @@ class _GeminiBackend:
             return True
         if code != 429:
             return False
-        # complete() already rotated through every available key before this
-        # exception reached here, so a 429 at this point means the whole pool
-        # is exhausted -- retrying the same (still-exhausted) key wastes the
-        # backoff window on an error that only resets tomorrow.
-        if self._last_daily_exhausted or self._is_daily_quota_exhausted(exc):
+        from .discovery.gemini_keys import is_daily_quota_exhausted
+        if is_daily_quota_exhausted(exc):
             return False
         return True
-
-    def _is_daily_quota_exhausted(self, exc: Exception) -> bool:
-        from .discovery.gemini_keys import is_daily_quota_exhausted
-        return is_daily_quota_exhausted(exc)
 
 
 def _select_backend() -> _Backend:

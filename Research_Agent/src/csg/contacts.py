@@ -14,6 +14,7 @@ outreach would actually target, not e.g. random engineers.
 
 from __future__ import annotations
 
+import asyncio
 import os
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -80,7 +81,7 @@ async def _search(domain: str, api_key: str, limit: int, department: Optional[st
             # Hunter's free tier is a hard 25/month, not a per-minute window --
             # a 429 here means "exhausted for the month," not "back off and
             # retry," so this is tagged quota_exhausted rather than
-            # rate_limited (contrast with Tavily/Groq's per-minute 429s).
+            # rate_limited (contrast with per-minute 429s from other providers).
             u.mark_failure(status_code=429, error_kind="quota_exhausted")
             raise ContactDiscoveryError(
                 f"Hunter.io rate/quota limit hit for {domain}: {resp.json().get('errors', resp.text)}",
@@ -205,7 +206,7 @@ async def discover_run(
             if checkpoint_save and not checkpoint_save(
                 checkpoint_key, "failed", {"reason": f"{type(exc).__name__}: {exc}"},
             ):
-                raise asyncio.CancelledError()
+                raise asyncio.CancelledError() from exc
             raise
         if on_progress:
             on_progress(i + 1, len(pending), domain)

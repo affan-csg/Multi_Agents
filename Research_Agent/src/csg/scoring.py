@@ -608,3 +608,18 @@ def evaluate(cfg: Config, company: Company, postings: list[JobPosting],
 
     return ScoreResult(domain=company.domain, score=total, tier=tier,
                        dimensions=dim_scores, reasons=reasons, metrics=m)
+
+
+def rescore_company(cfg: Config, company: Company, postings: list[JobPosting],
+                     now: datetime) -> ScoreResult:
+    """`evaluate()` plus the same `research_incomplete` stamping discover.py's
+    pipeline applies at score time (see pipeline.py) -- shared here so a
+    standalone rescore (rescore.py) and the discovery pipeline can never
+    silently diverge on what counts as incomplete research."""
+    result = evaluate(cfg, company, postings, now)
+    summary = company.research_outcomes.get("_summary") or {}
+    status = summary.get("status", "")
+    verified = (summary.get("counts") or {}).get("verified", -1)
+    if status in {"research_incomplete", "needs_review", "partial"} and verified == 0:
+        result.metrics["research_incomplete"] = True
+    return result

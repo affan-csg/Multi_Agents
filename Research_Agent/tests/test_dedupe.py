@@ -1073,3 +1073,94 @@ def test_terminal_status_company_stays_skipped(env, status):
     b = env.run("disc-B")
     assert b.duplicates_existing == 1 and b.reeligible == 0
     assert env.pipeline_domains == [["acme.com"]]  # only run A's
+
+
+# ---------------------------------------------------------------------------
+# D3 regression: zero-evidence incomplete checkpoint is stalled
+# ---------------------------------------------------------------------------
+
+def test_zero_evidence_done_checkpoint_is_stalled():
+    """D3: a checkpoint that is 'done' with reason=None but whose completeness
+    shows needs_review with verified=0 must be resumable, not permanently
+    invisible."""
+    from csg import db
+
+    jobs = [{"job_id": "job-1", "status": "done", "created_at": "2026-01-01"}]
+    checkpoints = {
+        "job-1": [
+            {
+                "checkpoint_key": "enrich:stuck.example",
+                "status": "done",
+                "payload": {
+                    "reason": None,
+                    "completeness": {
+                        "status": "needs_review",
+                        "counts": {"verified": 0, "carried_forward": 9},
+                    },
+                },
+            },
+            {
+                "checkpoint_key": "enrich:ok.example",
+                "status": "done",
+                "payload": {
+                    "reason": None,
+                    "completeness": {
+                        "status": "complete",
+                        "counts": {"verified": 12, "carried_forward": 0},
+                    },
+                },
+            },
+        ],
+    }
+
+    class Conn:
+        def select(self, table, **params):
+            if table == "agent_jobs":
+                return jobs
+            if table == "agent_job_checkpoints":
+                return checkpoints[params["job_id"][3:]]
+            raise AssertionError(table)
+
+    stalled = db.stalled_companies(Conn(), "run-1")
+    assert "stuck.example" in stalled
+    assert "ok.example" not in stalled
+
+
+# ---------------------------------------------------------------------------
+# D4 regression: carried_forward alone does not satisfy zero_evidence_review
+# ---------------------------------------------------------------------------
+
+def test_carried_forward_alone_triggers_zero_evidence_review():
+    """D4: a company with 9 carried-forward fields and 0 verified fields in
+    this run must be caught by _zero_evidence_review, not treated as finished."""
+    from csg.discover import _zero_evidence_review, _has_verified_research
+
+    outcomes = {
+        "industry": {"status": "carried_forward"},
+        "headquarters": {"status": "carried_forward"},
+        "employee_range": {"status": "carried_forward"},
+        "revenue": {"status": "carried_forward"},
+        "funding": {"status": "carried_forward"},
+        "description": {"status": "carried_forward"},
+        "services": {"status": "carried_forward"},
+        "employee_count": {"status": "carried_forward"},
+        "company_type": {"status": "carried_forward"},
+    }
+    summary = {"status": "needs_review", "counts": {"verified": 0, "carried_forward": 9}}
+
+    assert not _has_verified_research(outcomes)
+    assert _zero_evidence_review(summary, outcomes)
+
+
+def test_verified_field_prevents_zero_evidence_review():
+    """D4: even one accepted_and_mapped field means this run produced evidence."""
+    from csg.discover import _zero_evidence_review, _has_verified_research
+
+    outcomes = {
+        "industry": {"status": "accepted_and_mapped"},
+        "headquarters": {"status": "carried_forward"},
+    }
+    summary = {"status": "needs_review", "counts": {"verified": 1, "carried_forward": 1}}
+
+    assert _has_verified_research(outcomes)
+    assert not _zero_evidence_review(summary, outcomes)

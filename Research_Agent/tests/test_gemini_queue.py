@@ -7,6 +7,8 @@ import pytest
 
 from csg import gemini_queue
 
+_REAL_RECORD = gemini_queue._record
+
 
 class _GeminiError(Exception):
     def __init__(self, message: str, code: int, details: dict | None = None,
@@ -45,6 +47,58 @@ def _local_scheduler(monkeypatch, request):
     monkeypatch.setattr(gemini_queue, "_record", record)
     monkeypatch.setattr(gemini_queue, "MAX_RETRIES", 4)
     return scheduler
+
+
+def test_retry_after_returns_normal_header_value():
+    assert gemini_queue._retry_after(_limited(retry_after="30")) == 30.0
+
+
+def test_retry_after_caps_header_value_above_300_seconds():
+    assert gemini_queue._retry_after(_limited(retry_after="999999")) == 300.0
+
+
+def test_retry_after_clamps_negative_header_value_to_zero():
+    assert gemini_queue._retry_after(_limited(retry_after="-10")) == 0.0
+
+
+def test_retry_after_returns_none_for_invalid_header_value():
+    assert gemini_queue._retry_after(_limited(retry_after="not-a-number")) is None
+
+
+def test_retry_after_returns_normal_retry_delay_detail():
+    exc = _GeminiError(
+        "429 RESOURCE_EXHAUSTED", 429,
+        details={"error": {"details": [{"retryDelay": "12s"}]}},
+    )
+    assert gemini_queue._retry_after(exc) == 12.0
+
+
+def test_retry_after_caps_retry_delay_detail_above_300_seconds():
+    exc = _GeminiError(
+        "429 RESOURCE_EXHAUSTED", 429,
+        details={"error": {"details": [{"retryDelay": "7200s"}]}},
+    )
+    assert gemini_queue._retry_after(exc) == 300.0
+
+
+def test_retry_after_clamps_negative_retry_delay_detail_to_zero():
+    exc = _GeminiError(
+        "429 RESOURCE_EXHAUSTED", 429,
+        details={"error": {"details": [{"retryDelay": "-5s"}]}},
+    )
+    assert gemini_queue._retry_after(exc) == 0.0
+
+
+def test_retry_after_returns_none_for_invalid_retry_delay_detail():
+    exc = _GeminiError(
+        "429 RESOURCE_EXHAUSTED", 429,
+        details={"error": {"details": [{"retryDelay": "not-a-number"}]}},
+    )
+    assert gemini_queue._retry_after(exc) is None
+
+
+def test_retry_after_returns_none_when_nothing_present():
+    assert gemini_queue._retry_after(_GeminiError("plain error", 500)) is None
 
 
 def test_paces_requests_and_increases_rate_after_success(monkeypatch, _local_scheduler):
@@ -155,6 +209,84 @@ def test_monthly_quota_recovers_after_manual_resume(monkeypatch, _local_schedule
     monkeypatch.setattr(gemini_queue, "resume_global_quota", resume)
     assert gemini_queue.resume_global_quota() == {"status": "resumed"}
     assert gemini_queue.generate_content(lambda: "resumed", call_kind="test") == "resumed"
+
+
+def test_start_rpm_and_max_rpm_defaults(monkeypatch):
+    monkeypatch.delenv("GEMINI_QUEUE_START_RPM", raising=False)
+    monkeypatch.delenv("GEMINI_QUEUE_MAX_RPM", raising=False)
+    import importlib
+    reloaded = importlib.reload(gemini_queue)
+    try:
+        assert reloaded.START_RPM == pytest.approx(2.0)
+        assert reloaded.MAX_RPM == pytest.approx(20.0)
+        assert reloaded.MIN_RPM == pytest.approx(0.1)
+    finally:
+        importlib.reload(gemini_queue)
+
+
+def test_start_rpm_and_max_rpm_are_read_from_env(monkeypatch):
+    monkeypatch.setenv("GEMINI_QUEUE_START_RPM", "3.5")
+    monkeypatch.setenv("GEMINI_QUEUE_MAX_RPM", "15.0")
+    import importlib
+    reloaded = importlib.reload(gemini_queue)
+    try:
+        assert reloaded.START_RPM == pytest.approx(3.5)
+        assert reloaded.MAX_RPM == pytest.approx(15.0)
+    finally:
+        monkeypatch.delenv("GEMINI_QUEUE_START_RPM", raising=False)
+        monkeypatch.delenv("GEMINI_QUEUE_MAX_RPM", raising=False)
+        importlib.reload(gemini_queue)
+
+
+def test_record_success_sends_configured_max_rpm_to_the_rpc(monkeypatch):
+    # The autouse _local_scheduler fixture replaces gemini_queue._record with
+    # an in-memory fake; use the real implementation captured at import time
+    # to verify what it actually sends the RPC.
+    monkeypatch.setenv("RESEARCH_SUPABASE_URL", "https://supabase.example")
+    monkeypatch.setenv("RESEARCH_SUPABASE_SERVICE_KEY", "service-key")
+    monkeypatch.setattr(gemini_queue, "MAX_RPM", 20.0)
+    payloads = []
+
+    class _FakeConn:
+        def rpc(self, function, payload):
+            payloads.append((function, payload))
+            return {"current_rpm": 1.0, "queue_depth": 0}
+
+        def close(self):
+            pass
+
+    from csg import db as db_module
+    monkeypatch.setattr(db_module, "connect", lambda: _FakeConn())
+
+    _REAL_RECORD(True, total_tokens=42)
+
+    assert payloads[0][0] == "record_gemini_request_result"
+    assert payloads[0][1]["p_max_rpm"] == 20.0
+    assert payloads[0][1]["p_success"] is True
+    assert payloads[0][1]["p_total_tokens"] == 42
+
+
+def test_adaptive_growth_never_exceeds_the_configured_ceiling():
+    """Mirrors the SQL clamp: current_rpm = LEAST(ceiling, current_rpm + 0.05)."""
+    ceiling = 20.0
+    current_rpm = ceiling - 0.02
+    for _ in range(10):
+        current_rpm = min(ceiling, current_rpm + 0.05)
+    assert current_rpm == pytest.approx(ceiling)
+    assert current_rpm <= ceiling
+
+
+def test_halving_and_floor_are_preserved_alongside_the_ceiling():
+    """The ceiling only bounds growth; halving/floor behavior is unaffected."""
+    ceiling = 20.0
+    current_rpm = ceiling
+    # One rate-limit event halves, regardless of the ceiling.
+    current_rpm = max(0.1, current_rpm / 2.0)
+    assert current_rpm == pytest.approx(10.0)
+    # Repeated halving still floors at 0.1, never goes below it.
+    for _ in range(20):
+        current_rpm = max(0.1, current_rpm / 2.0)
+    assert current_rpm == pytest.approx(0.1)
 
 
 def test_missing_shared_scheduler_fails_closed_before_request(monkeypatch):

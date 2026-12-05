@@ -1,6 +1,6 @@
 """Tests for usage_tracker.track() -- the best-effort instrumentation wrapper
-used by the Gemini/Groq/Tavily/Hunter call sites (discovery/research.py,
-discovery/web_search.py, discovery/groq_tavily.py, qualify.py, contacts.py)
+used by the Gemini/Hunter call sites (discovery/research.py,
+discovery/web_search.py, qualify.py, contacts.py)
 to feed the Settings > Usage tab.
 
 Two properties matter most here, since this module is purely observational:
@@ -187,16 +187,6 @@ def test_status_code_extracted_from_httpx_http_status_error(captured_rows):
     _join_background_writes()
     assert len(captured_rows) == 1
     assert captured_rows[0]["status_code"] == 500
-
-
-def test_tavily_432_is_classified_as_quota_exhaustion():
-    request = httpx.Request("POST", "https://api.tavily.com/search")
-    response = httpx.Response(432, request=request, text="plan limit exceeded")
-    exc = httpx.HTTPStatusError("plan limit", request=request, response=response)
-
-    assert usage_tracker._guess_status_code(exc) == 432
-    assert usage_tracker.classify_error(exc) == "quota_exhausted"
-    assert usage_tracker._provider_error_details(exc, "tavily")["quota_type"] == "provider_plan_limit"
 
 
 def test_gemini_provider_error_details_keep_quota_classification():

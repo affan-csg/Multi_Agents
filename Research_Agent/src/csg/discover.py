@@ -239,20 +239,37 @@ def _has_accepted_research(outcomes: Any) -> bool:
     )
 
 
+def _has_verified_research(outcomes: Any) -> bool:
+    """True when this run verified at least one field with fresh evidence.
+
+    Unlike ``_has_accepted_research``, ``carried_forward`` fields from a prior
+    run do not count — they prove the company *had* data, not that *this run*
+    produced any.
+    """
+    if not isinstance(outcomes, dict):
+        return False
+    return any(
+        isinstance(value, dict)
+        and value.get("status") == "accepted_and_mapped"
+        for key, value in outcomes.items()
+        if key != "_summary"
+    )
+
+
 def _zero_evidence_review(summary: Any, outcomes: Any) -> bool:
     """A completed review with no usable grounded field is recoverable.
 
     ``needs_review`` normally means a human should inspect conflicting or
-    unverifiable claims. When *nothing* was accepted, however, it is usually a
-    provider-grounding outage, not a research conclusion; it must not be
-    treated as permanently complete. Human-review decisions are kept distinct
-    by the versioned, once-per-worker recovery marker in the checkpoint.
+    unverifiable claims. When *nothing* was verified in this run, however, it
+    is usually a provider-grounding outage, not a research conclusion; it must
+    not be treated as permanently complete. Carried-forward fields from prior
+    runs do not count as fresh evidence.
     """
     if not isinstance(summary, dict):
         return False
     return (
-        summary.get("status") in {"needs_review", "partial"}
-        and not _has_accepted_research(outcomes)
+        summary.get("status") in {"needs_review", "partial", "research_incomplete"}
+        and not _has_verified_research(outcomes)
     )
 
 
@@ -730,7 +747,7 @@ async def _enrich_all(
                 raise asyncio.CancelledError()
             try:
                 if not resumed:
-                    # Tavily/Groq fallback is disabled; only Gemini-only enrichment runs.
+                    # Gemini is the sole enrichment provider.
                     enrichment = _call_with_compatible_kwargs(
                         enrich_company_firmographics, company, run_id=run_id,
                         timeout_seconds=ENRICH_TIMEOUT_SECONDS,
@@ -754,6 +771,11 @@ async def _enrich_all(
                         completeness["status"] = "needs_review"
                         completeness.setdefault("review_fields", {})["grounding"] = (
                             "One or more claims did not meet the grounding requirements"
+                        )
+                    if reason == "empty_response" and completeness["status"] != "needs_review":
+                        completeness["status"] = "needs_review"
+                        completeness.setdefault("review_fields", {})["empty_response"] = (
+                            "Provider returned no text content for one or more stages"
                         )
                     reason = None
                 if reason is None and not company.research_outcomes.get("_summary"):
@@ -1127,8 +1149,8 @@ async def resume_stalled(
 
     Unlike run_discovery, this does not re-run discovery. It re-enriches only
     these domains and re-runs the scoring pipeline under the same run_id.
-    Tavily/Groq processing is disabled, so successful Gemini quota recovery is
-    the only provider path that can complete stalled enrichment.
+    Gemini is the sole enrichment provider, so successful quota recovery is
+    the only path that can complete stalled enrichment.
     """
     if not domains:
         raise ValueError("resume_stalled called with no domains -- nothing to resume")
@@ -1252,7 +1274,8 @@ async def _auto_qualify_and_contact(
     quota limit.
     """
     eligible = [r for r in db.get_scores(conn, run_id)
-                if not r.get("disqualified") and r["tier"] in ("A", "B")]
+                if not r.get("disqualified") and r["tier"] in ("A", "B")
+                and not (r.get("metrics") or {}).get("research_incomplete")]
     ranked = eligible[:top_n]
     domains = [r["domain"] for r in ranked]
     stats.auto_qualify_top_n = len(ranked)

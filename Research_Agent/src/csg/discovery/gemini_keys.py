@@ -1,48 +1,31 @@
-"""Multi-key failover for the Gemini API.
+"""Single Gemini API key management.
 
-The free tier's daily quota is small enough that a single key can run dry
-mid-session. Rather than fail the whole run, we hold a small ordered pool of
-keys (GEMINI_API_KEY, GEMINI_API_KEY_2, GEMINI_API_KEY_3, ...) and rotate to
-the next one whenever the current key reports its quota exhausted for the
-day. A per-minute rate limit (the same 429 status, different cause) is NOT a
-reason to burn through the pool -- that recovers in seconds, so the caller
-should back off and retry the same key instead. Distinguishing the two is
-what `is_daily_quota_exhausted` is for.
+All AI operations use one GEMINI_API_KEY. When the key hits its daily quota,
+the shared Gemini queue pauses affected jobs until quota resets. Callers
+create their own client per call via `make_gemini_client`, which pins the
+connection to IPv4 to route around networks where IPv6 routes to Google but
+the TLS handshake silently fails. `is_connection_error` lets callers
+distinguish transport failures from application-layer errors.
 
-This module owns key *selection*; callers still create their own client per
-call (via `make_gemini_client`, below) so existing retry/backoff logic (see
-qualify.py) is unaffected. `make_gemini_client` also pins the connection to
-IPv4 to route around networks where IPv6 routes to Google but the TLS
-handshake silently fails; `is_connection_error` lets callers tell that kind
-of transport failure apart from a real application-layer error when logging
-a fallback, so a systemic connectivity problem is diagnosable from the logs
-instead of looking identical to an ordinary quota/parse failure. Usage:
+Usage:
 
     from .gemini_keys import GeminiKeyPool, make_gemini_client
 
     pool = GeminiKeyPool.from_env()
     for attempt in pool.attempts():
-        try:
-            client = make_gemini_client(attempt.key)
-            ... make the call ...
-            break
-        except Exception as exc:
-            if not pool.should_advance(exc):
-                raise
-            # loop continues with the next key, if any
-    else:
-        raise RuntimeError(pool.exhausted_message())
+        client = make_gemini_client(attempt.key)
+        ... make the call ...
+        break
 """
 
 from __future__ import annotations
 
 import json
 import os
-import re
 from dataclasses import dataclass, field
 from typing import Iterator, Optional
 
-_KEY_VAR_PATTERN = re.compile(r"^GEMINI_API_KEY(?:_(\d+))?$")
+_KEY_VAR = "GEMINI_API_KEY"
 
 # Fail fast on a dead connect path instead of hanging on the default (much
 # longer) httpx timeout -- a broken IPv6 route to Google can otherwise stall
@@ -152,27 +135,9 @@ def is_connection_error(exc: Exception) -> bool:
 
 
 def _discover_keys() -> list[str]:
-    """Collect GEMINI_API_KEY, GEMINI_API_KEY_2, GEMINI_API_KEY_3, ... from the
-    environment, in that numeric order. Duplicates are dropped so retrying
-    with the same key twice under two different var names is a no-op."""
-    numbered: list[tuple[int, str]] = []
-    for name, value in os.environ.items():
-        if not value:
-            continue
-        m = _KEY_VAR_PATTERN.match(name)
-        if not m:
-            continue
-        index = int(m.group(1)) if m.group(1) else 1
-        numbered.append((index, value))
-    numbered.sort(key=lambda pair: pair[0])
-
-    seen: set[str] = set()
-    keys: list[str] = []
-    for _, value in numbered:
-        if value not in seen:
-            seen.add(value)
-            keys.append(value)
-    return keys
+    """Read the single GEMINI_API_KEY from the environment."""
+    value = os.environ.get(_KEY_VAR, "").strip()
+    return [value] if value else []
 
 
 @dataclass
@@ -212,22 +177,17 @@ class GeminiKeyPool:
         self._exhausted.add(key)
 
     def should_advance(self, exc: Exception) -> bool:
-        """True if `exc` means "this key's daily quota is gone, try the next
-        one"; False if the caller should re-raise (a real error) or retry the
-        same key (a transient/per-minute limit -- caller's own backoff
-        handles that, this pool is not involved)."""
-        if not is_daily_quota_exhausted(exc):
-            return False
-        return True
+        """Always False — single-key architecture has no second key to try.
+        Daily quota exhaustion is handled by the shared Gemini queue which
+        pauses affected jobs until quota resets."""
+        return False
 
     def exhausted_message(self) -> str:
-        n = len(self.keys)
-        if n == 0:
+        if not self.keys:
             return ("GEMINI_API_KEY is not set -- autonomous discovery cannot run. "
                     "Set it in .env (see .env.example).")
-        return (f"all {n} configured Gemini key(s) have exhausted their daily quota. "
-                f"Add another GEMINI_API_KEY_{n + 1} to .env, or wait for quota reset "
-                f"(free-tier quotas typically reset ~24h after first use).")
+        return ("GEMINI_API_KEY has exhausted its daily quota. "
+                "Jobs are queued and will resume when quota resets.")
 
 
 def is_daily_quota_exhausted(exc: Exception) -> bool:

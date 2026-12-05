@@ -62,12 +62,6 @@ from .models import Company, JobPosting
 from .posting_validation import is_current_validated_posting
 from .usage_tracker import classify_error, track
 
-# Legacy Tavily constants and helpers are retained for reference only.
-# Active job discovery uses ATS, careers-page scraping, and UNKNOWN.
-_TAVILY_RATE_LIMIT_RETRIES = 2
-_TAVILY_RATE_LIMIT_DEFAULT_WAIT = 5.0
-_TAVILY_CONNECTION_ERROR_RETRIES = 2
-_TAVILY_CONNECTION_ERROR_BASE_WAIT = 2.0
 _SEARCH_MAX_RESULTS = 6
 
 
@@ -75,7 +69,7 @@ _SEARCH_MAX_RESULTS = 6
 class JobDiscoveryResult:
     postings: list[JobPosting] = field(default_factory=list)
     method: str = "unknown"          # 'ats' | 'careers_page' | 'web_search' | 'unknown'
-    source: Optional[str] = None     # ats_provider name, "careers page scrape", "tavily search"
+    source: Optional[str] = None     # ats_provider name, "careers page scrape"
     hiring_signal: str = "unknown"   # 'confirmed' | 'none' | 'unknown'
     notes: Optional[str] = None      # populated when hiring_signal == 'unknown', or to record a
                                       # skipped/failed stage even on eventual success
@@ -378,44 +372,14 @@ async def discover_jobs(
     )
 
 
-def _tavily_post_with_connection_retry(u, api_key: str, query: str) -> httpx.Response:
-    """DISABLED legacy Tavily HTTP helper."""
-    raise RuntimeError("Tavily fallback is disabled")
-
-
-def _tavily_search_sync(query: str, api_key: str) -> list[dict]:
-    """DISABLED legacy Tavily job search helper."""
-    raise RuntimeError("Tavily fallback is disabled")
-
-
 async def _search_jobs_external(domain: str, name: Optional[str]) -> tuple[list[JobPosting], Optional[str]]:
-    """KNOWN LIMITATION (Phase 7): external web-search hiring fallback.
+    """External web-search hiring fallback (disabled).
 
-    This capability is intentionally disabled. The previous implementation used
-    Tavily (plus Groq summarisation), which is now forbidden by project policy,
-    so the stage is skipped and a company whose ATS and careers page are both
-    exhausted is reported as ``hiring_signal='unknown'`` rather than silently
-    reported as having no jobs.
-
-    Proposed (NOT implemented) Gemini-grounded alternative, for a future phase:
-
-    * reuse the shared Gemini queue and grounded-search infrastructure that the
-      firmographic research already uses (no new provider, no Tavily/Groq);
-    * issue at most one grounded call per company, and only after both the ATS
-      detection and the careers-page scrape have been exhausted;
-    * require every returned job link to carry a verifiable source URL and
-      excerpt, exactly as firmographic fields do, so a hallucinated posting is
-      rejected instead of being persisted;
-    * gate it behind an explicit opt-in flag (``JOBS_WEB_SEARCH_ENABLED``)
-      defaulting to off, so the approved 4-call/company research budget is
-      never exceeded silently and operators must acknowledge the extra call.
-
-    It is left disabled because (a) it would add a fifth provider call per
-    company on top of the approved research budget, (b) job links discovered
-    this way would need the same source/excerpt verification as firmographic
-    fields, and (c) the current ``unknown`` outcome is honest and preferable to
-    a possibly fabricated "no jobs" answer. Re-enable only after the proposal
-    above is implemented and covered by tests.
+    A company whose ATS and careers page are both exhausted is reported as
+    ``hiring_signal='unknown'`` rather than silently reported as having no
+    jobs. A future Gemini-grounded alternative could reuse the shared queue
+    and grounded-search infrastructure that firmographic research already
+    uses, but is not yet implemented.
     """
     raise RuntimeError(
         "external hiring web search is disabled (known limitation; see docstring)"

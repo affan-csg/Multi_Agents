@@ -46,8 +46,8 @@ def test_usage_empty_when_no_rows(client, monkeypatch):
     r = client.get("/settings/usage")
     assert r.status_code == 200
     body = r.json()
-    assert set(body["providers"].keys()) == {"gemini", "groq", "tavily", "hunter"}
-    for provider in ("gemini", "groq", "tavily", "hunter"):
+    assert set(body["providers"].keys()) == {"gemini", "hunter"}
+    for provider in ("gemini", "hunter"):
         assert body["providers"][provider]["requests"] == 0
         assert body["providers"][provider]["daily"] == []
 
@@ -62,8 +62,6 @@ def test_usage_aggregates_success_and_failure_counts(client, monkeypatch):
         _row("gemini", success=True, prompt_tokens=100, completion_tokens=20, total_tokens=120, latency_ms=800),
         _row("gemini", success=False, error_kind="quota_exhausted", status_code=429),
         _row("gemini", success=False, error_kind="rate_limited", status_code=429, retry_count=2),
-        _row("groq", success=False, error_kind="connection_error"),
-        _row("tavily", success=True, latency_ms=200),
         _row("hunter", success=True, latency_ms=150),
         _row("hunter", success=False, error_kind="quota_exhausted", status_code=429),
     ]
@@ -83,14 +81,6 @@ def test_usage_aggregates_success_and_failure_counts(client, monkeypatch):
     assert gemini["retries"] == 2
     assert gemini["total_tokens"] == 120
     assert gemini["avg_latency_ms"] == 800
-
-    groq = body["providers"]["groq"]
-    assert groq["requests"] == 1
-    assert groq["connection_errors"] == 1
-
-    tavily = body["providers"]["tavily"]
-    assert tavily["requests"] == 1
-    assert tavily["successes"] == 1
 
     hunter = body["providers"]["hunter"]
     assert hunter["requests"] == 2

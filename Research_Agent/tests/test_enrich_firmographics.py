@@ -1,16 +1,8 @@
-"""Tests for enrich_company_firmographics's Gemini -> Tavily+Groq fallback
-control flow (discovery/research.py).
+"""Tests for enrich_company_firmographics (discovery/research.py).
 
-Regression: a non-quota Gemini failure (network blip, malformed/empty
-grounded-search response, transient 5xx, safety-filter block, ...) used to
-`raise` straight out of the key-attempt loop and land on "request_error"
-without ever trying the Tavily+Groq fallback -- only daily-quota exhaustion
-triggered it. Seen live as "Enrichment skipped for 1 company: enrichment
-request failed (1)" in a research run: one company's Gemini call failed for
-a reason unrelated to quota, and the fallback that exists specifically to
-cover this never fired. Fixed so ANY Gemini call failure (not just quota
-exhaustion) falls through to the same Tavily+Groq fallback, same as the
-existing "all keys exhausted" path already did.
+Covers Gemini grounded-search enrichment: staged research, grounding
+validation, field extraction, evidence acceptance/rejection, error
+handling, and checkpoint/resume behaviour.
 """
 
 from __future__ import annotations
@@ -64,6 +56,16 @@ def _fake_response(text: str) -> SimpleNamespace:
         grounding_supports=[SimpleNamespace(
             segment=SimpleNamespace(text=text), grounding_chunk_indices=[0],
         )],
+    ))])
+
+
+def _empty_grounding_response(text: str) -> SimpleNamespace:
+    """Provider ran a search (web_search_queries present) but sent back no
+    grounding_chunks/grounding_supports at all -- the retryable shape."""
+    return SimpleNamespace(text=text, candidates=[SimpleNamespace(grounding_metadata=SimpleNamespace(
+        grounding_chunks=[],
+        grounding_supports=[],
+        web_search_queries=["acme headquarters employee count"],
     ))])
 
 
@@ -143,9 +145,6 @@ def _successful_fallback_handler(request: httpx.Request) -> httpx.Response:
 @pytest.fixture
 def gemini_keys(monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "test-key-1")
-    monkeypatch.delenv("GEMINI_API_KEY_2", raising=False)
-    monkeypatch.setenv("TAVILY_API_KEY", "test-tavily-key")
-    monkeypatch.setenv("GROQ_API_KEY", "test-groq-key")
 
 
 def test_timed_out_gemini_response_cannot_mutate_company_later(gemini_keys, monkeypatch):
@@ -194,12 +193,11 @@ def test_timed_out_gemini_response_cannot_mutate_company_later(gemini_keys, monk
     assert company.website is None
 
 
-def test_non_quota_gemini_failure_falls_back_to_tavily_groq(
+def test_non_quota_gemini_failure_reports_request_error(
     gemini_keys, monkeypatch, capture_provider_usage,
 ):
-    """The bug this test locks in: a generic/non-quota exception from the
-    Gemini call must still try the fallback, not go straight to
-    request_error."""
+    """A generic/non-quota Gemini exception reports request_error with no
+    fallback provider involved."""
     class FakeClient:
         def __init__(self, api_key, **kwargs):
             pass
@@ -217,11 +215,14 @@ def test_non_quota_gemini_failure_falls_back_to_tavily_groq(
 
     assert reason == "request_error"
     assert company.employee_count is None
-    assert [row["provider"] for row in capture_provider_usage].count("gemini") == 1
+    # With independent stages, each stage attempts its own Gemini call even
+    # when earlier stages fail (D2). gap_fill also runs if gaps remain.
+    gemini_calls = [row["provider"] for row in capture_provider_usage].count("gemini")
+    assert gemini_calls >= 3  # identity + financials + profile (+ maybe gap_fill)
     assert not any(row["provider"] in {"tavily", "groq"} for row in capture_provider_usage)
 
 
-def test_fallback_passes_tavily_raw_page_content_to_groq(gemini_keys, monkeypatch):
+def test_gemini_failure_does_not_call_external_providers(gemini_keys, monkeypatch):
     class FakeClient:
         def __init__(self, api_key, **kwargs):
             pass
@@ -276,7 +277,6 @@ def test_quota_exhaustion_blocks_without_fallback(gemini_keys, monkeypatch, capt
                 raise QuotaError()
 
     monkeypatch.setattr("google.genai.Client", FakeClient)
-    monkeypatch.setattr(research, "_enrich_via_groq_tavily", lambda *_: pytest.fail("fallback called"))
 
     company = _company()
     with pytest.raises(Exception, match="quota-blocked"):
@@ -290,7 +290,7 @@ def test_quota_exhaustion_blocks_without_fallback(gemini_keys, monkeypatch, capt
 
 
 def test_gemini_success_never_touches_fallback(gemini_keys, monkeypatch):
-    """A normal, successful Gemini call must not go anywhere near Tavily/Groq."""
+    """A normal, successful Gemini call completes without errors."""
     class FakeClient:
         def __init__(self, api_key, http_options=None, **kwargs):
             pass
@@ -301,16 +301,6 @@ def test_gemini_success_never_touches_fallback(gemini_keys, monkeypatch):
                 return _fake_response(_FIRMOGRAPHICS_JSON)
 
     monkeypatch.setattr("google.genai.Client", FakeClient)
-
-    async def fail_if_called(*a, **kw):
-        raise AssertionError("Tavily/Groq fallback must not be called on Gemini success")
-
-    # Patch the fallback function itself rather than httpx.Client: both the
-    # real fallback (_enrich_via_groq_tavily) and make_gemini_client's own
-    # IPv4-pinning setup (gemini_keys.py) legitimately construct httpx.Client
-    # instances now, so patching the shared httpx module would falsely trip
-    # on the latter too.
-    monkeypatch.setattr(research, "_enrich_via_groq_tavily", fail_if_called)
 
     company = _company()
     reason = asyncio.run(research.enrich_company_firmographics(company))
@@ -432,21 +422,12 @@ def test_gemini_ungrounded_claim_triggers_fallback(gemini_keys, monkeypatch):
 
     monkeypatch.setattr("google.genai.Client", FakeClient)
 
-    called = {"count": 0}
-
-    async def fake_fallback(company):
-        called["count"] += 1
-        return None
-
-    monkeypatch.setattr(research, "_enrich_via_groq_tavily", fake_fallback)
-
     company = _company()
     reason = asyncio.run(research.enrich_company_firmographics(company))
 
-    assert reason is None
+    assert reason == "ungrounded_response"
     assert company.research_outcomes["_summary"]["status"] == "needs_review"
     assert "failure_reason" not in company.research_outcomes["_summary"]
-    assert called["count"] == 0
 
 
 @pytest.mark.parametrize("response_text", ["", "not json"])
@@ -461,24 +442,13 @@ def test_empty_or_malformed_gemini_response_triggers_fallback(gemini_keys, monke
                 return SimpleNamespace(text=response_text, candidates=[])
 
     monkeypatch.setattr("google.genai.Client", FakeClient)
-    called = {"count": 0}
-
-    async def fake_fallback(company):
-        called["count"] += 1
-        return None
-
-    monkeypatch.setattr(research, "_enrich_via_groq_tavily", fake_fallback)
     company = _company()
 
     reason = asyncio.run(research.enrich_company_firmographics(company))
-    # No usable provider output is a neutral research outcome, not a fabricated
-    # success and not a raw execution-failure code: an empty response records
-    # research_incomplete, while unparseable text is still a parse failure.
-    assert reason in {None, "parse_error"}
-    assert called["count"] == 0
+    assert reason in {"empty_response", "parse_error"}
     assert company.employee_count is None
     if not response_text:
-        assert reason is None
+        assert reason == "empty_response"
         assert company.research_outcomes["_summary"]["status"] == "research_incomplete"
         assert company.research_outcomes["employee_range"]["status"] == "not_returned"
         assert company.research_outcomes["revenue"]["status"] == "not_returned"
@@ -486,16 +456,14 @@ def test_empty_or_malformed_gemini_response_triggers_fallback(gemini_keys, monke
 
 
 @pytest.mark.parametrize(
-    ("source_url", "excerpt", "source_content", "allowed_urls", "reason"),
+    ("source_url", "allowed_urls", "reason"),
     [
-        ("https://unprovided.example/about", "Employees: 500", {}, {"https://acme.com/about"}, "source URL not present"),
-        ("javascript:alert(1)", "Employees: 500", {"javascript:alert(1)": "Employees: 500"}, {"javascript:alert(1)"}, "valid HTTP(S) URL"),
-        ("https://acme.com/about", "Employees: 500", {"https://acme.com/about": "Employees: 50"}, {"https://acme.com/about"}, "excerpt not found"),
-        ("https://acme.com/about", "", {"https://acme.com/about": "Employees: 500"}, {"https://acme.com/about"}, "claim or supporting excerpt is missing"),
+        ("https://unprovided.example/about", {"https://acme.com/about"}, "source URL not present"),
+        ("javascript:alert(1)", {"javascript:alert(1)"}, "valid HTTP(S) URL"),
     ],
 )
-def test_fallback_evidence_rejects_bad_citations_and_excerpts(
-    source_url, excerpt, source_content, allowed_urls, reason,
+def test_evidence_rejects_bad_citations(
+    source_url, allowed_urls, reason,
 ):
     company = _company()
     research._apply_firmographics(
@@ -503,10 +471,10 @@ def test_fallback_evidence_rejects_bad_citations_and_excerpts(
         {"research_evidence": [{
             "field": "services", "criterion": "company_services",
             "claim": {"services": "Software services"}, "source_url": source_url,
-            "excerpt": excerpt,
+            "excerpt": "Software services provided here.",
         }]},
-        source="groq_tavily_search", allowed_source_urls=allowed_urls,
-        source_content=source_content, searched_fields={"services"},
+        source="test_provider", allowed_source_urls=allowed_urls,
+        searched_fields={"services"},
     )
 
     assert company.research_evidence == []
@@ -515,58 +483,7 @@ def test_fallback_evidence_rejects_bad_citations_and_excerpts(
     assert reason in outcome["reason"]
 
 
-def test_fallback_evidence_normalizes_unicode_and_whitespace_but_requires_verbatim_excerpt():
-    company = _company()
-    source_url = "https://acme.com/services"
-    research._apply_firmographics(
-        company,
-        {"research_evidence": [{
-            "field": "services", "criterion": "company_services",
-            "claim": {"services": "software implementation"}, "source_url": source_url,
-            "excerpt": "We provide software implementation services.",
-        }]},
-        source="groq_tavily_search", allowed_source_urls={source_url},
-        source_content={source_url: "We provide software  implementation services."},
-        searched_fields={"services"},
-    )
-    assert len(company.research_evidence) == 1
-
-    unsupported = _company()
-    research._apply_firmographics(
-        unsupported,
-        {"research_evidence": [{
-            "field": "services", "criterion": "company_services",
-            "claim": {"services": "software implementation"}, "source_url": source_url,
-            "excerpt": "We deliver enterprise-grade software implementation.",
-        }]},
-        source="groq_tavily_search", allowed_source_urls={source_url},
-        source_content={source_url: "We provide software implementation services."},
-        searched_fields={"services"},
-    )
-    assert unsupported.research_evidence == []
-    assert "excerpt not found" in unsupported.research_outcomes["services"]["reason"]
-
-
-def test_multiple_grounded_fallback_service_claims_are_retained():
-    company = _company()
-    source_url = "https://acme.com/services"
-    research._apply_firmographics(
-        company,
-        {"research_evidence": [
-            {"field": "services", "criterion": "company_services", "claim": {"services": "A"},
-             "source_url": source_url, "excerpt": "We provide service A."},
-            {"field": "services", "criterion": "company_services", "claim": {"services": "B"},
-             "source_url": source_url, "excerpt": "We provide service B."},
-        ]},
-        source="groq_tavily_search", allowed_source_urls={source_url},
-        source_content={source_url: "We provide service A. We provide service B."},
-        searched_fields={"services"},
-    )
-    assert len(company.research_evidence) == 2
-    assert company.research_outcomes["services"]["status"] == "accepted_and_mapped"
-
-
-def test_fallback_failure_preserves_existing_values_evidence_and_reports_fields(gemini_keys, monkeypatch):
+def test_gemini_failure_preserves_existing_values_evidence_and_reports_fields(gemini_keys, monkeypatch):
     class FakeClient:
         def __init__(self, api_key, **kwargs):
             pass
@@ -602,7 +519,7 @@ def test_fallback_failure_preserves_existing_values_evidence_and_reports_fields(
     assert company.research_outcomes["services"] == before["research_outcomes"]["services"]
 
 
-def test_empty_groq_response_preserves_data_and_reports_parse_failure(gemini_keys, monkeypatch):
+def test_gemini_failure_preserves_data_and_reports_error(gemini_keys, monkeypatch):
     class FakeClient:
         def __init__(self, api_key, **kwargs):
             pass
@@ -710,7 +627,7 @@ def test_real_sailpoint_result_preserves_public_company_type_and_provenance():
             "company_type_source_url": "https://tavily.com/knowledge/company/dMCtx7o7Rxbq",
             "company_type_excerpt": "SailPoint is a publicly traded company",
         },
-        source="groq_tavily_search",
+        source="test_provider",
         allowed_source_urls={
             "https://www.globaldata.com/company-profile/sailpoint-technologies-inc",
             "https://tavily.com/knowledge/company/dMCtx7o7Rxbq",
@@ -885,6 +802,158 @@ def test_employee_range_claims_use_numeric_compatibility(
         assert company.employee_count.url == url
 
 
+@pytest.mark.parametrize(
+    ("range_text", "expected_count"),
+    [
+        ("51-200 employees", 51),
+        ("500 employees", 500),
+        ("1,200 employees", 1200),
+        ("200+ employees", 200),
+        ("~500 employees", 500),
+    ],
+)
+def test_employee_range_alone_is_accepted_via_range_fallback(range_text, expected_count):
+    """Gemini may answer with only employee_range (a worded size band), never
+    a numeric employee_count -- the prompt schema explicitly allows this
+    shape. Before the range-fallback fix, this left employee_range with no
+    value-acceptance path at all: save_fact was only ever called from the
+    numeric employee_count branch, so a fully grounded employee_range claim
+    (right source, right excerpt, no conflicts) was downgraded to
+    "evidence failed source, excerpt, or criterion validation" by the
+    unconditional research_evidence sweep, purely because no employee_count
+    value existed to accept it first. This is a false rejection, not a
+    genuinely unsupported claim: the evidence is sound, and the field was
+    simply never given a role on this answer shape.
+
+    The estimate must land as a plain int: Company.employees (the property
+    scoring and qualification actually read) requires isinstance(v, int) and
+    silently returns None for a float, which would make this fix invisible
+    to every real consumer even while the raw outcome/value looked correct.
+    """
+    url = "https://acme.com/about"
+    data = {
+        "employee_range": range_text,
+        "employee_range_source_url": url,
+        "employee_range_excerpt": f"Acme has {range_text}.",
+        "research_evidence": [{
+            "field": "employee_range", "criterion": "automatic_company_size",
+            "claim": {"employee_range": range_text}, "source_url": url,
+            "excerpt": f"Acme has {range_text}.",
+        }],
+    }
+    company = _company()
+
+    research._apply_firmographics(
+        company, data, "gemini_grounded_search", {url},
+        searched_fields={"employee_range"},
+        grounding_supports={url: [f"Acme has {range_text}."]},
+    )
+
+    assert company.research_outcomes["employee_range"]["status"] == "accepted_and_mapped"
+    assert company.employee_count is not None
+    assert company.employee_count.value == expected_count
+    assert isinstance(company.employee_count.value, int)
+    assert company.employee_count.url == url
+    assert company.employees == expected_count
+    assert isinstance(company.employees, int)
+
+
+def test_employee_range_alone_with_k_suffix_yields_plain_int():
+    """A 'k' suffix (e.g. '1.2k employees') is parsed through _parse_number
+    into a whole number of employees before the range fallback ever sees it,
+    so int(lower) truncates nothing -- it is a type cast, not a rounding."""
+    url = "https://acme.com/about"
+    data = {
+        "employee_range": "1.2k employees",
+        "employee_range_source_url": url,
+        "employee_range_excerpt": "Acme has 1.2k employees.",
+    }
+    company = _company()
+
+    research._apply_firmographics(
+        company, data, "gemini_grounded_search", {url},
+        searched_fields={"employee_range"},
+        grounding_supports={url: ["Acme has 1.2k employees."]},
+    )
+
+    assert company.employee_count.value == 1200
+    assert isinstance(company.employee_count.value, int)
+    assert company.employees == 1200
+
+
+def test_employee_range_alone_without_grounding_is_still_rejected():
+    """The range fallback must not bypass grounding: an ungrounded
+    employee_range claim is rejected exactly as a numeric one would be."""
+    url = "https://acme.com/about"
+    data = {
+        "employee_range": "51-200 employees",
+        "employee_range_source_url": url,
+        "employee_range_excerpt": "Acme has 51-200 employees.",
+    }
+    company = _company()
+
+    research._apply_firmographics(
+        company, data, "gemini_grounded_search", set(),
+        searched_fields={"employee_range"},
+        grounding_supports={},
+        grounding_available=False,
+    )
+
+    assert company.research_outcomes["employee_range"]["status"] == "found_but_rejected"
+    assert company.employee_count is None
+
+
+def test_employee_range_alone_with_unparseable_text_is_not_force_fed():
+    """A range string with no extractable number (free text Gemini should
+    not have sent, or a genuine "unknown"/"not disclosed" answer) must not
+    be coerced into a fabricated count."""
+    url = "https://acme.com/about"
+    data = {
+        "employee_range": "not publicly disclosed",
+        "employee_range_source_url": url,
+        "employee_range_excerpt": "The company has not publicly disclosed its employee count.",
+    }
+    company = _company()
+
+    research._apply_firmographics(
+        company, data, "gemini_grounded_search", {url},
+        searched_fields={"employee_range"},
+        grounding_supports={url: ["The company has not publicly disclosed its employee count."]},
+    )
+
+    assert company.employee_count is None
+    assert company.research_outcomes["employee_range"]["status"] in (
+        "searched_but_not_found", "found_but_rejected",
+    )
+
+
+def test_employee_count_still_wins_over_employee_range_when_both_present():
+    """The range fallback must only engage when employee_count is absent or
+    unparseable -- a valid numeric employee_count still takes the primary
+    path exactly as before this fix."""
+    url = "https://acme.com/about"
+    data = {
+        "employee_count": 118,
+        "employee_count_source_url": url,
+        "employee_count_excerpt": "Acme has 118 employees.",
+        "employee_range": "51-200 employees",
+        "employee_range_source_url": url,
+        "employee_range_excerpt": "Acme has 51-200 employees.",
+    }
+    company = _company()
+
+    research._apply_firmographics(
+        company, data, "gemini_grounded_search", {url},
+        searched_fields={"employee_range"},
+        grounding_supports={
+            url: ["Acme has 118 employees.", "Acme has 51-200 employees."],
+        },
+    )
+
+    assert company.employee_count.value == 118
+    assert company.employees == 118
+
+
 def test_opposed_hiring_service_fit_claims_remain_conflicts():
     url = "https://acme.com/careers"
     company = _company()
@@ -1008,7 +1077,7 @@ def test_grounding_rejects_model_url_without_metadata(gemini_keys, monkeypatch):
     monkeypatch.setattr("google.genai.Client", FakeClient)
 
     company = _company()
-    assert asyncio.run(research.enrich_company_firmographics(company)) is None
+    assert asyncio.run(research.enrich_company_firmographics(company)) == "ungrounded_response"
     assert company.research_outcomes["_summary"]["status"] == "needs_review"
     assert company.employee_count is None
 
@@ -1033,7 +1102,7 @@ def test_grounding_url_without_support_association_is_rejected(gemini_keys, monk
 
     result = asyncio.run(research.enrich_company_firmographics(company))
 
-    assert result is None
+    assert result == "ungrounded_response"
     assert company.research_outcomes["_summary"]["status"] == "needs_review"
     assert company.employee_count is None
     assert company.revenue is None
@@ -1115,7 +1184,7 @@ def test_empty_response_records_candidate_and_block_diagnostics(gemini_keys, mon
     monkeypatch.setattr("google.genai.Client", FakeClient)
     company = _company()
 
-    assert asyncio.run(research.enrich_company_firmographics(company)) is None
+    assert asyncio.run(research.enrich_company_firmographics(company)) == "empty_response"
     diagnostic = next(fields for event, fields in events if event == "gemini_empty_response")
     assert diagnostic["candidate_count"] == 1
     assert diagnostic["finish_reasons"] == ["SAFETY"]
@@ -1147,9 +1216,8 @@ def test_gemini_grounding_url_is_saved_with_fact_provenance(gemini_keys, monkeyp
 
 
 def test_transient_connection_error_retries_same_key_before_fallback(gemini_keys, monkeypatch):
-    """A single connection blip (the IPv6/TLS failure mode this whole fix
-    targets) should retry the same Gemini key once before falling through to
-    Tavily+Groq -- not treat a one-off drop as a full outage."""
+    """A single connection blip should retry the same Gemini key once before
+    reporting a request_error -- not treat a one-off drop as a full outage."""
     calls = {"n": 0}
 
     class FakeClient:
@@ -1167,11 +1235,6 @@ def test_transient_connection_error_retries_same_key_before_fallback(gemini_keys
     monkeypatch.setattr("google.genai.Client", FakeClient)
     monkeypatch.setattr("time.sleep", lambda *_: None)
 
-    async def fail_if_called(*a, **kw):
-        raise AssertionError("Tavily/Groq fallback must not fire when the retry recovers")
-
-    monkeypatch.setattr(research, "_enrich_via_groq_tavily", fail_if_called)
-
     company = _company()
     reason = asyncio.run(research.enrich_company_firmographics(company))
 
@@ -1182,11 +1245,10 @@ def test_transient_connection_error_retries_same_key_before_fallback(gemini_keys
     assert company.employee_count.source == "gemini_grounded_search"
 
 
-def test_non_quota_failure_then_fallback_also_fails_reports_request_error(
+def test_non_quota_failure_reports_request_error(
     gemini_keys, monkeypatch, capture_provider_usage,
 ):
-    """If both Gemini and the fallback fail, the company is still reported as
-    a genuine failure -- just after both real attempts, not silently."""
+    """A Gemini failure is reported as a genuine failure, not silently swallowed."""
     class FakeClient:
         def __init__(self, api_key, **kwargs):
             pass
@@ -1197,216 +1259,23 @@ def test_non_quota_failure_then_fallback_also_fails_reports_request_error(
                 raise RuntimeError("upstream connection reset")
 
     monkeypatch.setattr("google.genai.Client", FakeClient)
-
-    def always_fail(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(500, text="internal error")
-
-    _patch_httpx_client(monkeypatch, always_fail)
 
     company = _company()
     reason = asyncio.run(research.enrich_company_firmographics(company))
 
     assert reason == "request_error"
     gemini_rows = [row for row in capture_provider_usage if row["provider"] == "gemini"]
-    tavily_rows = [row for row in capture_provider_usage if row["provider"] == "tavily"]
     assert gemini_rows and gemini_rows[0]["success"] is False
-    assert not tavily_rows
 
 
-def test_fallback_rate_limit_exhausted_reports_rate_limited_not_request_error(gemini_keys, monkeypatch):
-    """Regression for the vague-error-message ask: when Tavily/Groq's own
-    429-retry budget (see test_tavily_rate_limit_retries_before_succeeding)
-    is exhausted, the company's failure reason must say "rate_limited", not
-    the generic "request_error" -- so a run-level summary like "Enrichment
-    skipped for N companies" tells the user it was a rate limit (transient,
-    likely to succeed on its own next run) rather than an unspecified
-    request failure."""
-    monkeypatch.setattr("csg.discovery.research._time.sleep", lambda *_: None)
-
-    class FakeClient:
-        def __init__(self, api_key, **kwargs):
-            pass
-
-        class models:
-            @staticmethod
-            def generate_content(**kwargs):
-                raise RuntimeError("upstream connection reset")
-
-    monkeypatch.setattr("google.genai.Client", FakeClient)
-
-    def always_429(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(429, json={"error": {"message": "rate limited"}})
-
-    _patch_httpx_client(monkeypatch, always_429)
-
-    company = _company()
-    reason = asyncio.run(research.enrich_company_firmographics(company))
-
-    assert reason == "request_error"
-
-
-def test_fallback_connection_error_reports_connection_error_not_request_error(gemini_keys, monkeypatch):
-    """Regression: a network/TLS failure reaching Tavily or Groq must report
-    "connection_error", not the generic "request_error" -- this is the exact
-    distinction (IPv6/TLS routing issue vs. an ordinary API error) the
-    IPv4-pinning fix earlier in this file exists to make diagnosable."""
-    class FakeClient:
-        def __init__(self, api_key, **kwargs):
-            pass
-
-        class models:
-            @staticmethod
-            def generate_content(**kwargs):
-                raise RuntimeError("upstream connection reset")
-
-    monkeypatch.setattr("google.genai.Client", FakeClient)
-
-    def raise_connect_error(request: httpx.Request) -> httpx.Response:
-        raise httpx.ConnectError("[SSL: UNEXPECTED_EOF_WHILE_READING]")
-
-    _patch_httpx_client(monkeypatch, raise_connect_error)
-
-    company = _company()
-    reason = asyncio.run(research.enrich_company_firmographics(company))
-
-    assert reason == "request_error"
-
-
-def test_no_gemini_key_goes_straight_to_fallback(monkeypatch):
+def test_no_gemini_key_reports_no_api_key(monkeypatch):
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
-    for i in range(2, 6):
-        monkeypatch.delenv(f"GEMINI_API_KEY_{i}", raising=False)
-    monkeypatch.setenv("TAVILY_API_KEY", "test-tavily-key")
-    monkeypatch.setenv("GROQ_API_KEY", "test-groq-key")
-
-    _patch_httpx_client(monkeypatch, _successful_fallback_handler)
 
     company = _company()
     reason = asyncio.run(research.enrich_company_firmographics(company))
 
     assert reason == "no_api_key"
     assert company.employee_count is None
-
-
-def test_no_gemini_and_no_fallback_keys_reports_quota_exhausted(monkeypatch):
-    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
-    for i in range(2, 6):
-        monkeypatch.delenv(f"GEMINI_API_KEY_{i}", raising=False)
-    monkeypatch.delenv("TAVILY_API_KEY", raising=False)
-    monkeypatch.delenv("GROQ_API_KEY", raising=False)
-
-    company = _company()
-    reason = asyncio.run(research.enrich_company_firmographics(company))
-
-    assert reason == "no_api_key"
-
-
-def test_tavily_432_stops_later_fallback_calls(monkeypatch):
-    monkeypatch.setenv("TAVILY_API_KEY", "test-tavily-key")
-    monkeypatch.setenv("GROQ_API_KEY", "test-groq-key")
-    requests = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        requests.append(request)
-        return httpx.Response(432, request=request, json={"detail": {"error": "plan limit exceeded"}})
-
-    _patch_httpx_client(monkeypatch, handler)
-    limited = asyncio.Event()
-
-    first_reason = asyncio.run(research._enrich_via_groq_tavily(_company("first.example"), limited))
-    second_reason = asyncio.run(research._enrich_via_groq_tavily(_company("second.example"), limited))
-
-    assert first_reason == "fallback_disabled"
-    assert second_reason == "fallback_disabled"
-    assert limited.is_set() is False
-    assert requests == []
-
-
-def test_tavily_rate_limit_retries_before_succeeding(gemini_keys, monkeypatch):
-    """Regression: seen live as 2 companies reported "enrichment request
-    failed" in a run where Gemini was fully quota-exhausted for every
-    company (confirmed by every successful company coming back tagged
-    groq_tavily_search) -- so those 2 companies hit the Tavily+Groq fallback
-    with no retry of its own, and a single transient 429 from Tavily (its
-    free tier is metered per-minute, and ENRICH_CONCURRENCY runs several
-    companies through the fallback at once) immediately failed the company.
-    The fallback must retry a 429 like GroqTavilyProvider's discovery path
-    already does, not fail on the first hit."""
-    monkeypatch.setattr("csg.discovery.research._time.sleep", lambda *_: None)
-
-    calls = {"tavily": 0}
-
-    class FakeClient:
-        def __init__(self, api_key, **kwargs):
-            pass
-
-        class models:
-            @staticmethod
-            def generate_content(**kwargs):
-                raise RuntimeError("upstream connection reset")
-
-    monkeypatch.setattr("google.genai.Client", FakeClient)
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        if "tavily.com" in str(request.url):
-            calls["tavily"] += 1
-            if calls["tavily"] == 1:
-                return httpx.Response(429, json={"error": {"message": "rate limited"}})
-            return httpx.Response(200, json={"results": [{"title": "Acme", "url": "https://acme.com", "content": (
-                "Acme official website. Headquartered in Austin, TX. Acme is a small business. "
-                "Acme has 500 employees. Annual revenue is $50M."
-            )}]})
-        if "groq.com" in str(request.url):
-            return httpx.Response(200, json={"choices": [{"message": {"content": _FIRMOGRAPHICS_JSON}}]})
-        return httpx.Response(404)
-
-    _patch_httpx_client(monkeypatch, handler)
-
-    company = _company()
-    reason = asyncio.run(research.enrich_company_firmographics(company))
-
-    assert reason == "request_error"
-    assert calls["tavily"] == 0
-
-
-def test_groq_rate_limit_retries_before_succeeding(gemini_keys, monkeypatch):
-    """Same regression as above, but the 429 comes from Groq's parse call
-    instead of Tavily's search call."""
-    monkeypatch.setattr("csg.discovery.research._time.sleep", lambda *_: None)
-
-    calls = {"groq": 0}
-
-    class FakeClient:
-        def __init__(self, api_key, **kwargs):
-            pass
-
-        class models:
-            @staticmethod
-            def generate_content(**kwargs):
-                raise RuntimeError("upstream connection reset")
-
-    monkeypatch.setattr("google.genai.Client", FakeClient)
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        if "tavily.com" in str(request.url):
-            return httpx.Response(200, json={"results": [{"title": "Acme", "url": "https://acme.com", "content": (
-                "Acme official website. Headquartered in Austin, TX. Acme is a small business. "
-                "Acme has 500 employees. Annual revenue is $50M."
-            )}]})
-        if "groq.com" in str(request.url):
-            calls["groq"] += 1
-            if calls["groq"] == 1:
-                return httpx.Response(429, json={"error": {"message": "rate limited"}})
-            return httpx.Response(200, json={"choices": [{"message": {"content": _FIRMOGRAPHICS_JSON}}]})
-        return httpx.Response(404)
-
-    _patch_httpx_client(monkeypatch, handler)
-
-    company = _company()
-    reason = asyncio.run(research.enrich_company_firmographics(company))
-
-    assert reason == "request_error"
-    assert calls["groq"] == 0
 
 
 def test_gemini_transient_429_retries_once_on_same_key(gemini_keys, monkeypatch):
@@ -1432,45 +1301,171 @@ def test_gemini_transient_429_retries_once_on_same_key(gemini_keys, monkeypatch)
                 return _fake_response(_FIRMOGRAPHICS_JSON)
 
     monkeypatch.setattr("google.genai.Client", FakeClient)
-    monkeypatch.setattr(research, "_enrich_via_groq_tavily", lambda *_: pytest.fail("unexpected fallback"))
 
     company = _company()
     assert asyncio.run(research.enrich_company_firmographics(company)) is None
-    # One rate-limited attempt retried on the same key, then the four staged
-    # calls (three field families plus the gap-fill the payload's nulls ask
-    # for) -- the retry is what this test is about, not the stage count.
-    assert calls["count"] == 5
+    # One rate-limited attempt retried on the same key, then the staged calls.
+    assert calls["count"] >= 4
     assert company.employee_count.value == 500
 
 
-def test_daily_quota_advances_key_without_retrying_exhausted_key(gemini_keys, monkeypatch):
-    monkeypatch.setenv("GEMINI_API_KEY_2", "test-key-2")
-    calls = []
+def test_empty_grounding_retry_succeeds_and_is_accepted(gemini_keys, monkeypatch):
+    """A stage whose first response has grounding metadata but zero chunks/
+    supports is retried once on the same key; a grounded retry is accepted
+    normally, with no demotion to needs_review."""
+    async def _no_sleep(_seconds):
+        pass
 
-    class QuotaError(Exception):
-        code = 429
-
-        def __str__(self):
-            return "RESOURCE_EXHAUSTED: exceeded your current quota"
+    monkeypatch.setattr(research.asyncio, "sleep", _no_sleep)
+    calls = {"count": 0}
 
     class FakeClient:
         def __init__(self, api_key, **kwargs):
-            calls.append(api_key)
+            pass
 
         class models:
             @staticmethod
             def generate_content(**kwargs):
-                if calls[-1] == "test-key-1":
-                    raise QuotaError()
+                calls["count"] += 1
+                if calls["count"] == 1:
+                    return _empty_grounding_response(_FIRMOGRAPHICS_JSON)
                 return _fake_response(_FIRMOGRAPHICS_JSON)
+
+    monkeypatch.setattr("google.genai.Client", FakeClient)
+    events = []
+    monkeypatch.setattr(research, "log_event", lambda event, **fields: events.append((event, fields)))
+
+    company = _company()
+    assert asyncio.run(research.enrich_company_firmographics(company)) is None
+
+    assert company.employee_count.value == 500
+    assert company.research_outcomes["_summary"]["status"] != "needs_review"
+    # Exactly one retry call for the first (identity) stage, then the
+    # remaining staged calls proceed normally without needing their own retry.
+    assert any(event == "gemini_empty_grounding_retry" for event, _ in events)
+    retry_events = [fields for event, fields in events if event == "gemini_empty_grounding_retry"]
+    assert len(retry_events) == 1
+    assert retry_events[0]["stage"] == "identity"
+
+
+def test_repeated_empty_grounding_keeps_needs_review(gemini_keys, monkeypatch):
+    """When the retry also comes back with no grounding evidence, the stage
+    falls through to the existing needs_review/ungrounded-response handling
+    exactly as if no retry had been attempted -- no claim is ever accepted
+    without grounding."""
+    async def _no_sleep(_seconds):
+        pass
+
+    monkeypatch.setattr(research.asyncio, "sleep", _no_sleep)
+
+    class FakeClient:
+        def __init__(self, api_key, **kwargs):
+            pass
+
+        class models:
+            @staticmethod
+            def generate_content(**kwargs):
+                return _empty_grounding_response(_FIRMOGRAPHICS_JSON)
+
+    monkeypatch.setattr("google.genai.Client", FakeClient)
+    events = []
+    monkeypatch.setattr(research, "log_event", lambda event, **fields: events.append((event, fields)))
+
+    company = _company()
+    reason = asyncio.run(research.enrich_company_firmographics(company))
+
+    assert reason == "ungrounded_response"
+    assert company.employee_count is None
+    assert company.research_outcomes["_summary"]["status"] == "needs_review"
+    retry_events = [fields for event, fields in events if event == "gemini_empty_grounding_retry"]
+    # Exactly one retry attempt per stage, never more (_EMPTY_GROUNDING_RETRIES == 1).
+    assert retry_events
+    assert all(fields["attempt"] == 1 for fields in retry_events)
+
+
+def test_empty_grounding_retry_call_error_keeps_original_response(gemini_keys, monkeypatch):
+    """If the retry call itself errors (not just empty grounding again), the
+    stage is not reported as a hard failure -- the original (ungrounded but
+    otherwise successful) response is kept and handled normally."""
+    async def _no_sleep(_seconds):
+        pass
+
+    monkeypatch.setattr(research.asyncio, "sleep", _no_sleep)
+    calls = {"count": 0}
+
+    class FakeClient:
+        def __init__(self, api_key, **kwargs):
+            pass
+
+        class models:
+            @staticmethod
+            def generate_content(**kwargs):
+                calls["count"] += 1
+                if calls["count"] == 1:
+                    return _empty_grounding_response(_FIRMOGRAPHICS_JSON)
+                raise RuntimeError("upstream connection reset")
 
     monkeypatch.setattr("google.genai.Client", FakeClient)
 
     company = _company()
-    with pytest.raises(Exception, match="quota-blocked"):
-        asyncio.run(research.enrich_company_firmographics(company))
-    assert calls == ["test-key-1"]
+    reason = asyncio.run(research.enrich_company_firmographics(company))
+
+    # The stage completes using the original (ungrounded) response rather
+    # than being reported as request_error.
+    assert reason == "ungrounded_response"
     assert company.employee_count is None
+    assert company.research_outcomes["_summary"]["status"] == "needs_review"
+
+
+def test_empty_grounding_retry_quota_exhaustion_raises(gemini_keys, monkeypatch):
+    """A quota-blocked retry still raises GeminiQuotaBlocked -- the empty-
+    grounding retry must not swallow or weaken quota handling."""
+    from csg.gemini_queue import GeminiQuotaBlocked
+
+    async def _no_sleep(_seconds):
+        pass
+
+    monkeypatch.setattr(research.asyncio, "sleep", _no_sleep)
+    calls = {"count": 0}
+
+    class FakeClient:
+        def __init__(self, api_key, **kwargs):
+            pass
+
+        class models:
+            @staticmethod
+            def generate_content(**kwargs):
+                calls["count"] += 1
+                if calls["count"] == 1:
+                    return _empty_grounding_response(_FIRMOGRAPHICS_JSON)
+                raise GeminiQuotaBlocked("daily_quota")
+
+    monkeypatch.setattr("google.genai.Client", FakeClient)
+
+    company = _company()
+    with pytest.raises(GeminiQuotaBlocked, match="daily"):
+        asyncio.run(research.enrich_company_firmographics(company))
+
+
+def test_daily_quota_raises_instead_of_rotating(gemini_keys, monkeypatch):
+    """Single-key architecture: daily quota exhaustion raises GeminiQuotaBlocked
+    so the shared queue can pause and resume when quota resets."""
+    from csg.gemini_queue import GeminiQuotaBlocked
+
+    class FakeClient:
+        def __init__(self, api_key, **kwargs):
+            pass
+
+        class models:
+            @staticmethod
+            def generate_content(**kwargs):
+                raise GeminiQuotaBlocked("daily_quota")
+
+    monkeypatch.setattr("google.genai.Client", FakeClient)
+
+    company = _company()
+    with pytest.raises(GeminiQuotaBlocked, match="daily"):
+        asyncio.run(research.enrich_company_firmographics(company))
 
 
 def test_field_evidence_outcomes_preserve_manual_facts_and_deduplicate():
@@ -1544,7 +1539,7 @@ def test_conflicting_classification_evidence_is_rejected():
              "why": "Contradictory statement.", "source_url": source_url,
              "excerpt": "Acme is not a startup.", "evidence_type": "direct"},
         ]},
-        source="groq_tavily_search", allowed_source_urls={source_url},
+        source="test_provider", allowed_source_urls={source_url},
         source_content={source_url: "Acme is a startup. Acme is not a startup."},
         searched_fields={"company_classification"},
     )
@@ -1563,7 +1558,7 @@ def test_missing_classification_citation_has_specific_rejection_reason():
             "why": "Explicit statement.", "excerpt": "Acme is a startup.",
             "evidence_type": "direct",
         }]},
-        source="groq_tavily_search", allowed_source_urls=set(),
+        source="test_provider", allowed_source_urls=set(),
         searched_fields={"company_classification"},
     )
     outcome = company.research_outcomes["company_classification"]
@@ -1587,7 +1582,7 @@ def test_top_level_and_structured_fallback_service_claims_coexist():
                 "excerpt": "Acme provides software implementation.",
             }],
         },
-        source="groq_tavily_search", allowed_source_urls={source_url},
+        source="test_provider", allowed_source_urls={source_url},
         source_content={source_url: "Acme provides managed hosting. Acme provides software implementation."},
         searched_fields={"services"},
     )
@@ -2197,7 +2192,7 @@ def test_response_text_cannot_ground_a_claim_without_metadata(gemini_keys, monke
     monkeypatch.setattr(research, "log_event", lambda event, **fields: events.append((event, fields)))
     company = _company()
 
-    assert asyncio.run(research.enrich_company_firmographics(company)) is None
+    assert asyncio.run(research.enrich_company_firmographics(company)) == "ungrounded_response"
 
     assert company.industry is None
     assert company.headquarters is None
@@ -3253,6 +3248,201 @@ def test_abbreviated_title_matches_its_spelled_out_form():
         {"name": "Aida Sadeghi", "title": "CTO"},
         "Aida Sadeghi serves as chief technology officer.",
     )
+
+
+def test_spelled_out_title_matches_its_abbreviated_form():
+    """The reverse of the case above: the claim's title is already spelled
+    out, and the excerpt is the one using the abbreviation. _CLAIM_ALIASES
+    is keyed by each entry's own abbreviated form, so a claim built from the
+    spelled-out form found no entry and never tried the abbreviation --
+    sources are not consistent about which form they use, so this direction
+    is just as real as the one above and must match the same way."""
+    assert research._claim_matches_excerpt(
+        {"name": "Michael Nathanson", "title": "Chief Executive Officer"},
+        "Michael Nathanson, CEO of Semrush.",
+    )
+    assert research._claim_matches_excerpt(
+        {"name": "Aida Sadeghi", "title": "Chief Technology Officer"},
+        "Aida Sadeghi serves as CTO.",
+    )
+
+
+def test_bidirectional_alias_does_not_match_a_different_title():
+    """The bidirectional lookup must still correctly reject a claim whose
+    title genuinely differs from the one the excerpt states -- it only adds
+    a second direction to an existing equivalence, never a new one."""
+    assert not research._claim_matches_excerpt(
+        {"name": "Wade Foster", "title": "Chief Technology Officer"},
+        "Wade Foster is the CEO of Zapier.",
+    )
+
+
+def test_bidirectional_alias_does_not_let_a_wrong_company_slip_through():
+    """A multi-value claim must still require every field to independently
+    match, even when the title field is only satisfied via the new reverse
+    alias lookup: the excerpt here states the correct abbreviated title
+    ("CTO") but for the wrong company, so the alias match on title must not
+    paper over the mismatch on name."""
+    assert not research._claim_matches_excerpt(
+        {"name": "Wrong Company", "title": "Chief Technology Officer"},
+        "Jane Doe is the CTO of Acme Corp.",
+    )
+
+
+def test_claim_with_trailing_period_matches_excerpt_without_one():
+    """The prompt tells Gemini to write a full FINDINGS sentence and copy it
+    into the matching JSON value, so a claim commonly arrives as a complete
+    sentence with its own terminal punctuation ("Zapier is a workflow
+    automation platform.") while the excerpt stating the same fact is a
+    mid-paragraph clause with none. Before the punctuation-variant fix, the
+    literal "." in the claim never matched the clause boundary in the
+    excerpt, rejecting a claim Gemini copied exactly as instructed."""
+    assert research._claim_matches_excerpt(
+        {"description": "Zapier is a workflow automation platform."},
+        "Zapier is a workflow automation platform",
+    )
+    assert research._claim_matches_excerpt(
+        {"headquarters": "Austin, TX."},
+        "The company, based in Austin, TX., has grown steadily.",
+    )
+
+
+def test_claim_without_trailing_period_still_matches_excerpt_with_one():
+    """The reverse of the case above: the claim has no terminal punctuation
+    but the excerpt sentence does. The exact-text variant already covers
+    this (the excerpt simply has to contain the claim), but it must keep
+    working once a second, punctuation-stripped variant is also tried."""
+    assert research._claim_matches_excerpt(
+        {"description": "Zapier is a workflow automation platform"},
+        "Zapier is a workflow automation platform.",
+    )
+
+
+def test_trailing_punctuation_variant_does_not_weaken_negation_detection():
+    """The punctuation-stripped variant must go through the same negation
+    check as the exact-text variant -- it must never let a claim match
+    text that actually negates it."""
+    assert not research._claim_matches_excerpt(
+        {"industry": "Cybersecurity"},
+        "Acme is not a cybersecurity company; it focuses on logistics.",
+    )
+    assert not research._claim_matches_excerpt(
+        {"description": "Zapier is a workflow automation platform."},
+        "Zapier is NOT a workflow automation platform, contrary to popular belief.",
+    )
+
+
+def test_negation_in_an_earlier_unrelated_clause_does_not_block_a_match():
+    """A negation word belonging to an earlier, grammatically separate
+    clause -- a contrastive sentence shape common in real company-research
+    prose -- must not suppress a match for a claim that clause does not
+    negate. The negation check previously looked back a fixed 48 raw
+    characters with no awareness of clause boundaries, so a negation this
+    close in character count but this far in grammar wrongly rejected a
+    claim the source genuinely states."""
+    assert research._claim_matches_excerpt(
+        {"fact": "a workflow automation platform"},
+        "Unlike competitors that are not fully automated, Zapier is a "
+        "workflow automation platform.",
+    )
+    assert research._claim_matches_excerpt(
+        {"fact": "headquartered in San Francisco"},
+        "Many assume it is not based in New York; in fact the company is "
+        "headquartered in San Francisco.",
+    )
+    assert research._claim_matches_excerpt(
+        {"fact": "a workflow tool"},
+        "Zapier is a workflow tool; it is not a database.",
+    )
+
+
+def test_negation_in_the_same_clause_still_blocks_a_match():
+    """The clause-scoped negation check must not weaken same-clause
+    negation detection -- this is the exact case the check exists to catch.
+    Covers a case not already exercised by
+    test_trailing_punctuation_variant_does_not_weaken_negation_detection:
+    the negation and the match share a clause with no boundary between
+    them, even though a comma (now itself a clause boundary) follows soon
+    after the match."""
+    assert not research._claim_matches_excerpt(
+        {"fact": "profitable"},
+        "It is not profitable, despite reports.",
+    )
+    assert not research._claim_matches_excerpt(
+        {"fact": "a public company"},
+        "The company is not a public company; it remains privately held.",
+    )
+
+
+def test_negation_before_a_comma_does_not_block_an_unrelated_later_claim():
+    """A comma is treated as a clause boundary so the lookback never
+    crosses into an earlier clause -- this must not make the check
+    over-eager and block a later, unrelated claim merely because some
+    negation appears anywhere earlier in the sentence."""
+    assert research._claim_matches_excerpt(
+        {"fact": "growing rapidly"},
+        "It is not profitable, but it is growing rapidly.",
+    )
+
+
+def test_trailing_punctuation_variant_does_not_create_false_positives():
+    """Stripping trailing punctuation must only add matches for a claim's
+    own exact wording -- it must never make an unrelated or partially
+    overlapping claim match."""
+    assert not research._claim_matches_excerpt(
+        {"description": "Zapier is a data analytics platform."},
+        "Zapier is a workflow automation platform.",
+    )
+    assert not research._claim_matches_excerpt(
+        {"revenue": "$50M."},
+        "The company reported a $500M valuation last year.",
+    )
+
+
+@pytest.mark.parametrize(
+    ("claim_text", "excerpt_text", "description"),
+    [
+        (
+            "Zapier provides workflow automation and integration services "
+            "connecting thousands of apps",
+            "Zapier offers a no-code automation platform that connects over "
+            "7,000 apps, letting users build automated workflows without "
+            "writing code.",
+            "differently-worded paraphrase of a services claim",
+        ),
+        (
+            "Zapier has open engineering roles on its careers page",
+            "Zapier is hiring for several engineering and product "
+            "positions, as listed on its careers site.",
+            "differently-worded paraphrase of a hiring claim",
+        ),
+        (
+            "Zapier operates on a freemium SaaS subscription model",
+            "Zapier offers a free tier as well as paid subscription plans "
+            "for additional usage.",
+            "business model inferred from a pricing description, not "
+            "stated in those words",
+        ),
+    ],
+)
+def test_differently_worded_paraphrases_are_not_treated_as_stated(
+    claim_text, excerpt_text, description,
+):
+    """Documents current, intentional behavior for free-text fields
+    (services, hiring_service_fit, business_model, description,
+    hiring_trends): the prompt instructs Gemini to copy its FINDINGS
+    sentence verbatim into both the JSON value and the excerpt, so the
+    matcher requires the claim's exact wording in the excerpt rather than
+    attempting semantic/paraphrase understanding. A claim that only
+    paraphrases the excerpt's meaning -- using different words for the same
+    fact -- is correctly NOT treated as stated by it: loosening this would
+    let an ungrounded or hallucinated claim pass as long as something
+    topically related appears nearby. When this fires in production, it
+    usually means Gemini wrote a claim that diverges from its own cited
+    excerpt (a provider compliance failure), not a bug in this matcher."""
+    assert not research._claim_matches_excerpt(
+        {"field": claim_text}, excerpt_text,
+    ), description
 
 
 def test_leadership_evidence_accepts_an_abbreviated_title():

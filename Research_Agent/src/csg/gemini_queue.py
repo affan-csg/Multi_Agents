@@ -11,8 +11,9 @@ from typing import Any, Awaitable, Callable
 
 from .diagnostics import log_event
 
-START_RPM = float(os.environ.get("GEMINI_QUEUE_START_RPM", "0.5"))
+START_RPM = float(os.environ.get("GEMINI_QUEUE_START_RPM", "2.0"))
 MIN_RPM = 0.1
+MAX_RPM = float(os.environ.get("GEMINI_QUEUE_MAX_RPM", "20.0"))
 MAX_RETRIES = int(os.environ.get("GEMINI_QUEUE_MAX_RETRIES", "4"))
 BASE_BACKOFF_SECONDS = float(os.environ.get("GEMINI_QUEUE_BASE_BACKOFF_SECONDS", "2"))
 # A request that misses the soft deadline is not duplicated and is not aborted
@@ -26,6 +27,17 @@ LATE_RESPONSE_GRACE_SECONDS = float(
 _LOCAL_RATE = START_RPM
 _LOCAL_NEXT_SLOT = 0.0
 _LOCAL_BLOCKED_UNTIL = 0.0
+
+# Observability seam only -- never read or set by production code. Called
+# immediately before each real attempt at the provider request, inside
+# _generate_content_async_impl's own retry loop, so a caller that needs to
+# count or cap *every* real HTTP attempt (including RPM/TPM/temporary-
+# capacity retries that loop entirely inside this module, never re-entering
+# generate_content_async) has a hook that fires once per attempt rather than
+# once per outer call. A no-op by default; the Phase 3 benchmark harness is
+# the only current installer, to make its --max-calls ceiling a true ceiling
+# on real requests sent, not on outer generate_content_async invocations.
+_PRE_REQUEST_HOOK: Callable[[], None] | None = None
 
 
 def uses_shared_scheduler() -> bool:
@@ -73,17 +85,25 @@ class GeminiRetryLater(RuntimeError):
         super().__init__(f"Gemini failure: {_classification_label(classification)}; retry in {delay_seconds:.1f}s")
 
 
+# Upper bound on any provider-supplied retry delay (Retry-After header or
+# retryDelay detail): a real quota-reset value can legitimately be large, but
+# an unbounded sleep inside _generate_content_async_impl's retry loop (up to
+# MAX_RETRIES times) is a latent stall risk, and matches the ceiling the
+# exponential-backoff branch already uses for the same loop.
+_MAX_RETRY_AFTER_SECONDS = 300.0
+
+
 def _retry_after(exc: Exception) -> float | None:
     response = getattr(exc, "response", None)
     headers = getattr(response, "headers", None) or {}
     value = headers.get("Retry-After") if hasattr(headers, "get") else None
     if value:
         try:
-            return max(0.0, float(value))
+            return min(_MAX_RETRY_AFTER_SECONDS, max(0.0, float(value)))
         except (TypeError, ValueError):
             try:
                 target = email.utils.parsedate_to_datetime(value)
-                return max(0.0, target.timestamp() - time.time())
+                return min(_MAX_RETRY_AFTER_SECONDS, max(0.0, target.timestamp() - time.time()))
             except (TypeError, ValueError, OverflowError):
                 pass
     details = getattr(exc, "details", None)
@@ -93,7 +113,7 @@ def _retry_after(exc: Exception) -> float | None:
             if isinstance(item, dict) and item.get("retryDelay"):
                 raw = str(item["retryDelay"]).rstrip("s")
                 try:
-                    return max(0.0, float(raw))
+                    return min(_MAX_RETRY_AFTER_SECONDS, max(0.0, float(raw)))
                 except ValueError:
                     pass
     return None
@@ -133,6 +153,7 @@ def _record(success: bool, classification: str | None = None, retry_after: float
                 "p_classification": classification,
                 "p_retry_after_seconds": retry_after,
                 "p_total_tokens": total_tokens,
+                "p_max_rpm": MAX_RPM,
             }))
         finally:
             conn.close()
@@ -338,6 +359,8 @@ async def _generate_content_async_impl(
                   queue_depth=admission.get("queue_depth", 0),
                   queue_backend="shared_supabase")
         state["reserved"] = True
+        if _PRE_REQUEST_HOOK is not None:
+            _PRE_REQUEST_HOOK()
         started = time.monotonic()
         try:
             response, late_ms = await _await_request_with_grace(

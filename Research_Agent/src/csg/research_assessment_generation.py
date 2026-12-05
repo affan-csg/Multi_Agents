@@ -711,8 +711,20 @@ def refresh_company_assessment_safely(
         generate_company_assessment(conn, domain, source_run_id)
         return True
     except Exception as exc:
+        error_detail = f"{type(exc).__name__}: {exc}"
         print(
             f"  [WARN] automatic assessment failed for {domain}"
-            f" (run={source_run_id or 'none'}): {type(exc).__name__}: {exc}"
+            f" (run={source_run_id or 'none'}): {error_detail}"
         )
+        try:
+            company = db.get_company(conn, domain)
+            if company is not None:
+                company.research_outcomes["_assessment_error"] = {
+                    "error": error_detail[:500],
+                    "run_id": source_run_id,
+                }
+                db.upsert_company(conn, company)
+                conn.commit()
+        except Exception:
+            pass
         return False

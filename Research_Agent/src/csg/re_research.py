@@ -100,6 +100,7 @@ class Result:
     failure_reason: Optional[str] = None
     summary_status: Optional[str] = None
     calls: Optional[int] = None
+    rescore: Optional[dict[str, Any]] = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -108,6 +109,7 @@ class Result:
             "failure_reason": self.failure_reason,
             "summary_status": self.summary_status,
             "calls": self.calls,
+            "rescore": self.rescore,
         }
 
 
@@ -298,6 +300,7 @@ def execute(
     save: Optional[Callable[[Company], None]] = None,
     enrich: Optional[Callable[[Company], Any]] = None,
     load: Optional[Callable[[str], Optional[Company]]] = None,
+    rescore: Optional[Callable[[Company], dict[str, Any]]] = None,
     timeout_seconds: float = 180.0,
 ) -> dict[str, Any]:
     """Run the plan, or explain why it did not run.
@@ -305,6 +308,15 @@ def execute(
     ``execute`` defaults to False and ``confirm`` must return True; otherwise the
     plan is returned untouched. Callers supply ``load``/``save`` so this module
     stays free of database details.
+
+    ``rescore``, when given, is called once per company immediately after a
+    successful ``save`` (never before -- the freshly saved research must
+    exist first) and its return dict is attached to that company's `Result`
+    as `rescore`. A ``rescore`` failure is caught here and recorded as
+    ``rescore_failed`` on the result without discarding the research outcome
+    already saved: the enrich/save outcome for that company stays
+    "enriched"/"enriched_with_failure" either way, so a rescoring problem
+    never reads as a research problem.
     """
     report: dict[str, Any] = {
         "plan": built.as_dict(),
@@ -351,10 +363,22 @@ def execute(
                     summary_status=status, calls=calls,
                 ))
                 continue
+
+        rescore_report: Optional[dict[str, Any]] = None
+        if rescore is not None:
+            try:
+                rescore_report = rescore(company)
+            except Exception as exc:  # research is already saved -- never lost over this
+                rescore_report = {
+                    "outcome": "rescore_failed",
+                    "error": f"{type(exc).__name__}: {exc}"[:300],
+                }
+
         results.append(Result(
             candidate.domain,
             "enriched" if failure is None else "enriched_with_failure",
             failure_reason=failure, summary_status=status, calls=calls,
+            rescore=rescore_report,
         ))
     report["results"] = [result.as_dict() for result in results]
     report["totals"] = {
@@ -362,5 +386,10 @@ def execute(
         "enriched": sum(1 for r in results if r.outcome.startswith("enriched")),
         "failed": sum(1 for r in results if not r.outcome.startswith("enriched")),
         "calls": sum(r.calls or 0 for r in results),
+        "rescored": sum(1 for r in results if (r.rescore or {}).get("outcome") == "scored"),
+        "rescore_skipped": sum(
+            1 for r in results
+            if r.rescore is not None and r.rescore.get("outcome") not in {"scored", None}
+        ),
     }
     return report

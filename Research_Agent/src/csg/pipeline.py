@@ -174,7 +174,16 @@ async def _process_one(
         ensure_owned()
     # Re-read so first_seen (our own age fallback) is populated.
     # --- stages 3+4: filter and score ---
+    research_summary = company.research_outcomes.get("_summary") or {}
+    research_status = research_summary.get("status", "")
+    research_verified = (research_summary.get("counts") or {}).get("verified", -1)
+    research_is_incomplete = (
+        research_status in {"research_incomplete", "needs_review", "partial"}
+        and research_verified == 0
+    )
     result: ScoreResult = evaluate(cfg, company, scoring_postings, now)
+    if research_is_incomplete:
+        result.metrics["research_incomplete"] = True
     if ensure_owned:
         ensure_owned()
     db.save_score(conn, run_id, result)
@@ -201,7 +210,7 @@ async def _process_one(
         db.upsert_company(conn, company)
         stats.scored += 1
         stats.tiers[result.tier] += 1
-        stats.company_outcomes.append({
+        scored_outcome: dict[str, object] = {
             "domain": company.domain,
             "outcome": "scored",
             "reason": "score_created",
@@ -210,7 +219,10 @@ async def _process_one(
             "job_discovery_method": job_result.method,
             "hiring_signal": job_result.hiring_signal,
             "posting_count": len(scoring_postings),
-        })
+        }
+        if research_is_incomplete:
+            scored_outcome["research_incomplete"] = True
+        stats.company_outcomes.append(scored_outcome)
 
     # Contact discovery deliberately does NOT run here. Hunter's free tier is a
     # hard 25 domain searches per MONTH, and this function runs concurrently
@@ -318,5 +330,23 @@ async def run(
 
         await asyncio.gather(*(guarded(c) for c in work))
 
-    db.finish_run(conn, run_id, notes=f"cache hits={fetcher.stats['hits']} misses={fetcher.stats['misses']}")
+    incomplete = sum(
+        1 for o in stats.company_outcomes
+        if o.get("outcome") == "scored"
+        and (o.get("research_incomplete") or False)
+    )
+    if stats.failed and stats.failed == len(work):
+        outcome = "failed"
+    elif stats.failed or incomplete:
+        outcome = "completed_with_gaps"
+    else:
+        outcome = "completed"
+    notes_parts = [
+        f"outcome={outcome}",
+        f"scored={stats.scored}",
+        f"failed={stats.failed}",
+        f"research_incomplete={incomplete}",
+        f"cache hits={fetcher.stats['hits']} misses={fetcher.stats['misses']}",
+    ]
+    db.finish_run(conn, run_id, notes="; ".join(notes_parts))
     return stats

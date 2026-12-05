@@ -129,3 +129,148 @@ def test_scoring_exception_is_reported_as_company_failure(monkeypatch):
         "reason": "pipeline_error",
         "error": "ValueError: invalid score input",
     }]
+
+# ---------------------------------------------------------------------------
+# D5 regression: research_incomplete flag on scores with zero evidence
+# ---------------------------------------------------------------------------
+
+def test_research_incomplete_flag_set_on_score_with_zero_verified_evidence(monkeypatch):
+    """D5: when research finished with zero verified evidence, the score must
+    carry a research_incomplete flag in its metrics."""
+    conn = _Conn()
+    saved_scores = []
+    job_result = SimpleNamespace(
+        ats_provider=None, ats_token=None, ats_detected_by=None,
+        careers_url=None, method="unknown", source=None,
+        hiring_signal="unknown", notes=None, postings=[],
+    )
+    monkeypatch.setattr(pipeline.ats, "detect", _async_value(None))
+    monkeypatch.setattr(pipeline, "discover_jobs", _async_value(job_result))
+    monkeypatch.setattr(pipeline, "Fetcher", _Fetcher)
+    monkeypatch.setattr(pipeline.db, "load_suppression", lambda _conn: set())
+    monkeypatch.setattr(pipeline.db, "start_run", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(pipeline.db, "finish_run", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(pipeline.db, "upsert_company", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(pipeline.db, "upsert_postings", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(pipeline.db, "save_score", lambda _conn, _run_id, result: saved_scores.append(result))
+    monkeypatch.setattr(pipeline.db, "set_status", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(pipeline.db, "is_validated_current_posting", lambda _posting: True)
+    monkeypatch.setattr(pipeline, "refresh_company_assessment_safely", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(pipeline, "evaluate", lambda _cfg, company, _postings, _now: ScoreResult(
+        domain=company.domain, score=80, tier="A",
+    ))
+
+    company = Company(domain="incomplete.example")
+    company.research_outcomes = {
+        "_summary": {
+            "status": "needs_review",
+            "counts": {"verified": 0, "carried_forward": 9},
+        },
+    }
+
+    cfg = SimpleNamespace(
+        http={"user_agent": "test", "per_host_delay_seconds": 0, "timeout_seconds": 1,
+              "cache_ttl_hours": 1, "max_concurrency": 1},
+        raw={"profile": "test"},
+        classify=lambda _title, _context="": [],
+    )
+    asyncio.run(pipeline.run(cfg, [company], conn, "run-1"))
+
+    assert len(saved_scores) == 1
+    assert saved_scores[0].metrics.get("research_incomplete") is True
+
+
+# ---------------------------------------------------------------------------
+# D7 regression: finish_run records honest outcome in notes
+# ---------------------------------------------------------------------------
+
+def test_finish_run_notes_include_outcome_completed(monkeypatch):
+    """D7: a fully successful run records outcome=completed."""
+    finished: list[dict] = []
+
+    def capture_finish(_conn, _run_id, notes=""):
+        finished.append({"notes": notes})
+
+    conn = _Conn()
+    job_result = SimpleNamespace(
+        ats_provider=None, ats_token=None, ats_detected_by=None,
+        careers_url=None, method="unknown", source=None,
+        hiring_signal="unknown", notes=None, postings=[],
+    )
+    monkeypatch.setattr(pipeline.ats, "detect", _async_value(None))
+    monkeypatch.setattr(pipeline, "discover_jobs", _async_value(job_result))
+    monkeypatch.setattr(pipeline, "Fetcher", _Fetcher)
+    monkeypatch.setattr(pipeline.db, "load_suppression", lambda _conn: set())
+    monkeypatch.setattr(pipeline.db, "start_run", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(pipeline.db, "finish_run", capture_finish)
+    monkeypatch.setattr(pipeline.db, "upsert_company", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(pipeline.db, "upsert_postings", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(pipeline.db, "save_score", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(pipeline.db, "set_status", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(pipeline.db, "is_validated_current_posting", lambda _posting: True)
+    monkeypatch.setattr(pipeline, "refresh_company_assessment_safely", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(pipeline, "evaluate", lambda _cfg, company, _postings, _now: ScoreResult(
+        domain=company.domain, score=80, tier="A",
+    ))
+
+    company = Company(domain="ok.example")
+    company.research_outcomes = {
+        "_summary": {"status": "complete", "counts": {"verified": 5}},
+    }
+    cfg = SimpleNamespace(
+        http={"user_agent": "test", "per_host_delay_seconds": 0, "timeout_seconds": 1,
+              "cache_ttl_hours": 1, "max_concurrency": 1},
+        raw={"profile": "test"},
+        classify=lambda _title, _context="": [],
+    )
+    asyncio.run(pipeline.run(cfg, [company], conn, "run-ok"))
+
+    assert len(finished) == 1
+    assert "outcome=completed;" in finished[0]["notes"]
+    assert "failed=0" in finished[0]["notes"]
+
+
+def test_finish_run_notes_include_outcome_with_gaps(monkeypatch):
+    """D7: a run with research-incomplete companies records outcome=completed_with_gaps."""
+    finished: list[dict] = []
+
+    def capture_finish(_conn, _run_id, notes=""):
+        finished.append({"notes": notes})
+
+    conn = _Conn()
+    job_result = SimpleNamespace(
+        ats_provider=None, ats_token=None, ats_detected_by=None,
+        careers_url=None, method="unknown", source=None,
+        hiring_signal="unknown", notes=None, postings=[],
+    )
+    monkeypatch.setattr(pipeline.ats, "detect", _async_value(None))
+    monkeypatch.setattr(pipeline, "discover_jobs", _async_value(job_result))
+    monkeypatch.setattr(pipeline, "Fetcher", _Fetcher)
+    monkeypatch.setattr(pipeline.db, "load_suppression", lambda _conn: set())
+    monkeypatch.setattr(pipeline.db, "start_run", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(pipeline.db, "finish_run", capture_finish)
+    monkeypatch.setattr(pipeline.db, "upsert_company", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(pipeline.db, "upsert_postings", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(pipeline.db, "save_score", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(pipeline.db, "set_status", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(pipeline.db, "is_validated_current_posting", lambda _posting: True)
+    monkeypatch.setattr(pipeline, "refresh_company_assessment_safely", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(pipeline, "evaluate", lambda _cfg, company, _postings, _now: ScoreResult(
+        domain=company.domain, score=80, tier="A",
+    ))
+
+    company = Company(domain="incomplete.example")
+    company.research_outcomes = {
+        "_summary": {"status": "needs_review", "counts": {"verified": 0, "carried_forward": 9}},
+    }
+    cfg = SimpleNamespace(
+        http={"user_agent": "test", "per_host_delay_seconds": 0, "timeout_seconds": 1,
+              "cache_ttl_hours": 1, "max_concurrency": 1},
+        raw={"profile": "test"},
+        classify=lambda _title, _context="": [],
+    )
+    asyncio.run(pipeline.run(cfg, [company], conn, "run-gaps"))
+
+    assert len(finished) == 1
+    assert "outcome=completed_with_gaps" in finished[0]["notes"]
+    assert "research_incomplete=1" in finished[0]["notes"]

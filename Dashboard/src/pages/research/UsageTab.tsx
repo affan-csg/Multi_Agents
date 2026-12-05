@@ -21,37 +21,29 @@ import { ChartCardSkeleton, EmptyState, Icon, StatCard, formatDate } from "../..
 // hue, and the 4-color set passes the CVD/contrast validator together.
 const PROVIDER_COLOR: Record<string, string> = {
   gemini: "#5145e8",
-  groq: "#23c08b",
-  tavily: "#8b5cf6",
   hunter: "#2d9cdb",
 };
 
 const PROVIDER_LABEL: Record<string, string> = {
   gemini: "Gemini",
-  groq: "Groq",
-  tavily: "Tavily",
   hunter: "Hunter.io",
 };
 
 const PROVIDER_ROLE: Record<string, string> = {
-  gemini: "Firmographic research + discovery search (grounded search, token-metered)",
-  groq: "Fallback JSON parsing when Gemini is exhausted (token-metered)",
-  tavily: "Fallback web search when Gemini is exhausted (search-metered, no tokens)",
+  gemini: "Firmographic research + discovery search + qualification (grounded search, token-metered)",
   hunter: "Contact discovery — Domain Search API (search-metered, hard 25/month on free tier)",
 };
 
 const PROVIDER_TONE: Record<string, "accent" | "mint" | "violet" | "amber"> = {
   gemini: "accent",
-  groq: "mint",
-  tavily: "violet",
   hunter: "amber",
 };
 
-const PROVIDERS = ["gemini", "groq", "tavily", "hunter"] as const;
-// Gemini/Groq are token-metered; Tavily/Hunter are pure search/lookup APIs
-// with no token concept -- hide the "Total tokens" fact for those instead of
-// always showing a confusing "0".
-const TOKEN_METERED = new Set(["gemini", "groq"]);
+const PROVIDERS = ["gemini", "hunter"] as const;
+// Gemini is token-metered; Hunter is a pure search/lookup API with no token
+// concept -- hide the "Total tokens" fact for it instead of always showing a
+// confusing "0".
+const TOKEN_METERED = new Set(["gemini"]);
 
 const AXIS = { stroke: "#8e96a8", fontSize: 12 };
 const GRID = "#e8eaee";
@@ -157,7 +149,7 @@ export function UsageTab() {
             icon="database"
             message={
               windowFilter === "all"
-                ? "No API usage recorded yet — run a research, qualify, or contacts job to start tracking Gemini, Groq, Tavily, and Hunter.io usage."
+                ? "No API usage recorded yet — run a research, qualify, or contacts job to start tracking Gemini and Hunter.io usage."
                 : "No API usage recorded in this window — try a wider filter."
             }
           />
@@ -194,7 +186,7 @@ export function UsageTab() {
     <>
       {filterBar}
       <p className="card-sub" style={{ marginTop: -8, marginBottom: 20 }}>
-        Requests, tokens, retries, and 429s for every Gemini, Groq, Tavily, and Hunter.io call made
+        Requests, tokens, retries, and 429s for every Gemini and Hunter.io call made
         during research (discovery, enrichment, qualify) and contact finding, {windowDescription}.
         Recorded best-effort — a logging failure never affects an actual research run.
       </p>
@@ -241,8 +233,6 @@ export function UsageTab() {
               <Tooltip contentStyle={tooltipStyle} />
               <Legend wrapperStyle={{ fontSize: 12 }} formatter={(v) => PROVIDER_LABEL[v as string] || v} />
               <Area type="monotone" dataKey="gemini" stackId="1" stroke={PROVIDER_COLOR.gemini} fill={PROVIDER_COLOR.gemini} fillOpacity={0.18} />
-              <Area type="monotone" dataKey="groq" stackId="1" stroke={PROVIDER_COLOR.groq} fill={PROVIDER_COLOR.groq} fillOpacity={0.18} />
-              <Area type="monotone" dataKey="tavily" stackId="1" stroke={PROVIDER_COLOR.tavily} fill={PROVIDER_COLOR.tavily} fillOpacity={0.18} />
               <Area type="monotone" dataKey="hunter" stackId="1" stroke={PROVIDER_COLOR.hunter} fill={PROVIDER_COLOR.hunter} fillOpacity={0.18} />
             </AreaChart>
           </ResponsiveContainer>

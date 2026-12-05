@@ -1,4 +1,4 @@
-"""Best-effort usage/quota tracking for Gemini, Groq, Tavily, and Hunter.io calls.
+"""Best-effort usage/quota tracking for Gemini and Hunter.io calls.
 
 Feeds the Settings > Usage tab (requests, tokens, 429s, retries over time).
 This module is purely observational: `record()` must never raise into the
@@ -119,7 +119,7 @@ def _guess_status_code(exc: Exception) -> Optional[int]:
     # httpx.HTTPStatusError (raised by resp.raise_for_status(), the common
     # path for every plain-httpx call site here) carries the real status on
     # .response, not on .code/.status_code -- check it first so a 4xx/5xx
-    # from Hunter/Tavily/Groq is recorded exactly, not just guessed at 429.
+    # from Hunter is recorded exactly, not just guessed at 429.
     response = getattr(exc, "response", None)
     status = getattr(response, "status_code", None)
     if isinstance(status, int):
@@ -151,8 +151,6 @@ def _provider_error_details(exc: Exception, provider: str) -> dict[str, Any]:
             quota_type = classify_gemini_error(exc)
         except Exception:
             pass
-    elif provider == "tavily" and _guess_status_code(exc) == 432:
-        quota_type = "provider_plan_limit"
     return {
         "type": type(root_exc).__name__,
         "message": str(root_exc)[:2000],

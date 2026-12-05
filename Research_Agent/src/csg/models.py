@@ -17,11 +17,10 @@ Tier = Literal["A", "B", "C", "D"]
 AtsProvider = Literal["greenhouse", "lever", "ashby", "workday", "smartrecruiters", "workable", "bamboohr", "rippling"]
 
 # Where a JobPosting's data actually came from when no ATS adapter is
-# involved -- careers-page HTML scraping or the external Tavily+Groq search
-# fallback (see jobs_discovery.py). JobPosting.ats_provider stays an
-# AtsProvider|None (None for these two, since no ATS was ever resolved);
-# `source` is what scoring/UI/provenance actually key off to know how a
-# posting was found.
+# involved -- careers-page HTML scraping or web search discovery (see
+# jobs_discovery.py). JobPosting.ats_provider stays an AtsProvider|None
+# (None for these two, since no ATS was ever resolved); `source` is what
+# scoring/UI/provenance actually key off to know how a posting was found.
 JobSource = Literal["ats", "careers_page", "web_search"]
 
 # How job discovery for a company concluded -- recorded on Company so a
@@ -113,7 +112,7 @@ class Company(BaseModel):
     # full ats -> careers_page -> web_search -> unknown fallback chain and
     # why "no ATS" must never collapse into "no jobs" or "no hiring need".
     job_discovery_method: Optional[JobDiscoveryMethod] = None
-    job_source: Optional[str] = None  # human-readable, e.g. "greenhouse", "careers page scrape", "tavily search"
+    job_source: Optional[str] = None  # human-readable, e.g. "greenhouse", "careers page scrape"
     hiring_signal: Optional[HiringSignal] = None
     job_discovery_notes: Optional[str] = None  # failure reason when hiring_signal == "unknown"
 

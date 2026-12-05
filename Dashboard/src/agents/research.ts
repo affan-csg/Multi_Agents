@@ -634,8 +634,6 @@ export interface UsageSummary {
   since: string | null;
   providers: {
     gemini: ProviderUsage;
-    groq: ProviderUsage;
-    tavily: ProviderUsage;
     hunter: ProviderUsage;
   };
 }

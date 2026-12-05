@@ -288,12 +288,14 @@ def _company_with_gaps() -> Company:
 def test_gap_fields_are_core_first_and_skip_settled_fields():
     gaps = research._gap_fill_fields(_company_with_gaps())
 
-    assert gaps[0] == "revenue"
+    # Priority depth fields are reserved consideration ahead of the single
+    # remaining core gap (see _GAP_FILL_PRIORITY_RESERVED_SLOTS), but the
+    # core gap is still included and never re-asked for twice.
+    assert "revenue" in gaps
+    assert gaps.count("revenue") == 1
     assert "headquarters" not in gaps
     assert "legal_name" not in gaps
     assert len(gaps) <= research.RESEARCH_GAP_FIELD_LIMIT
-    # Depth gaps may follow the demoting core gap, never precede it.
-    assert "revenue" not in gaps[1:]
 
 
 def test_gap_attempts_persist_and_are_not_repeated():

@@ -188,7 +188,7 @@ def test_pipeline_revalidates_cached_ats_and_excludes_unvalidated_posts_from_sco
     async def result_with_stale_post(*_args):
         return SimpleNamespace(
             ats_provider=None, ats_token=None, ats_detected_by=None, careers_url=None,
-            method="web_search", source="tavily search", hiring_signal="unknown",
+            method="web_search", source="web search", hiring_signal="unknown",
             notes="no validated active roles", postings=[stale_posting],
         )
 
@@ -581,3 +581,46 @@ def test_assessment_generation_failure_does_not_interrupt_pipeline(monkeypatch, 
     asyncio.run(discover._handoff_to_outreach(SimpleNamespace(), "run-1", stats, None))
 
     assert stages == ["qualify", "contacts", "handoff"]
+
+
+# ---------------------------------------------------------------------------
+# D6 regression: assessment failures are recorded, not swallowed
+# ---------------------------------------------------------------------------
+
+def test_assessment_failure_records_error_on_company():
+    """D6: when generate_company_assessment raises, the error must be recorded
+    on the company's research_outcomes['_assessment_error'] so it is visible
+    in the Dashboard, not just printed and swallowed."""
+    from csg.research_assessment_generation import refresh_company_assessment_safely
+
+    company = Company(
+        domain="broken.example", name="Broken",
+        research_outcomes={"_summary": {"status": "complete"}},
+    )
+    conn = FakeConn()
+    conn.upsert("companies", [company.model_dump(mode="json")], on_conflict="domain")
+
+    conn = FakeConn()
+    company_data = company.model_dump(mode="json")
+    conn.upsert("companies", [company_data], on_conflict="domain")
+
+    import csg.research_assessment_generation as rag
+    orig = rag.generate_company_assessment
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("assessment generation exploded")
+
+    rag.generate_company_assessment = boom
+    try:
+        result = refresh_company_assessment_safely(conn, "broken.example", "run-1")
+    finally:
+        rag.generate_company_assessment = orig
+
+    assert result is False
+    stored = conn.tables.get("companies", [])
+    assert stored
+    outcomes = stored[0].get("research_outcomes") or {}
+    error = outcomes.get("_assessment_error")
+    assert error is not None
+    assert "RuntimeError" in error["error"]
+    assert error["run_id"] == "run-1"

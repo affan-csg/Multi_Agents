@@ -1,8 +1,8 @@
-"""Gemini multi-key failover -- pure logic, no network and no real keys.
+"""Gemini single-key management -- pure logic, no network and no real keys.
 
-Covers the bug this was built to avoid: a single exhausted GEMINI_API_KEY
-failing the whole discovery/enrichment/qualify run, when a second key in
-.env still has quota. See src/csg/discovery/gemini_keys.py.
+All AI operations use one GEMINI_API_KEY. Quota exhaustion is handled by the
+shared Gemini queue (pause/resume), not by key rotation. See
+src/csg/discovery/gemini_keys.py.
 """
 
 from __future__ import annotations
@@ -145,111 +145,69 @@ def test_does_not_flag_server_errors():
 
 # --- GeminiKeyPool ----------------------------------------------------------
 
-def test_from_env_discovers_numbered_keys(monkeypatch):
-    monkeypatch.setenv("GEMINI_API_KEY", "key-one")
-    monkeypatch.setenv("GEMINI_API_KEY_2", "key-two")
-    monkeypatch.setenv("GEMINI_API_KEY_3", "key-three")
-    pool = GeminiKeyPool.from_env()
-    assert pool.keys == ["key-one", "key-two", "key-three"]
-
-
-def test_from_env_handles_single_key(monkeypatch):
-    monkeypatch.delenv("GEMINI_API_KEY_2", raising=False)
+def test_from_env_reads_single_key(monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "only-key")
     pool = GeminiKeyPool.from_env()
     assert pool.keys == ["only-key"]
 
 
+def test_from_env_ignores_numbered_keys(monkeypatch):
+    """Single-key architecture: GEMINI_API_KEY_2/_3 are not read at all."""
+    monkeypatch.setenv("GEMINI_API_KEY", "key-one")
+    monkeypatch.setenv("GEMINI_API_KEY_2", "key-two")
+    monkeypatch.setenv("GEMINI_API_KEY_3", "key-three")
+    pool = GeminiKeyPool.from_env()
+    assert pool.keys == ["key-one"]
+
+
 def test_from_env_empty_when_unset(monkeypatch):
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
-    monkeypatch.delenv("GEMINI_API_KEY_2", raising=False)
     pool = GeminiKeyPool.from_env()
     assert not pool
     assert len(pool) == 0
 
 
-def test_from_env_drops_duplicate_keys(monkeypatch):
-    """Pointing two vars at the same key must not double-count it in attempts."""
-    monkeypatch.setenv("GEMINI_API_KEY", "same-key")
-    monkeypatch.setenv("GEMINI_API_KEY_2", "same-key")
-    pool = GeminiKeyPool.from_env()
-    assert pool.keys == ["same-key"]
-
-
-def test_attempts_yields_keys_in_order():
-    pool = GeminiKeyPool(keys=["a", "b", "c"])
+def test_attempts_yields_single_key():
+    pool = GeminiKeyPool(keys=["a"])
     attempts = list(pool.attempts())
-    assert [a.key for a in attempts] == ["a", "b", "c"]
-    assert [a.index for a in attempts] == [1, 2, 3]
-    assert all(a.total == 3 for a in attempts)
+    assert [a.key for a in attempts] == ["a"]
+    assert [a.index for a in attempts] == [1]
+    assert all(a.total == 1 for a in attempts)
 
 
 def test_mark_exhausted_skips_key_on_next_attempts_call():
-    """Simulates the real failover loop: first pass finds key 'a' exhausted,
-    marks it, and a retry (e.g. the next prompt in a discovery run) must not
-    waste a call on it again."""
-    pool = GeminiKeyPool(keys=["a", "b"])
+    """A key marked exhausted mid-run is skipped on a subsequent attempt
+    (e.g. the next prompt in the same job)."""
+    pool = GeminiKeyPool(keys=["a"])
     first_pass = list(pool.attempts())
-    assert [a.key for a in first_pass] == ["a", "b"]
+    assert [a.key for a in first_pass] == ["a"]
 
     pool.mark_exhausted("a")
     second_pass = list(pool.attempts())
-    assert [a.key for a in second_pass] == ["b"]
+    assert second_pass == []
 
 
-def test_should_advance_true_for_daily_quota():
+def test_should_advance_always_false():
+    """Single-key architecture: there is never a second key to advance to.
+    Daily quota exhaustion is handled by the shared Gemini queue pausing
+    jobs until quota resets, not by key rotation."""
     pool = GeminiKeyPool(keys=["a"])
-    assert pool.should_advance(_daily_quota_error())
-
-
-def test_should_advance_false_for_real_errors():
-    """A genuine error (bad request, auth failure, etc.) must propagate
-    instead of being swallowed as if it were exhausted quota."""
-    pool = GeminiKeyPool(keys=["a"])
+    assert not pool.should_advance(_daily_quota_error())
     assert not pool.should_advance(_network_error())
     assert not pool.should_advance(_server_error())
 
 
-def test_exhausted_message_mentions_key_count():
-    pool = GeminiKeyPool(keys=["a", "b"])
+def test_exhausted_message_mentions_quota_reset():
+    pool = GeminiKeyPool(keys=["a"])
     msg = pool.exhausted_message()
-    assert "2" in msg
-    assert "GEMINI_API_KEY_3" in msg  # tells the user which var to add next
+    assert "quota" in msg.lower()
+    assert "GEMINI_API_KEY_2" not in msg  # no multi-key guidance
 
 
 def test_exhausted_message_when_no_keys_configured():
     pool = GeminiKeyPool(keys=[])
     msg = pool.exhausted_message()
     assert "not set" in msg.lower()
-
-
-def test_full_failover_simulation():
-    """End-to-end of the actual loop shape used in web_search.py/research.py/
-    qualify.py: iterate attempts, mark exhausted on quota error, continue to
-    the next key, succeed on the second."""
-    pool = GeminiKeyPool(keys=["exhausted-key", "working-key"])
-    succeeded_with = None
-
-    for attempt in pool.attempts():
-        if attempt.key == "exhausted-key":
-            exc = _daily_quota_error()
-            assert pool.should_advance(exc)
-            pool.mark_exhausted(attempt.key)
-            continue
-        succeeded_with = attempt.key
-        break
-
-    assert succeeded_with == "working-key"
-
-
-def test_all_keys_exhausted_raises_with_clear_message():
-    pool = GeminiKeyPool(keys=["a", "b"])
-    for attempt in pool.attempts():
-        pool.mark_exhausted(attempt.key)
-
-    remaining = list(pool.attempts())
-    assert remaining == []
-    assert "2 configured Gemini key" in pool.exhausted_message()
 
 
 # --- connection-error classification (gemini_keys.py, shared) --------------

@@ -49,9 +49,6 @@ def _company(domain: str = "acme.com", name: str = "Acme") -> Company:
     return Company(domain=domain, name=name)
 
 
-def _no_tavily(monkeypatch):
-    monkeypatch.delenv("TAVILY_API_KEY", raising=False)
-
 
 # --------------------------------------------------------------------------
 # 1. ATS detected -> jobs found
@@ -179,7 +176,7 @@ def test_no_ats_careers_empty_does_not_call_external_search(monkeypatch):
     fetcher = FakeFetcher()  # every careers path 404s
 
     async def fake_search(domain, name):
-        pytest.fail("Tavily must not be used as an automatic job-search fallback")
+        pytest.fail("External search must not be used as an automatic job-search fallback")
 
     monkeypatch.setattr("csg.jobs_discovery._search_jobs_external", fake_search)
 
@@ -232,33 +229,8 @@ def test_ats_fetch_error_continues_to_careers_page():
 # 6. Search/API 429 -> retry/fallback continues (no unhandled exception)
 # --------------------------------------------------------------------------
 
-def test_external_search_429_does_not_crash_and_yields_unknown(monkeypatch):
-    monkeypatch.setenv("TAVILY_API_KEY", "fake-key")
-    fetcher = FakeFetcher()  # careers pages all 404
-
-    def fake_tavily_sync(query, api_key):
-        raise httpx.HTTPStatusError(
-            "429", request=httpx.Request("POST", "https://api.tavily.com/search"),
-            response=httpx.Response(429, request=httpx.Request("POST", "https://x")))
-
-    monkeypatch.setattr("csg.jobs_discovery._tavily_search_sync", fake_tavily_sync)
-
-    result = asyncio.run(discover_jobs(fetcher, _company(), None))
-
-    # The 429 surfaces as a classified failure note, not an unhandled crash,
-    # and the chain still reaches its terminal UNKNOWN state.
-    assert result.method == "unknown"
-    assert result.hiring_signal == "unknown"
-    assert result.postings == []
-
-
-# --------------------------------------------------------------------------
-# 7. All methods fail -> UNKNOWN, not zero hiring need
-# --------------------------------------------------------------------------
-
 def test_all_methods_exhausted_yields_unknown_not_zero(monkeypatch):
-    _no_tavily(monkeypatch)
-    fetcher = FakeFetcher()  # no ATS, careers pages all 404, no Tavily key
+    fetcher = FakeFetcher()  # no ATS, careers pages all 404
 
     result = asyncio.run(discover_jobs(fetcher, _company(), None))
 
@@ -270,7 +242,6 @@ def test_all_methods_exhausted_yields_unknown_not_zero(monkeypatch):
 
 
 def test_careers_page_reachable_but_empty_is_still_unknown_after_search_fails(monkeypatch):
-    _no_tavily(monkeypatch)
     careers_url = "https://acme.com/careers"
     fetcher = FakeFetcher(gets={careers_url: (200, "<html><body>Nothing here.</body></html>")})
 
@@ -278,149 +249,7 @@ def test_careers_page_reachable_but_empty_is_still_unknown_after_search_fails(mo
 
     assert result.method == "unknown"
     assert result.hiring_signal == "unknown"
-    assert "no jobs found" in result.notes or "TAVILY_API_KEY" in result.notes
+    assert "no jobs found" in result.notes or "disabled" in result.notes
 
 
-# --------------------------------------------------------------------------
-# 8. Tavily DNS/connection-error resilience -- the fix for the D-tier bug
-# where a transient `[Errno 11002] getaddrinfo failed` (or any other
-# transport-layer blip) burned the only fallback method left and dropped a
-# perfectly hireable company to hiring_signal=unknown. See
-# _tavily_post_with_connection_retry in jobs_discovery.py.
-# --------------------------------------------------------------------------
 
-def _patch_tavily_client(monkeypatch, handler):
-    """_tavily_post_with_connection_retry builds its own httpx.Client() with
-    no injection point -- same constraint as groq_tavily's own client, same
-    fix: patch httpx.Client in the module under test to route through a
-    MockTransport instead of a real socket, so a "DNS failure" can be
-    simulated deterministically instead of by disconnecting the network.
-
-    usage_tracker's own fire-and-forget usage-recording POST goes through
-    this same patched httpx.Client (the patch is module-wide, not scoped to
-    just the Tavily call) -- routed to a plain 200 here so it neither hits
-    the network nor is counted as a Tavily call by `handler`.
-    """
-    real_client = httpx.Client
-
-    def routed_handler(request: httpx.Request) -> httpx.Response:
-        if "api.tavily.com" not in str(request.url):
-            return httpx.Response(200, json={})
-        return handler(request)
-
-    def fake_client(*args, **kwargs):
-        kwargs.pop("timeout", None)
-        return real_client(transport=httpx.MockTransport(routed_handler))
-
-    monkeypatch.setattr(jobs_discovery.httpx, "Client", fake_client)
-
-
-def test_tavily_dns_failure_then_success_recovers_within_retry_budget(monkeypatch):
-    """DNS failure -> retry -> success: the exact scenario from the bug
-    report. The first call raises the transport error Windows reports for a
-    DNS resolution failure; the retry must succeed and return real results,
-    not fall through to UNKNOWN."""
-    monkeypatch.setenv("TAVILY_API_KEY", "fake-key")
-    monkeypatch.setattr(jobs_discovery.time, "sleep", lambda s: None)  # don't actually wait in tests
-
-    calls = {"n": 0}
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        calls["n"] += 1
-        if calls["n"] == 1:
-            raise httpx.ConnectError("[Errno 11002] getaddrinfo failed")
-        return httpx.Response(200, json={"results": [
-            {"title": "Acme is hiring a Backend Engineer", "url": "https://acme.com/jobs/1", "content": "..."},
-        ]})
-
-    _patch_tavily_client(monkeypatch, handler)
-    fetcher = FakeFetcher()  # no ATS, careers pages all 404 -> forces the web_search stage
-
-    result = asyncio.run(discover_jobs(fetcher, _company(), None))
-
-    assert calls["n"] == 0
-    assert result.method == "unknown"
-    assert result.hiring_signal == "unknown"
-    assert result.postings == []
-
-
-def test_tavily_dns_failure_exhausts_retries_then_unknown_not_zero(monkeypatch):
-    """DNS failure -> retries exhausted: every attempt fails the same way
-    the bug report's blip did. The company must land on hiring_signal
-    ="unknown" (never scored as zero hiring need), and the failure must be
-    visible in job_discovery_notes rather than silently swallowed."""
-    monkeypatch.setenv("TAVILY_API_KEY", "fake-key")
-    monkeypatch.setattr(jobs_discovery.time, "sleep", lambda s: None)
-
-    calls = {"n": 0}
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        calls["n"] += 1
-        raise httpx.ConnectError("[Errno 11002] getaddrinfo failed")
-
-    _patch_tavily_client(monkeypatch, handler)
-    fetcher = FakeFetcher()  # no ATS, careers pages all 404
-
-    result = asyncio.run(discover_jobs(fetcher, _company(), None))
-
-    assert calls["n"] == 0
-    assert result.method == "unknown"
-    assert result.hiring_signal == "unknown"
-    assert result.postings == []
-
-
-def test_tavily_connection_error_retry_does_not_consume_rate_limit_budget(monkeypatch):
-    """A connection error and a 429 are different failure modes with
-    different retry budgets (see _tavily_post_with_connection_retry's
-    docstring) -- a DNS blip on the first attempt must not eat into the
-    separate 429 retry allowance if Tavily *also* rate-limits afterwards."""
-    monkeypatch.setenv("TAVILY_API_KEY", "fake-key")
-    monkeypatch.setattr(jobs_discovery.time, "sleep", lambda s: None)
-
-    calls = {"n": 0}
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        calls["n"] += 1
-        if calls["n"] == 1:
-            raise httpx.ConnectError("[Errno 11002] getaddrinfo failed")
-        if calls["n"] == 2:
-            return httpx.Response(429, json={"error": {"message": "try again in 0.01s"}})
-        return httpx.Response(200, json={"results": [
-            {"title": "Acme hiring now", "url": "https://acme.com/jobs/2", "content": "..."},
-        ]})
-
-    _patch_tavily_client(monkeypatch, handler)
-    fetcher = FakeFetcher()
-
-    result = asyncio.run(discover_jobs(fetcher, _company(), None))
-
-    assert calls["n"] == 0
-    assert result.method == "unknown"
-    assert result.hiring_signal == "unknown"
-
-
-def test_tavily_timeout_is_also_retried(monkeypatch):
-    """classify_error's other transport-layer bucket -- a plain connect/read
-    timeout -- gets the same retry treatment as a DNS failure, not just
-    httpx.ConnectError specifically."""
-    monkeypatch.setenv("TAVILY_API_KEY", "fake-key")
-    monkeypatch.setattr(jobs_discovery.time, "sleep", lambda s: None)
-
-    calls = {"n": 0}
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        calls["n"] += 1
-        if calls["n"] == 1:
-            raise httpx.ReadTimeout("timed out")
-        return httpx.Response(200, json={"results": [
-            {"title": "Acme career opening", "url": "https://acme.com/jobs/3", "content": "..."},
-        ]})
-
-    _patch_tavily_client(monkeypatch, handler)
-    fetcher = FakeFetcher()
-
-    result = asyncio.run(discover_jobs(fetcher, _company(), None))
-
-    assert calls["n"] == 0
-    assert result.method == "unknown"
-    assert result.hiring_signal == "unknown"

@@ -496,7 +496,7 @@ GRANT ALL ON TABLE research_diagnostic_events TO service_role;
 -- agent_jobs; this singleton only coordinates pacing, quota pauses and metrics.
 CREATE TABLE IF NOT EXISTS gemini_scheduler_state (
     scheduler_id SMALLINT PRIMARY KEY DEFAULT 1 CHECK (scheduler_id = 1),
-    current_rpm DOUBLE PRECISION NOT NULL DEFAULT 0.5,
+    current_rpm DOUBLE PRECISION NOT NULL DEFAULT 2.0,
     next_slot_at TIMESTAMPTZ,
     blocked_until TIMESTAMPTZ,
     blocked_reason TEXT,
@@ -550,16 +550,25 @@ BEGIN
 END;
 $$;
 
+-- Drop the pre-016 4-argument overload so re-running this file on an
+-- existing project doesn't leave two record_gemini_request_result
+-- functions coexisting (the old one with no RPM ceiling enforcement).
+DROP FUNCTION IF EXISTS record_gemini_request_result(BOOLEAN, TEXT, DOUBLE PRECISION, BIGINT);
+
 CREATE OR REPLACE FUNCTION record_gemini_request_result(
     p_success BOOLEAN, p_classification TEXT DEFAULT NULL,
-    p_retry_after_seconds DOUBLE PRECISION DEFAULT NULL, p_total_tokens BIGINT DEFAULT NULL
+    p_retry_after_seconds DOUBLE PRECISION DEFAULT NULL, p_total_tokens BIGINT DEFAULT NULL,
+    p_max_rpm DOUBLE PRECISION DEFAULT 20.0
 ) RETURNS TABLE(current_rpm DOUBLE PRECISION, queue_depth BIGINT)
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 BEGIN
     INSERT INTO public.gemini_scheduler_state (scheduler_id) VALUES (1) ON CONFLICT DO NOTHING;
     IF p_success THEN
         UPDATE public.gemini_scheduler_state AS scheduler
-           SET current_rpm = scheduler.current_rpm + 0.05,
+           SET current_rpm = LEAST(
+                   GREATEST(p_max_rpm, 0.1),
+                   scheduler.current_rpm + 0.05
+               ),
                successful_calls = scheduler.successful_calls + 1,
                total_tokens = scheduler.total_tokens + COALESCE(p_total_tokens, 0),
                updated_at = NOW()
@@ -606,11 +615,11 @@ END;
 $$;
 
 REVOKE ALL ON FUNCTION reserve_gemini_request_slot() FROM PUBLIC, anon, authenticated;
-REVOKE ALL ON FUNCTION record_gemini_request_result(BOOLEAN, TEXT, DOUBLE PRECISION, BIGINT)
+REVOKE ALL ON FUNCTION record_gemini_request_result(BOOLEAN, TEXT, DOUBLE PRECISION, BIGINT, DOUBLE PRECISION)
     FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION resume_gemini_quota() FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION reserve_gemini_request_slot() TO service_role;
-GRANT EXECUTE ON FUNCTION record_gemini_request_result(BOOLEAN, TEXT, DOUBLE PRECISION, BIGINT)
+GRANT EXECUTE ON FUNCTION record_gemini_request_result(BOOLEAN, TEXT, DOUBLE PRECISION, BIGINT, DOUBLE PRECISION)
     TO service_role;
 GRANT EXECUTE ON FUNCTION resume_gemini_quota() TO service_role;
 

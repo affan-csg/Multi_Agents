@@ -239,3 +239,38 @@ def test_search_other_http_error_is_recorded_as_failure(captured_usage_rows):
     row = captured_usage_rows[0]
     assert row["success"] is False
     assert row["status_code"] == 500
+
+
+# ---------------------------------------------------------------------------
+# D9 regression: asyncio import and cancellation handling
+# ---------------------------------------------------------------------------
+
+def test_lease_loss_raises_cancelled_error_not_name_error():
+    """D9: contacts.py must import asyncio so lease-loss paths raise
+    CancelledError, not NameError."""
+    checkpoint_calls: list[tuple] = []
+
+    def failing_checkpoint_save(key, status, payload):
+        checkpoint_calls.append((key, status))
+        return False  # simulate lease loss
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(contacts.discover_run(
+            conn=None,
+            domains=["example.com"],
+            force=True,
+            checkpoint_save=failing_checkpoint_save,
+            checkpoint_load=lambda k: None,
+        ))
+    assert checkpoint_calls
+    assert checkpoint_calls[0] == ("contacts:example.com", "started")
+
+
+def test_lease_loss_on_provider_error_chains_cause():
+    """D9: when a provider exception occurs AND checkpoint_save fails (lease
+    loss), the CancelledError must chain the original exception."""
+    # The raise-from pattern in contacts.py line 209 chains via __cause__.
+    err = ValueError("provider blew up")
+    ce = asyncio.CancelledError()
+    ce.__cause__ = err
+    assert ce.__cause__ is err

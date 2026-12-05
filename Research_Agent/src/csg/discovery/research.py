@@ -4,8 +4,7 @@ Uses Google's Gemini API with grounded search to look up real company
 data: employee count, revenue, funding, industry, and description.
 All data is returned with strict provenance tracking.
 
-Tavily/Groq enrichment fallback code remains in this module for reference
-only and is disabled; Gemini is the sole external AI/research provider.
+Gemini is the sole external AI/research provider.
 """
 
 from __future__ import annotations
@@ -41,18 +40,58 @@ from .. import research_fields
 
 _GEMINI_MODEL = "gemini-3.8-flash"
 
+# --- Rejection-reason diagnostics (Fix #4) ------------------------------------
+# Lightweight in-process counters keyed by (stage, field, rejection_code).
+# Incremented at every ``rejection_reasons[field] = reason`` site and queryable
+# via ``rejection_diagnostics()`` / ``reset_rejection_diagnostics()``.
+# No locking: every caller runs on the single asyncio event-loop thread, and
+# ``record_rejection`` contains no ``await``, so it always runs to completion
+# between one task's await points -- no other task can interleave a read and
+# write of the same counter. This module does use a ThreadPoolExecutor
+# elsewhere (grounding-redirect resolution), but that pool's worker functions
+# never call ``record_rejection`` themselves; only the event loop does, after
+# collecting the pool's results. If that ever changes, these counters would
+# need a lock.
+_rejection_counts: dict[tuple[str, str, str], int] = {}
+
+
+def record_rejection(stage: str, field: str, reason: str) -> None:
+    """Increment the rejection counter for one field in one stage."""
+    code = _rejection_code(reason)
+    key = (stage, field, code)
+    _rejection_counts[key] = _rejection_counts.get(key, 0) + 1
+
+
+def rejection_diagnostics() -> dict[tuple[str, str, str], int]:
+    """Snapshot of (stage, field, rejection_code) → count."""
+    return dict(_rejection_counts)
+
+
+def reset_rejection_diagnostics() -> None:
+    """Clear the counters (call between benchmark runs)."""
+    _rejection_counts.clear()
+
 # A connection error (dropped TLS handshake, connect timeout, ...) can be a
 # one-off blip even with IPv4 pinning -- worth one quick retry on the same
-# key before burning the whole key pool and falling through to Tavily+Groq.
+# key before surfacing the error.
 _CONNECTION_ERROR_RETRIES = 1
 _CONNECTION_ERROR_RETRY_DELAY = 2.0
 _GEMINI_RATE_LIMIT_RETRIES = 1
 _GEMINI_RATE_LIMIT_RETRY_DELAY = 2.0
 _ENRICH_RETRY_DELAY_CAP_SECONDS = 30.0
+# Google's Search grounding backend occasionally returns web_search_queries
+# with no grounding_chunks/grounding_supports at all -- the model ran a
+# search, but the provider sent back no evidence to verify any claim against.
+# That is a provider-side hiccup on this one call, not a property of the
+# enterprise client surface or this stage's prompt: the same company's other
+# stages in the same run routinely do get grounding. One retry on the same
+# key is worth it before the stage is demoted to needs_review.
+_EMPTY_GROUNDING_RETRIES = 1
+_EMPTY_GROUNDING_RETRY_DELAY = 2.0
 
 _FIELD_LEVEL_ENRICHMENT_REASONS = frozenset({
     "complete_with_gaps", "incomplete_result", "ungrounded_response",
-    "partial", "needs_review",
+    "empty_response", "partial", "needs_review",
 })
 _OPERATIONAL_ENRICHMENT_REASONS = frozenset({
     "no_api_key", "quota_exhausted", "rate_limited", "connection_error",
@@ -277,6 +316,21 @@ _MIN_SUPPORT_TEXT_CHARS = 12
 _NEGATION_CUE = re.compile(
     r"\b(?:not|no|never|neither|nor|without|isn't|aren't|wasn't|weren't|doesn't|don't)\b"
 )
+# Marks the end of the clause nearest a matched value, so the negation check
+# below only looks inside that clause rather than a fixed span of raw
+# characters. A sentence boundary (. ! ? ; ,) always starts a new clause in
+# the shapes this guards against ("Unlike competitors that are not fully
+# automated, Zapier is a workflow automation platform." -- the negation
+# describes competitors, an earlier and separate clause, not Zapier). A
+# negation that genuinely applies to the match always sits in the words
+# immediately before it with nothing separating them ("is NOT a workflow
+# automation platform, contrary to..." -- "NOT" directly precedes the match,
+# no comma between them), so treating a comma as a boundary does not weaken
+# that case; it only stops the lookback from crossing into an earlier,
+# unrelated clause.
+_CLAUSE_BOUNDARY = re.compile(
+    r"[.!?;,]|\b(?:but|however|yet|although|though|unlike|whereas|while|in fact)\b"
+)
 _THOUSANDS_SEPARATOR = re.compile(r"(?<=\d),(?=\d)")
 _UNIT_WORDS = {"k": "thousand", "m": "million", "b": "billion"}
 _CLAIM_ALIASES = {
@@ -304,17 +358,54 @@ _CLAIM_ALIASES = {
     "co founder": ("co founder", "co-founder", "cofounder"),
 }
 
+# _CLAIM_ALIASES above is keyed by each entry's own abbreviated form, so a
+# claim spelled "CEO" finds its alternatives ("chief executive officer") but
+# a claim spelled "Chief Executive Officer" does not find "ceo" -- the
+# lookup only ever checks the claim's own text as the key. Real sources are
+# not consistent about which form they use (a company's own bio page may
+# spell titles out while the news coverage cited alongside it abbreviates
+# them, or the reverse), so a claim built from the spelled-out form was
+# wrongly rejected against an excerpt using the abbreviation. This index
+# maps every alternative string back to its whole tuple, derived once from
+# the table above rather than hand-duplicated, so the two can never drift
+# out of sync.
+_CLAIM_ALIAS_REVERSE_INDEX: dict[str, tuple[str, ...]] = {
+    alternative: alternatives
+    for alternatives in _CLAIM_ALIASES.values()
+    for alternative in alternatives
+}
+
 
 def _support_text(value: str) -> str:
     """Normalize text for claim comparison without changing its wording."""
     return _THOUSANDS_SEPARATOR.sub("", _normalized_source_text(value))
 
 
+_TRAILING_SENTENCE_PUNCTUATION = re.compile(r"[.!?,;:]+$")
+
+
 def _value_variants(value: str) -> list[str]:
-    """Wordings that express the same claim (number, currency and unit forms)."""
+    """Wordings that express the same claim (number, currency and unit forms).
+
+    The prompt tells Gemini to write a full FINDINGS sentence and copy it
+    (minus the trailing source URL) into the matching JSON value, so a claim
+    commonly arrives as a complete sentence with its own terminal punctuation
+    -- "Zapier is a workflow automation platform." -- while the excerpt that
+    states the same fact may be a mid-paragraph clause with none ("...Zapier
+    is a workflow automation platform that connects..."). Without a
+    punctuation-stripped variant the literal "." in the claim never matches
+    the clause boundary in the excerpt, and a claim Gemini copied correctly
+    is rejected as unsupported. Stripping only *trailing* punctuation (never
+    internal punctuation, which can be part of the stated fact itself, as in
+    "$50M, Series C") keeps this additive: every match the exact-text variant
+    already found still matches.
+    """
     base = _support_text(value)
     variants = {base}
-    match = re.fullmatch(r"\$?\s*(\d+(?:\.\d+)?)\s*([kmb])\b", base)
+    trimmed = _TRAILING_SENTENCE_PUNCTUATION.sub("", base)
+    if trimmed:
+        variants.add(trimmed)
+    match = re.fullmatch(r"\$?\s*(\d+(?:\.\d+)?)\s*([kmb])\b", trimmed or base)
     if match:
         number, unit = match.groups()
         word = _UNIT_WORDS[unit]
@@ -338,8 +429,17 @@ def _text_supports_value(value: str, text: str) -> bool:
     for variant in _value_variants(value):
         pattern = rf"(?<![a-z0-9]){re.escape(variant)}(?![a-z0-9])"
         for match in re.finditer(pattern, haystack):
-            prefix = haystack[max(0, match.start() - 48):match.start()]
-            if not _NEGATION_CUE.search(prefix):
+            window = haystack[max(0, match.start() - 48):match.start()]
+            # Only search back as far as the nearest clause boundary inside
+            # the window: a negation word belonging to an earlier, separate
+            # clause must not suppress a match it was never about, while a
+            # negation word in the *same* clause as the match -- no boundary
+            # between them -- still must. rfinditer has no reverse form, so
+            # collect the boundaries and take the last (rightmost, i.e.
+            # nearest-to-the-match) one.
+            boundaries = list(_CLAUSE_BOUNDARY.finditer(window))
+            clause = window[boundaries[-1].end():] if boundaries else window
+            if not _NEGATION_CUE.search(clause):
                 return True
     return False
 
@@ -531,10 +631,47 @@ def _claim_matches_excerpt(claim: dict[str, Any], excerpt: str) -> bool:
     collect(claim)
 
     def supported(value: str) -> bool:
-        alternatives = _CLAIM_ALIASES.get(_normalized_source_text(value), (value,))
+        normalized = _normalized_source_text(value)
+        alternatives = (
+            _CLAIM_ALIASES.get(normalized)
+            or _CLAIM_ALIAS_REVERSE_INDEX.get(normalized)
+            or (value,)
+        )
         return any(_text_supports_value(alternative, excerpt) for alternative in alternatives)
 
     return bool(values) and all(supported(value) for value in values)
+
+
+# Diagnostic-only truncation for _log_segment_mismatch: enough to see why a
+# claim and an excerpt did not match, never a full response or source page.
+_SEGMENT_LOG_MAX_CHARS = 240
+_SEGMENT_LOG_MAX_SEGMENTS = 3
+
+
+def _log_segment_mismatch(
+    company: Company, *, field: str, claim: dict[str, Any],
+    candidate_segments: list[str],
+) -> None:
+    """Diagnostic only: record a claim Google's grounding text did not state.
+
+    Never changes the rejection itself (the caller has already decided it);
+    this only explains it. Logs the claim and up to a few truncated candidate
+    segments -- the ones tied to the model's own cited source -- not the full
+    response or any secret.
+    """
+    log_event(
+        "gemini_segment_mismatch", domain=company.domain, field=field,
+        claim={
+            key: str(value)[:_SEGMENT_LOG_MAX_CHARS]
+            for key, value in claim.items()
+        },
+        candidate_segments=[
+            str(segment)[:_SEGMENT_LOG_MAX_CHARS]
+            for segment in candidate_segments[:_SEGMENT_LOG_MAX_SEGMENTS]
+            if isinstance(segment, str)
+        ],
+        candidate_segment_count=len(candidate_segments),
+    )
 
 
 def _is_manually_approved(value: ProvenanceValue | None) -> bool:
@@ -1121,8 +1258,46 @@ def _normalize_leadership_person(person: Any) -> Optional[dict[str, str]]:
     return normalized
 
 
-def _normalize_leadership(raw: Any) -> list[dict[str, str]]:
-    """Canonical leadership list: name + title only, deduplicated, order kept."""
+def _leadership_drop_reason(person: Any) -> str:
+    """Diagnostic-only: why `_normalize_leadership_person` would drop this entry.
+
+    Mirrors that function's own checks without changing them -- this never
+    decides whether a person is kept, it only explains a drop already made.
+    """
+    if isinstance(person, str):
+        return "unstructured text did not split into an explicit name and title"
+    if not isinstance(person, dict):
+        return "entry was not a string or an object"
+    name = ""
+    title = ""
+    for field, aliases in _LEADERSHIP_KEY_ALIASES.items():
+        for alias in aliases:
+            candidate = person.get(alias)
+            if isinstance(candidate, str) and candidate.strip():
+                if field == "name":
+                    name = name or candidate.strip()
+                else:
+                    title = title or candidate.strip()
+                break
+    if not name and not title:
+        return "entry had neither a name nor a title"
+    if not name:
+        return "entry had a title but no name"
+    if not title:
+        return "entry had a name but no title"
+    if _text_is_malformed(name) or _text_is_malformed(title):
+        return "name or title contained malformed or replacement characters"
+    return "dropped for an unrecognized reason"
+
+
+def _normalize_leadership(
+    raw: Any, *, dropped_sink: list[dict[str, Any]] | None = None,
+) -> list[dict[str, str]]:
+    """Canonical leadership list: name + title only, deduplicated, order kept.
+
+    ``dropped_sink``, when given, collects one diagnostic entry per incomplete
+    person this call drops -- it never changes which people are kept.
+    """
     if isinstance(raw, dict):
         raw = [raw]
     if not isinstance(raw, (list, tuple)):
@@ -1132,6 +1307,11 @@ def _normalize_leadership(raw: Any) -> list[dict[str, str]]:
     for person in raw:
         normalized = _normalize_leadership_person(person)
         if normalized is None:
+            if dropped_sink is not None:
+                dropped_sink.append({
+                    "reason": _leadership_drop_reason(person),
+                    "raw_type": type(person).__name__,
+                })
             continue
         key = (normalized["name"].casefold(), normalized["title"].casefold())
         if key in seen:
@@ -1221,26 +1401,73 @@ Important rules:
 - Copy each findings sentence, without its trailing source URL, into the matching JSON value. This applies in particular to description, services, hiring_service_fit and industry: use exactly the findings wording, do not paraphrase or lengthen it in the JSON.
 - For every non-null field, its *_excerpt must contain the same wording as the JSON value; for official_website the excerpt must include the URL itself.
 - Use null for any field you cannot determine with reasonable confidence. Never guess, and never fill a field from general knowledge about the company name.
-- For revenue, if the company is private and revenue is not public, return null.
-- Employee count should be the approximate current number.
-- company_type is ownership/maturity only (Startup, SMB, System Integrator, Public Company, Private Company). Do not use it to describe what the company does.
-- business_category is what the company actually does (Cybersecurity, SaaS, AI/ML, IT Services, Healthcare Technology, or another category the source explicitly supports). Use an explicit category word from the source, not a guess, and do not reuse company_type wording.
-- industry must be one short primary-industry phrase (1-3 words). Be specific rather than generic ("Software / DevOps" is acceptable, "Technology" alone is not).
-- Identify headquarters from the company's official About/Contact page, LinkedIn, Crunchbase, or another reputable company profile. Never infer headquarters from job-posting locations.
-- Do not call a company a startup merely because it raised funding, and do not classify it from estimated employee count alone. Use explicit company identity language from a reliable source when available.
 - Source URLs must be exact URLs from the provided search results, including any Google redirect URLs exactly as they appear; use null when no result supports a field. Never rewrite, shorten, or canonicalize a redirect URL.
 - Source quality priority: (1) official company website and leadership/team pages, (2) official press releases, investor relations, regulatory filings, and company announcements, (3) reputable third-party business/industry sources, (4) other sources only when sufficiently corroborated. Prefer the highest-priority source that genuinely supports the claim.
-- Financial semantics: revenue means total revenue for a stated period; ARR means annual recurring revenue; funding raised means capital raised in a round; valuation means company value. Never report valuation as funding, ARR as revenue, or estimated revenue as reported revenue. Preserve the source's original wording, reporting period, currency, and metric type. If the metric type is ambiguous, return null.
-- Leadership must use one consistent schema: each item is an object with exactly name and title (plus source_url and excerpt). Every leadership item needs both a name and a title; omit items missing either.
-- company_type is ownership/maturity only. business_category is what the company does. Never merge these concepts and never use one as evidence for the other.
-- Research these independently: official website, headquarters, current employee count/range, explicit company classification, business category, named leadership, services, and documented hiring/staffing signals.
-- For leadership, include only names and titles explicitly present in a source. Do not claim a person is a validated decision-maker; that requires the existing contact validation flow.
-- Keep company services separate from hiring/service-fit. Do not claim staffing openness or CSG service fit from a general services description.
 - Every research_evidence item must quote a concise supporting excerpt and use a URL present in grounding results. Do not create evidence for unsupported fields.
 - Every non-null fact must include its matching source URL and exact supporting excerpt. The excerpt must be copied verbatim from the supplied source content; do not paraphrase it.
-- Run targeted research for each category: founding date/funding stage and explicit startup language for startup; reliable employee-count/company-size facts for SMB; and explicit evidence that the company provides systems integration, technology implementation, IT consulting, or integration services to clients for system integrator.
-- Return classification_evidence only when the extracted fact supports or reasonably contradicts that category. Never use a generic company URL as evidence and never infer SMB from an unsupported estimate.
+- If your initial search for a field returns no results, try at least one alternate query -- a different phrasing, the company's legal or trading name, or a parent/subsidiary entity -- before concluding the information is unavailable. Write "No verified information found for <field>." only after the alternate search also fails.
+{field_rules}
 """
+
+
+_FIELD_RULES: dict[str, str] = {
+    "revenue": (
+        "- For revenue, if the company is private and revenue is not public, return null."
+    ),
+    "employee_range": (
+        "- Employee count should be the approximate current number."
+    ),
+    "company_classification": (
+        "- company_type is ownership/maturity only (Startup, SMB, System Integrator, Public Company, Private Company). Do not use it to describe what the company does.\n"
+        "- Do not call a company a startup merely because it raised funding, and do not classify it from estimated employee count alone. Use explicit company identity language from a reliable source when available.\n"
+        "- company_type is ownership/maturity only. business_category is what the company does. Never merge these concepts and never use one as evidence for the other.\n"
+        "- Run targeted research for each category: founding date/funding stage and explicit startup language for startup; reliable employee-count/company-size facts for SMB; and explicit evidence that the company provides systems integration, technology implementation, IT consulting, or integration services to clients for system integrator.\n"
+        "- Return classification_evidence only when the extracted fact supports or reasonably contradicts that category. Never use a generic company URL as evidence and never infer SMB from an unsupported estimate."
+    ),
+    "business_category": (
+        "- business_category is what the company actually does (Cybersecurity, SaaS, AI/ML, IT Services, Healthcare Technology, or another category the source explicitly supports). Use an explicit category word from the source, not a guess, and do not reuse company_type wording."
+    ),
+    "industry": (
+        "- industry must be one short primary-industry phrase (1-3 words). Be specific rather than generic (\"Software / DevOps\" is acceptable, \"Technology\" alone is not)."
+    ),
+    "headquarters": (
+        "- Identify headquarters from the company's official About/Contact page, LinkedIn, Crunchbase, or another reputable company profile. Never infer headquarters from job-posting locations."
+    ),
+    "leadership": (
+        "- Leadership must use one consistent schema: each item is an object with exactly name and title (plus source_url and excerpt). Every leadership item needs both a name and a title; omit items missing either.\n"
+        "- For leadership, include only names and titles explicitly present in a source. Do not claim a person is a validated decision-maker; that requires the existing contact validation flow."
+    ),
+    "services": (
+        "- Keep company services separate from hiring/service-fit. Do not claim staffing openness or CSG service fit from a general services description."
+    ),
+    "hiring_service_fit": (
+        "- Keep company services separate from hiring/service-fit. Do not claim staffing openness or CSG service fit from a general services description."
+    ),
+}
+# Financial semantics rule applies to any financial-family field.
+_FINANCIAL_RULE = (
+    "- Financial semantics: revenue means total revenue for a stated period; ARR means annual recurring revenue; funding raised means capital raised in a round; valuation means company value. Never report valuation as funding, ARR as revenue, or estimated revenue as reported revenue. Preserve the source's original wording, reporting period, currency, and metric type. If the metric type is ambiguous, return null."
+)
+_FINANCIAL_FIELDS = frozenset({
+    "revenue", "funding", "employee_range",
+}) | frozenset(
+    spec.name for spec in research_fields.DEPTH_FIELD_SPECS
+    if spec.family == research_fields.FAMILY_FINANCIAL
+)
+# A call whose fields span more than one staged family (identity, financials,
+# profile) is a cross-family call -- today that is only the gap-fill call,
+# which can mix a demoting core field like "official_website" with a depth
+# field like "founders" in the same request. Each field there must still be
+# researched on its own evidence: being asked alongside unrelated fields is
+# not license to infer one from another. A single-stage call never spans
+# more than one family, so this rule is silent there, where it would be
+# redundant with the stage's own narrow scope.
+_CROSS_FAMILY_RULE = (
+    "- This request spans multiple field families. Research and answer each"
+    " field independently, from its own source evidence -- do not infer one"
+    " field's value from another field's answer, and do not let one field's"
+    " unavailability stop you from researching the rest."
+)
 
 
 _GROUNDING_UNAVAILABLE_REASON = (
@@ -1307,6 +1534,7 @@ def _apply_firmographics(
     strict_response: bool = False, grounding_supports: dict[str, list[str]] | None = None,
     grounding_redirects: dict[str, str] | None = None,
     grounding_available: bool | None = None,
+    stage: str = "",
 ) -> None:
     """Apply supported facts and retain a field-level account of each result.
 
@@ -1318,9 +1546,8 @@ def _apply_firmographics(
         data = _scope_response_data(data, set(searched_fields))
     now = _utc_now_iso()
     if grounding_available is None:
-        # For Gemini, no provider support metadata means no claim can be
-        # verified from this response. The model's own prose and excerpts are
-        # not evidence and must never stand in for the provider's association.
+        # For Gemini, no provider support metadata means no claim can be verified from this response. The model's
+        # own prose and excerpts are not evidence and must never stand in for the provider's association.
         grounding_available = (
             bool(grounding_supports) if source == "gemini_grounded_search" else True
         )
@@ -1513,37 +1740,19 @@ def _apply_firmographics(
         return {field: claim}
 
     def fact_source_is_valid(field: str, source_url: str) -> bool:
-        if source not in {"gemini_grounded_search", "groq_tavily_search"}:
+        if source != "gemini_grounded_search":
             return True
         claim = fact_claim(field)
-        if source == "gemini_grounded_search":
-            # The provider's grounding segment -- not the model's excerpt -- is
-            # what establishes the claim. A paraphrased model excerpt is no
-            # longer a rejection; a claim the provider never associated with a
-            # source still is.
-            return grounding_available and best_grounded_support(claim) is not None
-        excerpt = data.get(f"{field}_excerpt")
-        if not _claim_matches_excerpt(claim, str(excerpt or "")):
-            return False
-        return _has_source_excerpt(source_url, excerpt, source_content)
+        return grounding_available and best_grounded_support(claim) is not None
 
     def fact_source_rejection_reason(field: str, source_url: str) -> str:
         claim = fact_claim(field)
-        if source == "gemini_grounded_search":
-            if not grounding_available:
-                return _GROUNDING_UNAVAILABLE_REASON
-            if not is_provider_source(source_url):
-                return "cited URL is not among the grounded sources for this response"
-            if best_grounded_support(claim) is None:
-                return "provider grounding text does not state the claim"
-            return "supporting evidence failed validation"
-        excerpt = data.get(f"{field}_excerpt")
-        if not _claim_matches_excerpt(claim, str(excerpt or "")):
-            return "supporting excerpt does not contain the claim"
-        if source == "groq_tavily_search" and not _has_source_excerpt(
-            source_url, excerpt, source_content,
-        ):
-            return "supporting excerpt is not present in cited source content"
+        if not grounding_available:
+            return _GROUNDING_UNAVAILABLE_REASON
+        if not is_provider_source(source_url):
+            return "cited URL is not among the grounded sources for this response"
+        if best_grounded_support(claim) is None:
+            return "provider grounding text does not state the claim"
         return "supporting evidence failed validation"
 
     def support_text_for(url: Any) -> str:
@@ -1780,11 +1989,6 @@ def _apply_firmographics(
                     continue
                 evidence_source, excerpt = support[2], support[3]
             else:
-                if source == "groq_tavily_search" and not _has_source_excerpt(
-                    source_url, excerpt, source_content,
-                ):
-                    rejection_reasons["company_classification"] = "classification excerpt missing or not found in cited source content"
-                    continue
                 if not _claim_matches_excerpt({"fact": fact}, str(excerpt or "")):
                     rejection_reasons["company_classification"] = "classification claim is not represented in its supporting excerpt"
                     continue
@@ -1826,12 +2030,35 @@ def _apply_firmographics(
             )
 
     # --- Employee Count ---
+    # Gemini may answer with a numeric employee_count, a worded employee_range
+    # ("51-200 employees"), or both. Only employee_count was ever fed to
+    # save_fact, so a response with employee_range alone (a shape the prompt
+    # schema explicitly allows) left this field with no value-acceptance path
+    # at all: the loop below would still see its research_evidence item, find
+    # it was never in accepted_fields, and mislabel it "evidence failed
+    # source, excerpt, or criterion validation" even when fully grounded. The
+    # bounds parser already used for range-vs-count conflict detection gives a
+    # number from either shape, so employee_range gets the same save_fact
+    # path -- same grounding/source checks, just keyed to its own source_url
+    # and excerpt instead of employee_count's.
     emp = data.get("employee_count")
-    if emp is not None:
-        parsed_emp = _parse_number(str(emp))
-        if parsed_emp and parsed_emp > 0:
-            save_fact("employee_count", parsed_emp, "employee_count", "employee_range",
-                      method="estimated", confidence="medium")
+    parsed_emp = _parse_number(str(emp)) if emp is not None else None
+    if parsed_emp and parsed_emp > 0:
+        save_fact("employee_count", parsed_emp, "employee_count", "employee_range",
+                  method="estimated", confidence="medium")
+    elif data.get("employee_range") is not None:
+        range_bounds = _employee_range_bounds(data.get("employee_range"))
+        if range_bounds is not None:
+            lower, _upper = range_bounds
+            # Company.employees requires a plain int (models.py), so the
+            # conservative lower bound must be truncated here -- storing the
+            # raw float would pass every grounding/source check below yet
+            # still read back as None everywhere scoring and qualification
+            # actually consume employee count.
+            range_estimate = int(lower)
+            if range_estimate > 0:
+                save_fact("employee_count", range_estimate, "employee_range", "employee_range",
+                          method="estimated", confidence="medium")
 
     # --- Revenue ---
     rev = _parse_revenue(data.get("revenue") or "")
@@ -1913,7 +2140,16 @@ def _apply_firmographics(
             "source_tier": tier_for(evidence_source),
         })
     raw_leadership = data.get("leadership")
-    leadership = _normalize_leadership(raw_leadership)
+    _leadership_dropped: list[dict[str, Any]] = []
+    leadership = _normalize_leadership(raw_leadership, dropped_sink=_leadership_dropped)
+    if _leadership_dropped:
+        # Diagnostic only: explains why fewer people came out than went in.
+        # Never changes which people are kept (see _normalize_leadership).
+        log_event(
+            "leadership_entry_dropped", domain=company.domain,
+            dropped_count=len(_leadership_dropped),
+            reasons=[item["reason"] for item in _leadership_dropped],
+        )
     if raw_leadership and not leadership and _has_malformed_text(raw_leadership):
         rejection_reasons["leadership"] = (
             "leadership contains malformed or replacement characters"
@@ -2099,11 +2335,17 @@ def _apply_firmographics(
                 # person by person instead of rejecting the whole team.
                 continue
             if source == "gemini_grounded_search":
-                # Google's grounding segment is the evidence. Swap out a
-                # paraphrased model excerpt (and a weaker cited page) for the
-                # provider segment that actually states the claim.
                 support = best_grounded_support(claim)
                 if support is None:
+                    if grounding_available:
+                        _log_segment_mismatch(
+                            company, field=field, claim=claim,
+                            candidate_segments=[
+                                segment
+                                for chunk in candidate_chunks(source_url)
+                                for segment in (grounding_supports or {}).get(chunk, ())
+                            ],
+                        )
                     rejection_reasons[field] = (
                         _GROUNDING_UNAVAILABLE_REASON if not grounding_available
                         else "provider grounding text does not state the claim"
@@ -2113,11 +2355,6 @@ def _apply_firmographics(
             else:
                 if not excerpt:
                     rejection_reasons[field] = "claim or supporting excerpt is missing"
-                    continue
-                if source == "groq_tavily_search" and not _has_source_excerpt(
-                    source_url, excerpt, source_content,
-                ):
-                    rejection_reasons[field] = "supporting excerpt not found in cited source content"
                     continue
                 if not _claim_matches_excerpt(claim, excerpt):
                     rejection_reasons[field] = "claim is not represented in its supporting excerpt"
@@ -2274,7 +2511,7 @@ def _apply_firmographics(
         ):
             outcomes[field] = {
                 "status": "not_returned", "criterion": _FIELD_CRITERIA[field],
-                "checked_at": now, "reason": "Gemini omitted required response field",
+                "checked_at": _utc_now_iso(), "reason": "Gemini omitted required response field",
             }
             continue
         present = value_fields[field] not in (None, "", [], {})
@@ -2293,8 +2530,12 @@ def _apply_firmographics(
             # The stored value is still good; the note explains why this
             # response's claim for the same field was not used.
             outcome["note"] = rejection_reasons[field]
+            if stage:
+                record_rejection(stage, field, rejection_reasons[field])
         elif field in rejection_reasons and status != "accepted_and_mapped":
             outcome["reason"] = rejection_reasons[field]
+            if stage:
+                record_rejection(stage, field, rejection_reasons[field])
         elif status == "carried_forward":
             outcome["reason"] = (
                 "previously stored value retained; no newly verified claim in this response"
@@ -2357,10 +2598,12 @@ def _apply_firmographics(
         },
     )
 
+
 def _depth_reject(
     company: Company, spec: Any, reason: str, hooks: dict[str, Any],
 ) -> None:
     """Record a refused depth claim without touching the stored value."""
+    record_rejection(spec.stage, spec.name, reason)
     company.research_outcomes[spec.name] = {
         "status": research_fields.REJECTED,
         "criterion": spec.criterion,
@@ -2652,7 +2895,7 @@ def _extract_gemini_grounding_supports(response: Any) -> dict[str, list[str]]:
             continue
         for support in supports:
             segment = _grounding_value(support, "segment")
-            segment_text = _grounding_value(segment, "text")
+            segment_text = _grounding_value(segment, "text") if segment is not None else None
             if (not isinstance(segment_text, str) or not segment_text.strip()) and response_text:
                 # Some provider/SDK shapes carry only the segment's character
                 # offsets. Recover the exact text from the response instead of
@@ -2916,6 +3159,47 @@ def _gemini_grounding_shape(response: Any) -> dict[str, Any]:
     }
 
 
+def _grounding_metadata_present_but_empty(response: Any) -> bool:
+    """True when the provider ran a search but sent no chunks or supports.
+
+    This is the retryable shape: metadata arrived (so the call itself
+    succeeded) but carries no evidence at all, as opposed to a response that
+    never had grounding metadata to begin with (nothing to retry into) or one
+    that has chunks/supports but a mapping problem (a parsing concern, not a
+    transient provider gap).
+    """
+    shape = _gemini_grounding_shape(response)
+    return bool(shape.get("grounding_metadata_present")) and bool(shape.get("grounding_metadata_empty"))
+
+
+def _grounding_retryable(response: Any) -> bool:
+    """True when the response's grounding is retryable: either empty or broken.
+
+    Two retryable shapes exist:
+    1. Metadata present but totally empty (no chunks, no supports) — the
+       provider ran a search but sent back nothing.
+    2. Supports present but no usable chunk→URL mapping — the provider sent
+       evidence that the code's own resolution could not map to any URL.
+       This is a transient parsing/SDK shape issue, not a permanent property
+       of the company or prompt, and the same call routinely succeeds on retry.
+
+    Both shapes are worth one retry before the stage is permanently demoted.
+    Shape 2 was previously silently absorbed as "no evidence at all" with zero
+    retries, causing unnecessary grounding_unavailable rejections.
+    """
+    shape = _gemini_grounding_shape(response)
+    if not shape.get("grounding_metadata_present"):
+        return False
+    if shape.get("grounding_metadata_empty"):
+        return True
+    if (
+        shape.get("grounding_support_count", 0) > 0
+        and shape.get("grounding_supported_url_count", 0) == 0
+    ):
+        return True
+    return False
+
+
 def _gemini_grounding_unavailable_reason(shape: dict[str, Any]) -> str:
     """Name the exact shape failure so absent and empty metadata are not conflated."""
     if not shape.get("grounding_metadata_present"):
@@ -3167,6 +3451,7 @@ def _gemini_fallback_required(
     grounding_supports: dict[str, list[str]] | None = None,
     grounding_redirects: dict[str, str] | None = None,
     grounding_available: bool | None = None,
+
 ) -> bool:
     """Compatibility boolean: any claim at all failed grounding."""
     return bool(_grounding_rejections(
@@ -3175,236 +3460,7 @@ def _gemini_fallback_required(
     ))
 
 
-# Tavily's free tier is metered per-minute, so a burst of concurrent
-# enrichment calls (ENRICH_CONCURRENCY companies in flight at once) can hit
-# its rate limit even when the account has plenty of monthly quota left --
-# same shape of transient, retry-worthy failure as Groq's 429 below, not a
-# hard exhaustion.
-_TAVILY_RATE_LIMIT_RETRIES = 2
-_TAVILY_RATE_LIMIT_DEFAULT_WAIT = 5.0
-
-
-async def _enrich_via_groq_tavily(
-    company: Company, tavily_plan_limited: Optional[asyncio.Event] = None,
-) -> Optional[str]:
-    """DISABLED legacy Tavily/Groq fallback; retained but cannot execute."""
-    # Tavily/Groq fallback intentionally disabled. Gemini failures are handled
-    # by the queue and returned to durable job state for retry/manual resume.
-    now = _utc_now_iso()
-    for field, criterion in _FIELD_CRITERIA.items():
-        outcome = company.research_outcomes.setdefault(field, {
-            "status": "not_searched", "criterion": criterion, "checked_at": now,
-        })
-        outcome["reason"] = "Tavily/Groq fallback is disabled; Gemini processing is required"
-    return "fallback_disabled"
-
-    # --- legacy implementation retained below for reference ---
-    if tavily_plan_limited is not None and tavily_plan_limited.is_set():
-        now = _utc_now_iso()
-        for field, criterion in _FIELD_CRITERIA.items():
-            outcome = company.research_outcomes.setdefault(field, {
-                "status": "not_searched", "criterion": criterion, "checked_at": now,
-            })
-            outcome["reason"] = "Tavily key or plan limit was reached earlier in this run"
-        return "quota_exhausted"
-
-    groq_key = os.environ.get("GROQ_API_KEY")
-    tavily_key = os.environ.get("TAVILY_API_KEY")
-    if not groq_key or not tavily_key:
-        print(f"  [WARN] GROQ_API_KEY/TAVILY_API_KEY not set, cannot fall back "
-              f"for {company.domain}")
-        for field in _FIELD_CRITERIA:
-            company.research_outcomes[field]["reason"] = "Gemini unavailable and fallback provider credentials are missing"
-        return "quota_exhausted"
-
-    name = company.name or company.domain.split(".")[0]
-    targeted_queries = [
-        (field, template.format(name=name, domain=company.domain))
-        for field, template in _FALLBACK_QUERIES
-    ]
-    searched_fields: set[str] = set()
-
-    try:
-        async with make_ipv4_async_httpx_client() as client:
-            results: list[dict[str, Any]] = []
-            for field, query in targeted_queries:
-                with track("tavily", "tavily_search", domain=company.domain) as u:
-                    for attempt in range(_TAVILY_RATE_LIMIT_RETRIES + 1):
-                        r = await client.post(_TAVILY_URL, json={
-                            "api_key": tavily_key,
-                            "query": query,
-                            "max_results": 4,
-                            "search_depth": "basic",
-                            "include_raw_content": "markdown",
-                        }, timeout=20.0)
-                        if r.status_code == 432:
-                            u.mark_failure(
-                                status_code=432,
-                                error_kind="quota_exhausted",
-                                error_details={
-                                    "type": "TavilyPlanLimit",
-                                    "message": "Tavily returned HTTP 432",
-                                    "response": r.text[:4000],
-                                    "quota_type": "provider_plan_limit",
-                                },
-                            )
-                            if tavily_plan_limited is not None:
-                                tavily_plan_limited.set()
-                        if r.status_code in {429, 500, 502, 503, 504} and attempt < _TAVILY_RATE_LIMIT_RETRIES:
-                            u.retry_count += 1
-                            wait = min(_ENRICH_RETRY_DELAY_CAP_SECONDS,
-                                       GroqTavilyProvider._retry_delay(r, attempt))
-                            print(f"  [WARN] Tavily rate limited for {company.domain}, waiting "
-                                  f"{wait:.0f}s ({attempt + 1}/{_TAVILY_RATE_LIMIT_RETRIES})")
-                            await asyncio.sleep(wait)
-                            continue
-                        if r.status_code in {429, 500, 502, 503, 504}:
-                            u.mark_failure(status_code=r.status_code, error_kind="rate_limited" if r.status_code == 429 else "other")
-                        r.raise_for_status()
-                        u.status_code = r.status_code
-                        break
-                searched_fields.add(field)
-                for result in r.json().get("results", []):
-                    result_url = str(result.get("url") or "")
-                    existing = next((row for row in results if row.get("url") == result_url and result_url), None)
-                    if existing:
-                        existing["target_fields"].add(field)
-                    else:
-                        results.append({**result, "target_fields": {field}, "targeted_query": query})
-            unique_results: list[dict[str, Any]] = []
-            seen_urls: set[str] = set()
-            for result in results:
-                url = str(result.get("url") or "")
-                if url and url not in seen_urls:
-                    seen_urls.add(url)
-                    unique_results.append(result)
-            results = unique_results
-            context_results: list[dict[str, Any]] = []
-            covered_fields: set[str] = set()
-            remaining = list(results)
-            while remaining and len(context_results) < 8:
-                best = max(
-                    remaining,
-                    key=lambda result: len(set(result.get("target_fields", set())) - covered_fields),
-                )
-                remaining.remove(best)
-                context_results.append(best)
-                covered_fields.update(best.get("target_fields", set()))
-            allowed_source_urls = {
-                str(result.get("url")) for result in context_results if result.get("url")
-            }
-
-            if not results:
-                _apply_firmographics(
-                    company, {}, source="groq_tavily_search", allowed_source_urls=set(),
-                    searched_fields=searched_fields,
-                )
-                for field in searched_fields:
-                    company.research_outcomes[field]["reason"] = "Tavily returned no source URLs for this field"
-                return None
-
-            context = "\n\n".join(
-                f"[Fields: {', '.join(sorted(res.get('target_fields', set())))}] "
-                f"[Query: {res.get('targeted_query', '')}] [{res.get('title', '')}]({res.get('url', '')})\n"
-                f"{(res.get('raw_content') or res.get('content') or '')[:900]}"
-                for res in context_results
-            )
-            source_content = {
-                str(result["url"]): str(result.get("raw_content") or result.get("content") or "")[:900]
-                for result in context_results if result.get("url")
-            }
-            instruction = _render_prompt(company.domain, name) + (
-                f"\n\nUse the following targeted web search results to answer. "
-                f"Return structured research_evidence for leadership, services, hiring_service_fit, "
-                f"and employee_range when a result supports them. If the results don't "
-                f"contain enough information for a field, use null for that field rather than "
-                f"guessing.\n\n{context}"
-            )
-
-            with track("groq", "groq_parse", domain=company.domain) as u:
-                for attempt in range(GroqTavilyProvider._RATE_LIMIT_RETRIES + 1):
-                    gr = await client.post(_GROQ_URL, headers={
-                        "Authorization": f"Bearer {groq_key}",
-                        "Content-Type": "application/json",
-                    }, json={
-                        "model": _GROQ_MODEL,
-                        "messages": [{"role": "user", "content": instruction}],
-                        "temperature": 0.1,
-                    }, timeout=30.0)
-                    if gr.status_code in {429, 500, 502, 503, 504} and attempt < GroqTavilyProvider._RATE_LIMIT_RETRIES:
-                        u.retry_count += 1
-                        wait = min(_ENRICH_RETRY_DELAY_CAP_SECONDS,
-                                   GroqTavilyProvider._retry_delay(gr, attempt))
-                        print(f"  [WARN] Groq rate limited for {company.domain}, waiting "
-                              f"{wait:.0f}s ({attempt + 1}/{GroqTavilyProvider._RATE_LIMIT_RETRIES})")
-                        await asyncio.sleep(wait)
-                        continue
-                    if gr.status_code in {429, 500, 502, 503, 504}:
-                        u.mark_failure(status_code=gr.status_code, error_kind="rate_limited" if gr.status_code == 429 else "other")
-                    gr.raise_for_status()
-                    u.status_code = gr.status_code
-                    body = gr.json()
-                    choices = body.get("choices")
-                    raw_text = (
-                        choices[0].get("message", {}).get("content")
-                        if isinstance(choices, list) and choices and isinstance(choices[0], dict)
-                        else None
-                    )
-                    if not isinstance(raw_text, str) or not raw_text.strip():
-                        raise json.JSONDecodeError("Groq returned an empty structured response", "", 0)
-                    if isinstance(body.get("usage"), dict):
-                        usage = body["usage"]
-                        u.set_tokens(
-                            prompt=usage.get("prompt_tokens"),
-                            completion=usage.get("completion_tokens"),
-                            total=usage.get("total_tokens"),
-                        )
-                    break
-
-        data = _extract_json_object(raw_text)
-        _apply_firmographics(
-            company, data, source="groq_tavily_search", allowed_source_urls=allowed_source_urls,
-            searched_fields=searched_fields, source_content=source_content,
-        )
-        return None
-
-    except json.JSONDecodeError as e:
-        print(f"  [WARN] Could not parse Groq fallback response for {company.domain}: {e}")
-        _apply_firmographics(
-            company, {}, source="groq_tavily_search", allowed_source_urls=set(),
-            searched_fields=searched_fields,
-        )
-        for field in searched_fields:
-            company.research_outcomes[field]["reason"] = "provider response could not be parsed"
-        return "parse_error"
-    except Exception as e:
-        from ..usage_tracker import classify_error
-        reason = classify_error(e)
-        kind = {
-            "connection_error": "connection error (network/TLS path to Tavily or Groq)",
-            "timeout": "request to Tavily or Groq timed out",
-            "rate_limited": "rate limited (429) with retries exhausted",
-        }.get(reason, "request error")
-        print(f"  [WARN] Groq/Tavily fallback enrichment failed for {company.domain} "
-              f"({kind}): {type(e).__name__}: {e}")
-        if searched_fields:
-            _apply_firmographics(
-                company, {}, source="groq_tavily_search", allowed_source_urls=set(),
-                searched_fields=searched_fields,
-            )
-        for field in _FIELD_CRITERIA:
-            outcome = company.research_outcomes.setdefault(field, {
-                "status": "not_searched", "criterion": _FIELD_CRITERIA[field],
-                "checked_at": _utc_now_iso(),
-            })
-            if field not in searched_fields:
-                outcome["reason"] = f"search did not complete: {reason}"
-            else:
-                outcome["reason"] = f"search completed but structured extraction failed: {reason}"
-        return reason if reason in ("connection_error", "timeout", "rate_limited", "quota_exhausted") else "request_error"
-
-
-async def _enrich_stage(
+async def _fetch_stage(
     company: Company,
     stage: str,
     stage_fields: tuple[str, ...],
@@ -3415,12 +3471,20 @@ async def _enrich_stage(
     timeout_seconds: float = 180.0,
     late_grace_seconds: float | None = None,
 ) -> dict[str, Any]:
-    """One grounded research call covering one field family.
+    """The network half of one stage: call Gemini and resolve grounding.
 
-    Writes only this stage's field outcomes, so a later stage failing cannot
-    cost the company what an earlier one already verified. Returns the call
-    count, the failure reason (None on success) and the fields this response
-    failed to ground.
+    Touches only ``company.domain`` (for logging) -- never mutates the
+    company's stored fields, outcomes or evidence. That makes it the only
+    part of a stage safe to run concurrently with another stage's own fetch:
+    the parallel-stages path (see ``enrich_company_firmographics``) awaits
+    several of these at once and then applies each result in fixed order on
+    the single-threaded event loop, so the actual field writes in
+    ``_apply_stage`` never interleave.
+
+    Returns either ``{"failed": True, "result": <_stage_result(...)>}`` when
+    the call itself did not produce a usable response, or ``{"failed":
+    False, ...}`` carrying everything ``_apply_stage`` needs: the parsed
+    ``data``, grounding URLs/supports/redirects, and the attempt count.
     """
     attempts_used = 0
 
@@ -3506,22 +3570,41 @@ async def _enrich_stage(
             attempts_used += 1
             try:
                 response = await _call_with_connection_retry(attempt.key)
-                break
             except Exception as exc:
                 last_exc = exc
-                if isinstance(exc, (GeminiQuotaBlocked, GeminiRetryLater)):
+                if isinstance(exc, (GeminiRetryLater, GeminiQuotaBlocked)):
                     raise
-                if pool.should_advance(exc):
-                    pool.mark_exhausted(attempt.key)
-                    continue
-                # A non-quota failure (network blip that outlasted the retry
-                # above, malformed/empty response from the grounded-search
-                # tool, transient 5xx, safety-filter block, ...) is not
-                # specific to this one key -- trying the next configured key
-                # would just repeat the same failure, so stop the key loop
-                # and return a resumable provider failure.
                 break
+            empty_grounding_retries = 0
+            while (
+                _grounding_retryable(response)
+                and empty_grounding_retries < _EMPTY_GROUNDING_RETRIES
+            ):
+                empty_grounding_retries += 1
+                log_event(
+                    "gemini_empty_grounding_retry", domain=company.domain, run_id=run_id,
+                    stage=stage, attempt=empty_grounding_retries,
+                    **_gemini_grounding_shape(response),
+                )
+                await asyncio.sleep(_EMPTY_GROUNDING_RETRY_DELAY)
+                attempts_used += 1
+                # The pre-retry response already succeeded (it has text and a
+                # candidate; it just lacks grounding evidence) -- a retry
+                # request that itself errors is not treated as this stage's
+                # own failure. The original response is kept and falls
+                # through to the existing needs_review/ungrounded handling,
+                # exactly as if no retry had been attempted.
+                try:
+                    retried_response = await _call_with_connection_retry(attempt.key)
+                except Exception as exc:
+                    if isinstance(exc, (GeminiRetryLater, GeminiQuotaBlocked)):
+                        raise
+                    break
+                response = retried_response
+            break
         if response is None:
+            if isinstance(last_exc, (GeminiQuotaBlocked, GeminiRetryLater)):
+                raise last_exc
             from ..usage_tracker import classify_error
             classified = classify_error(last_exc) if last_exc is not None else "other"
             reason = {
@@ -3531,22 +3614,20 @@ async def _enrich_stage(
                 "rate_limited": "Gemini rate limit retries exhausted",
             }.get(classified, "Gemini request failed")
             print(f"  [WARN] {reason} for {company.domain}: {last_exc}")
-            return _stage_result(
-                classified if classified in {
-                    "quota_exhausted", "connection_error", "timeout", "rate_limited",
-                } else "request_error",
-                attempts_used, set(),
-            )
+            return {
+                "failed": True,
+                "result": _stage_result(
+                    classified if classified in {
+                        "quota_exhausted", "connection_error", "timeout", "rate_limited",
+                    } else "request_error",
+                    attempts_used, set(),
+                ),
+            }
 
         raw_text = (getattr(response, "text", "") or "").strip()
         if not raw_text:
             diagnostics = _gemini_response_diagnostics(response)
             reason = "Gemini returned no text content"
-            for field in stage_fields:
-                company.research_outcomes[field] = {
-                    "status": "not_returned", "criterion": _field_criterion(field),
-                    "checked_at": _utc_now_iso(), "reason": reason,
-                }
             log_event(
                 "gemini_empty_response", domain=company.domain, run_id=run_id,
                 stage=stage, reason=reason, **diagnostics,
@@ -3555,7 +3636,11 @@ async def _enrich_stage(
                 f"  [WARN] Gemini returned no usable {stage} research "
                 f"for {company.domain}"
             )
-            return _stage_result(None, attempts_used, set())
+            return {
+                "failed": True,
+                "result": _stage_result("empty_response", attempts_used, set()),
+                "empty_response_reason": reason,
+            }
 
         data = _extract_json_object(raw_text)
         grounding_started = _time.monotonic()
@@ -3573,20 +3658,6 @@ async def _enrich_stage(
         grounding_unavailable_reason = (
             None if grounding_available else _gemini_grounding_unavailable_reason(grounding_shape)
         )
-        # Persist the non-sensitive shape with the company record. A later
-        # reviewer can then tell "provider sent no chunks" apart from a parser
-        # regression without replaying a live provider call.
-        previous_grounding = dict(company.research_outcomes.get("_grounding") or {})
-        grounding_any_available = bool(previous_grounding.get("available")) or grounding_available
-        company.research_outcomes["_grounding"] = {
-            **previous_grounding,
-            "available": grounding_any_available,
-            "source": "grounding_metadata" if grounding_any_available else "unavailable",
-            "reason": None if grounding_any_available else grounding_unavailable_reason,
-            "stages": sorted({*(previous_grounding.get("stages") or []), stage}),
-            "url_count": len(grounding_urls),
-            **grounding_shape,
-        }
         if not grounding_available:
             log_event(
                 "gemini_grounding_unavailable", domain=company.domain, run_id=run_id,
@@ -3619,6 +3690,106 @@ async def _enrich_stage(
             **gemini_client_profile(),
             processing_ms=int((_time.monotonic() - grounding_started) * 1000),
         )
+
+        return {
+            "failed": False,
+            "attempts_used": attempts_used,
+            "data": data,
+            "grounding_urls": grounding_urls,
+            "grounding_supports": grounding_supports,
+            "grounding_redirects": grounding_redirects,
+            "grounding_available": grounding_available,
+            "grounding_shape": grounding_shape,
+            "grounding_unavailable_reason": grounding_unavailable_reason,
+        }
+
+    except json.JSONDecodeError as e:
+        print(
+            f"  [WARN] Could not parse Gemini {stage} response for "
+            f"{company.domain}: {e}"
+        )
+        return {"failed": True, "result": _stage_result("parse_error", attempts_used, set())}
+    except (GeminiQuotaBlocked, GeminiRetryLater):
+        raise
+    except Exception as e:
+        # Reachable only for a failure outside the key-attempt loop itself
+        # (e.g. _extract_json_object raising on a response Gemini did
+        # return) -- the Gemini call path's own failures are all handled
+        # above and never reach here.
+        from ..usage_tracker import classify_error
+        reason = classify_error(e)
+        print(
+            f"  [WARN] {stage} research failed for {company.domain} "
+            f"({reason}): {type(e).__name__}: {e}"
+        )
+        return {
+            "failed": True,
+            "result": _stage_result(
+                reason if reason in (
+                    "connection_error", "timeout", "rate_limited", "quota_exhausted",
+                ) else "request_error",
+                attempts_used, set(),
+            ),
+        }
+
+
+def _apply_stage(
+    company: Company,
+    stage: str,
+    stage_fields: tuple[str, ...],
+    fetched: dict[str, Any],
+    *,
+    run_id: Optional[str] = None,
+) -> dict[str, Any]:
+    """The mutation half of one stage: write a successful fetch onto `company`.
+
+    Never awaits anything, so callers that apply several stages' fetched
+    results back-to-back (the parallel-stages path) never interleave their
+    writes to the shared ``company`` object -- each call here runs to
+    completion, synchronously, before the next one starts.
+
+    A failure raised from this function (e.g. a bug in evidence validation)
+    degrades to a stage failure for *this stage only*, exactly like a failed
+    fetch, instead of propagating and losing the other stages' results.
+    """
+    try:
+        if fetched["failed"]:
+            if "empty_response_reason" in fetched:
+                now = _utc_now_iso()
+                for field in stage_fields:
+                    company.research_outcomes[field] = {
+                        "status": "not_returned", "criterion": _field_criterion(field),
+                        "checked_at": now, "reason": fetched["empty_response_reason"],
+                    }
+            return fetched["result"]
+
+        data = fetched["data"]
+        grounding_urls = fetched["grounding_urls"]
+        grounding_supports = fetched["grounding_supports"]
+        grounding_redirects = fetched["grounding_redirects"]
+        grounding_available = fetched["grounding_available"]
+        grounding_shape = fetched["grounding_shape"]
+        grounding_unavailable_reason = fetched["grounding_unavailable_reason"]
+        attempts_used = fetched["attempts_used"]
+
+        # Persist the non-sensitive shape with the company record. A later
+        # reviewer can then tell "provider sent no chunks" apart from a parser
+        # regression without replaying a live provider call.
+        previous_grounding = dict(company.research_outcomes.get("_grounding") or {})
+        historical_available = bool(
+            previous_grounding.get("historical_available", previous_grounding.get("available"))
+        )
+        company.research_outcomes["_grounding"] = {
+            **previous_grounding,
+            "available": grounding_available,
+            "historical_available": historical_available,
+            "current_available": grounding_available,
+            "source": "grounding_metadata" if grounding_available else "unavailable",
+            "reason": None if grounding_available else grounding_unavailable_reason,
+            "stages": sorted({*(previous_grounding.get("stages") or []), stage}),
+            "url_count": len(grounding_urls),
+            **grounding_shape,
+        }
 
         grounding_rejections = _grounding_rejections(
             data, grounding_urls, grounding_supports, grounding_redirects,
@@ -3657,6 +3828,7 @@ async def _enrich_stage(
             grounding_redirects=grounding_redirects,
             grounding_available=grounding_available,
             searched_fields=set(stage_fields),
+            stage=stage,
         )
         _merge_missing_response_keys(company, data, stage_fields)
         _record_stage_outcome(
@@ -3665,22 +3837,15 @@ async def _enrich_stage(
             grounding_available=grounding_available,
             grounding_url_count=len(grounding_urls),
             grounding_shape=grounding_shape,
+            stage_fields=stage_fields,
         )
-        return _stage_result(None, attempts_used, set(grounding_rejections))
+        stage_reason = "ungrounded_response" if response_grounding_reason else None
+        return _stage_result(stage_reason, attempts_used, set(grounding_rejections))
 
-    except json.JSONDecodeError as e:
-        print(
-            f"  [WARN] Could not parse Gemini {stage} response for "
-            f"{company.domain}: {e}"
-        )
-        return _stage_result("parse_error", attempts_used, set())
-    except (GeminiQuotaBlocked, GeminiRetryLater):
-        raise
     except Exception as e:
-        # Reachable only for a failure outside the key-attempt loop itself
-        # (e.g. _extract_json_object/_apply_firmographics raising on a
-        # response Gemini did return) -- the Gemini call path's own failures
-        # are all handled above and never reach here.
+        # Mirrors _fetch_stage's own outer handler: a bug in the apply path
+        # (evidence validation, reconciliation of this stage's claims, ...)
+        # must not cost the company what other stages already produced.
         from ..usage_tracker import classify_error
         reason = classify_error(e)
         print(
@@ -3691,8 +3856,36 @@ async def _enrich_stage(
             reason if reason in (
                 "connection_error", "timeout", "rate_limited", "quota_exhausted",
             ) else "request_error",
-            attempts_used, set(),
+            fetched.get("attempts_used", 0), set(),
         )
+
+
+async def _enrich_stage(
+    company: Company,
+    stage: str,
+    stage_fields: tuple[str, ...],
+    prompt: str,
+    *,
+    pool: Any,
+    run_id: Optional[str] = None,
+    timeout_seconds: float = 180.0,
+    late_grace_seconds: float | None = None,
+) -> dict[str, Any]:
+    """One grounded research call covering one field family: fetch then apply.
+
+    Writes only this stage's field outcomes, so a later stage failing cannot
+    cost the company what an earlier one already verified. Returns the call
+    count, the failure reason (None on success) and the fields this response
+    failed to ground. Used by the sequential pipeline; the parallel-stages
+    path calls ``_fetch_stage``/``_apply_stage`` directly so several fetches
+    can be in flight before any of them applies to ``company``.
+    """
+    fetched = await _fetch_stage(
+        company, stage, stage_fields, prompt,
+        pool=pool, run_id=run_id, timeout_seconds=timeout_seconds,
+        late_grace_seconds=late_grace_seconds,
+    )
+    return _apply_stage(company, stage, stage_fields, fetched, run_id=run_id)
 
 # --- staged research -------------------------------------------------------
 # One mega-prompt meant a single provider hiccup cost the company all of its
@@ -3712,6 +3905,52 @@ _STAGE_FIELDS: dict[str, tuple[str, ...]] = {
 }
 _STAGE_ORDER: tuple[str, ...] = ("identity", "financials", "profile")
 GAP_FILL_STAGE = "gap_fill"
+
+# Inverted lookup: which staged family a field belongs to, so a call's field
+# list can be checked for spanning more than one family (see
+# ``_CROSS_FAMILY_RULE``). A depth field keeps the family of the stage it is
+# registered under in ``_STAGE_FIELDS``.
+_FIELD_FAMILY: dict[str, str] = {
+    field: stage for stage, fields in _STAGE_FIELDS.items() for field in fields
+}
+
+# Feature flag: run identity/financials/profile's Gemini calls concurrently
+# instead of one after another. Off by default -- the sequential pipeline is
+# the proven path, and this is only to be enabled once a live benchmark (see
+# the Phase 3 harness) shows no information-quality regression. Even enabled,
+# only the network fetch overlaps; every stage's result is still applied to
+# the company in fixed _STAGE_ORDER on the event loop thread (see
+# enrich_company_firmographics), so a stage's writes never interleave with
+# another's and financials/profile's depth-field applicability still sees
+# identity's company_type/business_category exactly as it does sequentially.
+PARALLEL_STAGES = os.environ.get("RESEARCH_PARALLEL_STAGES", "false").lower() not in {
+    "0", "false", "no",
+}
+
+# Feature flag: the Phase 3.1 safer parallel prototype. Identity's fetch is
+# always completed and applied before financials/profile are even launched
+# (unlike PARALLEL_STAGES above, which lets all three race from the start),
+# and financials/profile's prompts are rendered from a known-facts snapshot
+# taken *after* identity has applied -- so Gemini's own prompt context is
+# never stale, not just the local depth-field applicability check. Off by
+# default and independent of PARALLEL_STAGES; the two flags are mutually
+# exclusive paths, never combined.
+SAFE_PARALLEL_STAGES = os.environ.get("RESEARCH_SAFE_PARALLEL_STAGES", "false").lower() not in {
+    "0", "false", "no",
+}
+
+# Delay between launching financials' and profile's Gemini fetches once
+# identity has applied, when SAFE_PARALLEL_STAGES is on. A conservative
+# non-zero default spreads the two requests apart instead of firing them in
+# the same instant, while still overlapping most of each call's latency.
+# Configurable because the right value depends on the shared scheduler's
+# live RPM headroom, which this code has no visibility into; it is not
+# assumed to be optimal. This never bypasses gemini_queue's own reservation
+# -- it only changes when _fetch_stage's prompt-rendering call -- and
+# therefore its eventual gemini_queue._reserve() call -- is made.
+SAFE_PARALLEL_STAGE_STAGGER_SECONDS = float(
+    os.environ.get("RESEARCH_SAFE_PARALLEL_STAGE_STAGGER_SECONDS", "1.5"),
+)
 
 
 def _stage_outcomes_intact(company: Company, stage: str) -> bool:
@@ -3827,6 +4066,34 @@ def _known_facts_text(company: Company) -> str:
     )
 
 
+def _field_rules_text(fields: tuple[str, ...] | None) -> str:
+    """Rules relevant to the fields in this call, deduplicated."""
+    if not fields:
+        # Un-scoped call: include every rule. A full, un-staged request
+        # inherently spans every family, so the cross-family rule applies too.
+        all_rules = list(dict.fromkeys(_FIELD_RULES.values()))
+        all_rules.append(_FINANCIAL_RULE)
+        all_rules.append(_CROSS_FAMILY_RULE)
+        return "\n".join(all_rules)
+    seen: set[str] = set()
+    lines: list[str] = []
+    has_financial = False
+    families: set[str] = set()
+    for field in fields:
+        rule = _FIELD_RULES.get(field)
+        if rule and rule not in seen:
+            seen.add(rule)
+            lines.append(rule)
+        if field in _FINANCIAL_FIELDS:
+            has_financial = True
+        families.add(_FIELD_FAMILY.get(field, field))
+    if has_financial and _FINANCIAL_RULE not in seen:
+        lines.append(_FINANCIAL_RULE)
+    if len(families) > 1:
+        lines.append(_CROSS_FAMILY_RULE)
+    return "\n".join(lines)
+
+
 def _render_prompt(
     domain: str,
     name: str,
@@ -3840,6 +4107,7 @@ def _render_prompt(
     return _PROMPT_TEMPLATE.format(
         domain=domain, name=name, stage_scope=scope, known_facts=known_facts,
         depth_schema=research_fields.schema_lines(fields),
+        field_rules=_field_rules_text(fields),
     )
 
 
@@ -3848,9 +4116,9 @@ def _merge_missing_response_keys(
 ) -> None:
     """Accumulate the keys *this stage* asked for and did not return.
 
-    Only the stage's own keys may be counted: each staged call answers one
-    field family, so the other families' keys are legitimately absent and must
-    never be reported as a schema violation.
+    Only the stage's own keys may be counted: a staged response is not expected to carry
+    the other stages' fields. The evidence containers are optional, and a size
+    band may arrive as either employee_count or employee_range.
     """
     previous = set(
         (company.research_outcomes.get("_missing_response_fields") or {}).get("missing") or []
@@ -3912,38 +4180,75 @@ def _gap_questions_text(fields: tuple[str, ...]) -> str:
     )
 
 
-def _gap_fill_fields(company: Company) -> tuple[str, ...]:
-    """Demoting fields, then applicable depth gaps, within the call budget.
+_PRIORITY_DEPTH_FIELDS: tuple[str, ...] = (
+    "founders", "technology_stack", "growth_signals", "hiring_trends",
+)
 
-    Core demoting fields always go first: they decide whether a reviewer can
-    trust the row. Depth fields follow, and a field that was already the subject
-    of a targeted question is not asked again -- that is what makes an
-    interrupted run resumable instead of repetitive.
+
+#  Half the budget is reserved for the priority depth fields so an
+# all-8-core-unresolved company still gets them considered -- otherwise the
+# uncapped core-field pass below would alone exhaust the 8-field limit before
+# any depth field is ever tried. Reserving, not reordering, keeps core fields
+# from being permanently starved in turn: whatever the priority reservation
+# does not use still falls to core fields first, in their existing order.
+_GAP_FILL_PRIORITY_RESERVED_SLOTS = min(
+    len(_PRIORITY_DEPTH_FIELDS), RESEARCH_GAP_FIELD_LIMIT // 2,
+)
+
+
+def _gap_fill_fields(company: Company) -> tuple[str, ...]:
+    """Demoting fields and priority depth fields share the call budget.
+
+    Up to ``_GAP_FILL_PRIORITY_RESERVED_SLOTS`` slots are reserved for the
+    four high-value intelligence fields (founders, technology_stack,
+    growth_signals, hiring_trends) before core fields are considered, so they
+    are never crowded out even when every core field is simultaneously
+    unresolved. Unresolved core demoting fields still fill the rest of the
+    budget, in their existing order -- they decide whether a reviewer can
+    trust the row, so they are never dropped entirely, only capped alongside
+    the reservation. Any slots neither group needs go to the other group
+    (core first, then registry-order depth fields), so the budget is never
+    wasted. A field that was already the subject of a targeted question is
+    not asked again -- that is what makes an interrupted run resumable
+    instead of repetitive.
     """
-    gaps: list[str] = []
     attempts = _gap_attempts(company)
-    for field in _GAP_FILL_FIELDS:
-        outcome = company.research_outcomes.get(field)
-        status = outcome.get("status") if isinstance(outcome, dict) else None
-        if status in _STAGE_ACCEPTED_STATUSES:
-            continue
-        # A question already answered by a completed targeted call is not asked
-        # again, whichever family the field belongs to.
-        if int((attempts.get(field) or {}).get("attempts") or 0) >= RESEARCH_GAP_MAX_ATTEMPTS:
-            continue
-        gaps.append(field)
     settled = {*_STAGE_ACCEPTED_STATUSES, research_fields.NOT_APPLICABLE}
-    for spec in research_fields.DEPTH_FIELD_SPECS:
-        if len(gaps) >= RESEARCH_GAP_FIELD_LIMIT:
-            break
-        outcome = company.research_outcomes.get(spec.name)
+
+    def _eligible(name: str) -> bool:
+        outcome = company.research_outcomes.get(name)
         outcome = outcome if isinstance(outcome, dict) else {}
         if outcome.get("status") in settled:
-            continue
-        spent = attempts.get(spec.name) or {}
-        if int(spent.get("attempts") or 0) >= RESEARCH_GAP_MAX_ATTEMPTS:
-            continue
-        gaps.append(spec.name)
+            return False
+        spent = attempts.get(name) or {}
+        return int(spent.get("attempts") or 0) < RESEARCH_GAP_MAX_ATTEMPTS
+
+    eligible_core = [field for field in _GAP_FILL_FIELDS if _eligible(field)]
+    eligible_priority = [field for field in _PRIORITY_DEPTH_FIELDS if _eligible(field)]
+
+    gaps: list[str] = []
+    seen: set[str] = set()
+
+    def _take(names: Iterable[str]) -> None:
+        for name in names:
+            if len(gaps) >= RESEARCH_GAP_FIELD_LIMIT:
+                return
+            if name in seen:
+                continue
+            gaps.append(name)
+            seen.add(name)
+
+    # Reserve slots for priority depth fields first, bounded by the
+    # reservation so core fields still get at least the remaining half.
+    reserved = min(_GAP_FILL_PRIORITY_RESERVED_SLOTS, len(eligible_priority))
+    _take(eligible_priority[:reserved])
+    # Core fields take the rest of the budget, in their existing order.
+    _take(eligible_core)
+    # Backfill any still-unused slots: remaining priority fields first, then
+    # registry-order depth fields, so nothing is left on the table.
+    _take(eligible_priority)
+    _take(spec.name for spec in research_fields.DEPTH_FIELD_SPECS if _eligible(spec.name))
+
     return tuple(gaps[:RESEARCH_GAP_FIELD_LIMIT])
 
 
@@ -4003,6 +4308,40 @@ def _apply_grounding_demotion(company: Company, summary: dict[str, Any]) -> dict
     return summary
 
 
+def _depth_field_diagnostics(
+    company: Company, fields: tuple[str, ...] | Iterable[str],
+) -> dict[str, list[str]]:
+    """Accepted/rejected/missing depth fields this call was in scope for.
+
+    Diagnostic only: depth fields already write their own
+    ``company.research_outcomes[field]`` status (see ``research_fields``'s
+    module docstring); this only reads that status back out, the same way
+    core fields are already summarized, so a depth field stops being invisible
+    in ``gemini_stage_outcomes``/``gemini_enrichment_outcomes``.
+    """
+    depth_fields = [f for f in fields if f in research_fields.DEPTH_FIELDS_BY_NAME]
+    accepted: list[str] = []
+    rejected: list[str] = []
+    missing: list[str] = []
+    not_applicable: list[str] = []
+    for field in sorted(depth_fields):
+        status = (company.research_outcomes.get(field) or {}).get("status")
+        if status == research_fields.ACCEPTED:
+            accepted.append(field)
+        elif status == research_fields.REJECTED:
+            rejected.append(field)
+        elif status == research_fields.NOT_APPLICABLE:
+            not_applicable.append(field)
+        else:
+            missing.append(field)
+    return {
+        "depth_accepted_fields": accepted,
+        "depth_rejected_fields": rejected,
+        "depth_missing_fields": missing,
+        "depth_not_applicable_fields": not_applicable,
+    }
+
+
 def _record_stage_outcome(
     company: Company,
     *,
@@ -4012,6 +4351,7 @@ def _record_stage_outcome(
     grounding_available: bool,
     grounding_url_count: int,
     grounding_shape: dict[str, Any],
+    stage_fields: tuple[str, ...] = (),
 ) -> None:
     """Persist what one stage decided, with its own reason codes."""
     accepted = sorted(
@@ -4039,6 +4379,7 @@ def _record_stage_outcome(
         grounding_url_count=grounding_url_count,
         grounding_available=grounding_available,
         stage_grounding_rejections=sorted(grounding_rejections),
+        **_depth_field_diagnostics(company, stage_fields),
         **grounding_shape,
     )
 
@@ -4079,12 +4420,32 @@ def _log_enrichment_outcomes(
         for field in _FIELD_CRITERIA
         if isinstance((outcome := company.research_outcomes.get(field)), dict)
     }
+    # Depth fields get their own entries in the same field_outcomes map (not
+    # applicable fields excluded -- they are not a research gap), and their
+    # own summary lists, mirroring the core-field ones above.
+    for field in research_fields.DEPTH_FIELD_NAMES:
+        outcome = company.research_outcomes.get(field)
+        if not isinstance(outcome, dict):
+            continue
+        status = outcome.get("status")
+        if status == research_fields.NOT_APPLICABLE:
+            continue
+        field_diagnostics[field] = {
+            "status": (
+                "accepted" if status == research_fields.ACCEPTED else
+                "rejected" if status == research_fields.REJECTED else "missing"
+            ),
+            "reason": outcome.get("reason"),
+            "reason_code": outcome.get("reason_code"),
+        }
+    depth_summary = _depth_field_diagnostics(company, research_fields.DEPTH_FIELD_NAMES)
     log_event(
         "gemini_enrichment_outcomes", domain=company.domain, run_id=run_id,
         status=summary.get("status"),
         grounding_rejected=bool(grounding.get("rejected_fields")),
         accepted_fields=accepted, rejected_fields=rejected, missing_fields=missing,
         field_outcomes=field_diagnostics,
+        **depth_summary,
         grounding_url_count=grounding.get("url_count", 0),
         grounding_available=bool(grounding.get("available")),
         research_stages=list(stages), provider_calls=calls,
@@ -4149,7 +4510,7 @@ async def enrich_company_firmographics(
     Gemini is the sole external AI/research provider. Its adaptive queue and
     retry/backoff handling classify failures by RPM, TPM, daily quota, monthly
     quota, or temporary capacity. Quota-blocked jobs remain persistent and can
-    be resumed manually. Tavily/Groq fallback code is retained but disabled.
+    be resumed manually.
 
     Research runs as ordered field families (identity -> financials -> profile)
     plus one targeted gap-fill call only when a demoting field is still
@@ -4193,19 +4554,8 @@ async def enrich_company_firmographics(
         if isinstance(item, dict) and item.get("stage")
     }
 
-    async def run_stage(stage: str, fields: tuple[str, ...]) -> bool:
+    def _record_stage_result(stage: str, result: dict[str, Any], stage_started: float) -> bool:
         nonlocal calls, first_failure
-        stage_started = _time.monotonic()
-        context = _known_facts_text(company)
-        if stage == GAP_FILL_STAGE:
-            context = _gap_questions_text(fields) + context
-        prompt = _render_prompt(company.domain, name, fields, context)
-        result = await _enrich_stage(
-            company, stage, fields, prompt,
-            pool=pool, run_id=run_id,
-            timeout_seconds=timeout_seconds,
-            late_grace_seconds=late_grace_seconds,
-        )
         calls += result["calls"]
         stages_run.append(stage)
         stage_metrics.append({
@@ -4235,29 +4585,290 @@ async def enrich_company_firmographics(
             stage_callback(stage, result["reason"])
         return result["reason"] is None
 
+    async def run_stage(stage: str, fields: tuple[str, ...]) -> bool:
+        stage_started = _time.monotonic()
+        context = _known_facts_text(company)
+        if stage == GAP_FILL_STAGE:
+            context = _gap_questions_text(fields) + context
+        prompt = _render_prompt(company.domain, name, fields, context)
+        result = await _enrich_stage(
+            company, stage, fields, prompt,
+            pool=pool, run_id=run_id,
+            timeout_seconds=timeout_seconds,
+            late_grace_seconds=late_grace_seconds,
+        )
+        return _record_stage_result(stage, result, stage_started)
+
+    async def _await_batch_cancelling_on_failure(tasks: list[asyncio.Task]) -> None:
+        """Await a batch of concurrent stage fetches, but stop early once the
+        whole batch is already known to be pointless to continue.
+
+        A stage's own content failure (a bad response, a connection error)
+        is deliberately isolated from its sibling -- financials failing
+        must never stop profile from finishing and being applied, exactly
+        as the sequential pipeline and the original ``PARALLEL_STAGES``
+        path both guarantee (see ``test_safe_parallel_failure_isolation``).
+        So an ordinary exception on one task is *not* a reason to cancel
+        the other.
+
+        ``GeminiQuotaBlocked``/``GeminiRetryLater`` are different: they are
+        pool-level signals that the shared key pool itself is exhausted or
+        must back off, not a per-stage content failure. Once one task hits
+        either, every other stage is just as unable to proceed, so
+        whichever sibling is still pending is cancelled and awaited here
+        instead of being left making its own Gemini request in the
+        background for an outcome that is already decided.
+        """
+        remaining = set(tasks)
+        while remaining:
+            done, remaining = await asyncio.wait(remaining, return_when=asyncio.FIRST_COMPLETED)
+            pool_blocked = any(
+                not task.cancelled()
+                and isinstance(task.exception(), (GeminiQuotaBlocked, GeminiRetryLater))
+                for task in done
+            )
+            if pool_blocked and remaining:
+                for task in remaining:
+                    task.cancel()
+                await asyncio.wait(remaining)
+                remaining = set()
+
+    def _resolve_stage_tasks(
+        tasks: dict[str, asyncio.Task],
+        order: list[str],
+        by_stage: dict[str, tuple[str, ...]],
+        stage_started: float,
+    ) -> BaseException | None:
+        """Apply every task that actually succeeded, in deterministic order.
+
+        Every task in ``tasks`` is assumed already settled (done or
+        cancelled) by the time this runs -- callers await the batch with
+        ``_await_batch_cancelling_on_failure`` first. A real (non-quota)
+        failure on one stage must never discard another stage's
+        already-successful result, so this walks ``order`` once, in
+        ``_STAGE_ORDER``, applying every successful result and remembering
+        only the *first* real exception to re-raise -- after every success
+        has already been applied, never before. A cancelled task (the
+        sibling of a hard failure, torn down above) is simply skipped, the
+        same as it was before this fix.
+        """
+        first_real_exc: BaseException | None = None
+        first_quota_exc: BaseException | None = None
+        for stage in order:
+            task = tasks[stage]
+            if task.cancelled():
+                continue
+            exc = task.exception()
+            if exc is not None:
+                if isinstance(exc, (GeminiQuotaBlocked, GeminiRetryLater)):
+                    first_quota_exc = first_quota_exc or exc
+                elif first_real_exc is None:
+                    first_real_exc = exc
+                continue
+            result = _apply_stage(company, stage, by_stage[stage], task.result(), run_id=run_id)
+            _record_stage_result(stage, result, stage_started)
+        return first_real_exc or first_quota_exc
+
+    async def run_identity_financials_profile_in_parallel(
+        stages: list[tuple[str, tuple[str, ...]]],
+    ) -> None:
+        """Fetch several stages' Gemini calls concurrently, apply in order.
+
+        ``_known_facts_text`` is snapshotted once, before any fetch starts,
+        so every concurrent stage prompts from the same known-facts text
+        identity would have left behind had it already run -- exactly the
+        facts on ``company`` at the moment this function is entered, no
+        more. Each fetch is a pure network call (see ``_fetch_stage``): none
+        of them touches ``company``. Only after every fetch has settled are
+        the results applied, one at a time in ``_STAGE_ORDER``, which is
+        what keeps financials/profile's depth-field applicability checks
+        seeing identity's company_type/business_category exactly as they
+        would if identity had run first and finished before financials
+        started.
+
+        ``GeminiQuotaBlocked``/``GeminiRetryLater`` are pool-level signals --
+        the shared key pool itself is exhausted or must back off -- not a
+        per-stage content failure, so they are never worth paying for twice.
+        The first stage's fetch therefore runs alone and is awaited before
+        any other stage's fetch is even started: if it hits one of these,
+        the remaining stages' fetches are never made at all, exactly as the
+        sequential pipeline would also never have called financials/profile
+        after identity hit this same exception. Only once the first stage's
+        fetch has cleared this check do the rest proceed concurrently.
+        """
+        context = _known_facts_text(company)
+        prompts = {
+            stage: _render_prompt(company.domain, name, fields, context)
+            for stage, fields in stages
+        }
+        stage_started = _time.monotonic()
+        # The first stage's fetch is awaited to completion by itself first,
+        # before any other stage's call is made. If the shared key pool is
+        # already exhausted or must back off, this is where it shows up,
+        # and this function stops right here -- the pool is asked exactly
+        # once, matching what the sequential pipeline would have done (it
+        # never calls financials/profile after identity hits this same
+        # exception either). Only once the first stage's fetch has cleared
+        # this check do the remaining stages' fetches start, concurrently
+        # with each other.
+        first_stage, first_fields = stages[0]
+        rest = stages[1:]
+        tasks: dict[str, asyncio.Task] = {}
+        pending_raise: BaseException | None = None
+        first_task = asyncio.ensure_future(
+            _fetch_stage(
+                company, first_stage, first_fields, prompts[first_stage],
+                pool=pool, run_id=run_id,
+                timeout_seconds=timeout_seconds,
+                late_grace_seconds=late_grace_seconds,
+            ),
+        )
+        tasks[first_stage] = first_task
+        try:
+            await first_task
+        except (GeminiQuotaBlocked, GeminiRetryLater) as exc:
+            pending_raise = exc
+        except Exception:
+            pass
+        if pending_raise is None:
+            for stage, fields in rest:
+                tasks[stage] = asyncio.ensure_future(
+                    _fetch_stage(
+                        company, stage, fields, prompts[stage],
+                        pool=pool, run_id=run_id,
+                        timeout_seconds=timeout_seconds,
+                        late_grace_seconds=late_grace_seconds,
+                    ),
+                )
+            if rest:
+                await _await_batch_cancelling_on_failure([tasks[stage] for stage, _ in rest])
+        # Identity itself is resolved and applied here, outside the shared
+        # resolver below, since (unlike the "rest") it never runs alongside
+        # a sibling -- it is either the only task in ``tasks`` (when
+        # ``pending_raise`` short-circuited "rest" entirely) or already
+        # ``done()`` by the time "rest" is awaited above, so there is never
+        # anything to cancel for it.
+        by_stage = dict(stages)
+        if not tasks[first_stage].cancelled() and tasks[first_stage].exception() is None:
+            result = _apply_stage(
+                company, first_stage, first_fields, tasks[first_stage].result(), run_id=run_id,
+            )
+            _record_stage_result(first_stage, result, stage_started)
+        # ``rest``'s tasks were never created (and never added to ``tasks``)
+        # when identity's own quota/retry-later signal short-circuited the
+        # block above -- resolving them would be a KeyError, not just a
+        # no-op, so this must check the actual short-circuit flag, not just
+        # whether ``rest`` is non-empty.
+        if pending_raise is None:
+            rest_order = [stage for stage, _ in rest]
+            rest_exc = _resolve_stage_tasks(tasks, rest_order, by_stage, stage_started)
+            pending_raise = rest_exc
+        if pending_raise is not None:
+            raise pending_raise
+
+    async def run_safe_parallel_stages(
+        stages: list[tuple[str, tuple[str, ...]]],
+    ) -> None:
+        """Phase 3.1: identity first, then financials/profile overlapped.
+
+        Unlike ``run_identity_financials_profile_in_parallel``, identity's
+        fetch is not just awaited alone first -- its result is *applied* to
+        ``company`` before financials or profile's prompts are even
+        rendered. That keeps two things true at once: financials/profile's
+        depth-field applicability (already correct in the other parallel
+        path, since it is judged at apply-time) *and* the actual prompt text
+        each stage sends to Gemini both see identity's resolved
+        company_type/business_category/headquarters -- exactly as the
+        sequential pipeline's prompts do.
+
+        If ``stages`` has no entry for "identity" (e.g. it was already
+        resumed from an earlier attempt and is not in ``pending_stages``),
+        this skips straight to the overlapped financials/profile fetch using
+        whatever known facts are already on ``company``.
+
+        financials and profile still overlap each other, not run fully
+        sequentially, but their launches are spread apart by
+        ``SAFE_PARALLEL_STAGE_STAGGER_SECONDS`` instead of firing in the
+        same instant -- a live benchmark (Phase 3) measured a sharp rise in
+        ungrounded Gemini responses when stages were launched as a true
+        burst. The stagger only delays *when* ``_fetch_stage`` is called
+        (and therefore when it makes its own ``gemini_queue._reserve()``
+        call); it never reads ``gemini_queue`` state directly and never
+        skips or shortcuts a reservation.
+
+        ``GeminiQuotaBlocked``/``GeminiRetryLater`` during identity's own
+        fetch stop this function immediately, exactly as the other parallel
+        path and the sequential pipeline both do -- financials/profile are
+        never even started in that case.
+        """
+        by_stage = dict(stages)
+        order = [stage for stage in _STAGE_ORDER if stage in by_stage]
+
+        if "identity" in by_stage:
+            fields = by_stage["identity"]
+            await run_stage("identity", fields)
+            order = [stage for stage in order if stage != "identity"]
+
+        if not order:
+            return
+
+        stage_started = _time.monotonic()
+        tasks: dict[str, asyncio.Task] = {}
+        for position, stage in enumerate(order):
+            if position > 0 and SAFE_PARALLEL_STAGE_STAGGER_SECONDS > 0:
+                await asyncio.sleep(SAFE_PARALLEL_STAGE_STAGGER_SECONDS)
+            # Rendered fresh for each stage, right before its own fetch is
+            # launched -- not snapshotted once up front -- so a stage
+            # started after an earlier one in this same overlapped batch
+            # already has that earlier stage's facts too (financials' own
+            # fields are not in profile's known-facts text yet, since
+            # financials has only been *fetched* here, never applied until
+            # the final loop below -- but identity's facts, applied above,
+            # are already present for both).
+            context = _known_facts_text(company)
+            fields = by_stage[stage]
+            prompt = _render_prompt(company.domain, name, fields, context)
+            tasks[stage] = asyncio.ensure_future(
+                _fetch_stage(
+                    company, stage, fields, prompt,
+                    pool=pool, run_id=run_id,
+                    timeout_seconds=timeout_seconds,
+                    late_grace_seconds=late_grace_seconds,
+                ),
+            )
+        await _await_batch_cancelling_on_failure(list(tasks.values()))
+
+        pending_raise = _resolve_stage_tasks(tasks, order, by_stage, stage_started)
+        if pending_raise is not None:
+            raise pending_raise
+
+    pending_stages = [
+        (stage, _STAGE_FIELDS[stage]) for stage in _STAGE_ORDER if stage not in resumed
+    ]
     for stage in _STAGE_ORDER:
         if stage in resumed:
-            # Paid for by the attempt being resumed; its facts are already on
-            # the company, so calling the provider again would only buy them a
-            # second time (and could overwrite them with less).
             previous = previous_stage_metrics.get(stage) or {
                 "stage": stage, "calls": 0, "elapsed_ms": 0,
             }
             stage_metrics.append({**previous, "reason": None, "reused": True})
             stages_run.append(stage)
-            continue
-        if not await run_stage(stage, _STAGE_FIELDS[stage]):
-            break
+    if SAFE_PARALLEL_STAGES and len(pending_stages) > 1:
+        await run_safe_parallel_stages(pending_stages)
+    elif PARALLEL_STAGES and len(pending_stages) > 1:
+        await run_identity_financials_profile_in_parallel(pending_stages)
     else:
-        for _gap_call in range(RESEARCH_GAP_CALL_BUDGET):
-            gaps = _gap_fill_fields(company)
-            if not gaps:
-                break
-            _record_gap_attempt(company, gaps)
-            completed = await run_stage(GAP_FILL_STAGE, gaps)
-            _record_gap_results(company, gaps, completed=completed)
-            if not completed:
-                break
+        for stage, fields in pending_stages:
+            await run_stage(stage, fields)
+
+    for _gap_call in range(RESEARCH_GAP_CALL_BUDGET):
+        gaps = _gap_fill_fields(company)
+        if not gaps:
+            break
+        _record_gap_attempt(company, gaps)
+        completed = await run_stage(GAP_FILL_STAGE, gaps)
+        _record_gap_results(company, gaps, completed=completed)
+        if not completed:
+            break
 
     # Phase 5: reconcile every source that spoke about a field before the
     # summary is written, so the recorded values and the conflicts agree.

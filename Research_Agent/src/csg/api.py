@@ -25,6 +25,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, model_validator
 
 from . import contacts as contacts_mod, db, dedupe as dedupe_mod, discover as discover_mod, qualify as qualify_mod
+from . import rescore as rescore_mod
 from . import export_excel, export_pdf
 from .ats import normalize_domain
 from .config import load_config, update_icp_basics
@@ -295,6 +296,13 @@ class QualifyRequest(BaseModel):
     domains: Optional[list[str]] = None
 
 
+class RescoreRequest(BaseModel):
+    # Reuse an existing rescore run_id (e.g. retrying --qualify after it
+    # failed) instead of minting a new one and duplicating the score row.
+    run_id: Optional[str] = None
+    qualify: bool = False
+
+
 class ContactsRequest(BaseModel):
     tiers: list[str] = ["A", "B"]
     limit_per_domain: int = 5
@@ -412,7 +420,9 @@ def _run_resume_job(job: Job, run_id: str, domains: list[str]) -> None:
         job.publish(worker_id, status="running", total=len(domains))
 
         def load_checkpoint(key: str) -> Optional[dict[str, Any]]:
-            return jobs.get_checkpoint(conn, job.job_id, key)
+            return jobs.get_checkpoint_for_resume(
+                conn, run_id, job.job_id, key,
+            )
 
         def save_checkpoint(key: str, status: str, payload: dict[str, Any]) -> bool:
             return jobs.save_checkpoint(conn, job.job_id, worker_id, key, status=status, payload=payload)
@@ -1043,7 +1053,7 @@ def resume_run(run_id: str, req: Optional[ResumeRequest] = None,
     """Continue a stalled run when Gemini processing previously failed.
 
     Re-enriches only the selected domains and reruns them through the scoring
-    pipeline under the same run_id. Tavily/Groq fallback processing is disabled.
+    pipeline under the same run_id.
 
     With no body this resumes every stalled company, unchanged -- same request
     contract, same response fields. With `{"domains": [...]}` it resumes only
@@ -1299,6 +1309,33 @@ def create_company_research_assessment(
         conn.close()
 
 
+@app.post("/companies/{domain}/rescore")
+def rescore_company_route(domain: str, req: Optional[RescoreRequest] = None) -> dict[str, Any]:
+    """Rescore one already-researched company under a new synthetic run_id
+    (or an existing one, via `run_id`, to retry `qualify` without rescoring
+    again) -- see rescore.py. Writes a NEW `scores` row; the domain's
+    original score from its discovery run is left untouched, and no `runs`
+    row is created, so this never appears in GET /runs or the resume flow.
+    `qualify=true` additionally runs the LLM qualification pass for this one
+    domain (tier A/B only, costs real Gemini quota) under the same run_id.
+    """
+    req = req or RescoreRequest()
+    conn = db.connect()
+    try:
+        cfg = load_config()
+        try:
+            result = asyncio.run(rescore_mod.rescore_domain(
+                conn, cfg, domain, run_id=req.run_id, qualify=req.qualify,
+            ))
+        except qualify_mod.QualificationError as exc:
+            raise HTTPException(400, str(exc))
+        if result["outcome"] == "missing_company":
+            raise HTTPException(404, f"{domain} not found")
+        return result
+    finally:
+        conn.close()
+
+
 @app.get("/runs/{run_id}/export/excel")
 def export_excel_route(run_id: str) -> Response:
     """Downloadable, read-only export -- "Excel: Companies & Contacts" on
@@ -1519,10 +1556,7 @@ def get_settings() -> dict[str, Any]:
         "tiers": cfg.tiers,
         "icp_basics": _icp_basics(cfg),
         "api_keys": [
-            key_status("ANTHROPIC_API_KEY"),
             key_status("GEMINI_API_KEY"),
-            key_status("GROQ_API_KEY"),
-            key_status("TAVILY_API_KEY"),
             key_status("HUNTER_API_KEY"),
             key_status("RESEARCH_SUPABASE_URL"),
             key_status("RESEARCH_SUPABASE_SERVICE_KEY"),
@@ -1562,10 +1596,10 @@ def _mask(value: str) -> str:
 
 
 # ----------------------------------------------------------------------------
-# routes: settings > usage (Gemini/Groq/Tavily/Hunter.io quota tracking)
+# routes: settings > usage (Gemini/Hunter.io quota tracking)
 # ----------------------------------------------------------------------------
 
-_USAGE_PROVIDERS = ("gemini", "groq", "tavily", "hunter")
+_USAGE_PROVIDERS = ("gemini", "hunter")
 
 
 def _empty_provider_summary() -> dict[str, Any]:
@@ -1580,7 +1614,7 @@ def _empty_provider_summary() -> dict[str, Any]:
 
 @app.get("/settings/usage")
 def get_usage(hours: Optional[int] = None, since: Optional[str] = None) -> dict[str, Any]:
-    """Usage/quota rollup for Gemini, Groq, Tavily, and Hunter.io, for the
+    """Usage/quota rollup for Gemini and Hunter.io, for the
     Settings > Usage tab. Reads api_usage rows written best-effort by
     usage_tracker.py -- this table is purely observational, so an
     empty/missing table just means "no data yet", never an error surfaced to
