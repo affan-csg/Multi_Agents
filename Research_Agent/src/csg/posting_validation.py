@@ -1,18 +1,50 @@
-"""Shared current-posting eligibility rules for Research reads and scoring."""
+"""Shared current-posting eligibility rules for Research reads and scoring.
+
+A posting counts as a verified current opening only while there is a recent,
+recorded reading of the employer's own source that still offered it. When that
+cannot be shown the posting is ``uncertain``: it stays stored, and it is not
+counted.
+"""
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+import re
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from .models import JobPosting
 
 MAX_CURRENT_POSTING_AGE_DAYS = 45
+# How recently the source must have been read for the posting to count at all.
+LIVE_BOARD_CONFIRMATION_DAYS = 14
+# A listing open longer than this is more likely standing or forgotten than a
+# live vacancy.
+MAX_LISTED_AGE_DAYS = 365
+# Records made before the fetch time was kept may have been served from the
+# HTTP cache, which held a response for up to this long.
+LEGACY_CACHE_BOUND_DAYS = 7
+
+LINKED_BOARD = "linked_from_company_site"
+NAMED_BOARD = "board_name_matches_company"
+GUESSED_BOARD = "guessed_token"
+
+ACTIVE = "verified_active"
+UNCERTAIN = "uncertain"
+CLOSED = "closed"
+
 _LIVE_SOURCES = {"live_ats_board", "live_careers_listing"}
 _CLOSED_STATES = {"closed", "expired", "filled", "inactive", "archived", "removed"}
 _STATUS_FIELDS = ("status", "state", "jobStatus", "postingStatus", "employmentStatus")
 _FALSE_FIELDS = ("isActive", "active", "is_open", "isOpen")
-_EXPIRY_FIELDS = ("validThrough", "expiresAt", "expirationDate", "closedAt", "closed_at")
+_EXPIRY_FIELDS = ("validThrough", "expiresAt", "expirationDate", "closedAt", "closed_at",
+                  "application_deadline", "applicationDeadline")
+# Entries that invite applications without there being a particular vacancy.
+_STANDING = re.compile(
+    r"\b(?:general (?:application|interest|submission)s?|(?:open|speculative|spontaneous|unsolicited) "
+    r"application|talent (?:pool|community|network|pipeline|bank)|future (?:opportunit(?:y|ies)|openings?"
+    r"|roles?|positions?)|expressions? of interest|join (?:our|the) talent"
+    r"|do(?:n'?t| not) see (?:a|the|your) (?:role|position|job|fit)|evergreen)\b", re.I)
 
 
 def _parse_datetime(value: Any) -> datetime | None:
@@ -45,23 +77,82 @@ def _explicitly_closed(raw: dict[str, Any], now: datetime) -> bool:
     return False
 
 
+@dataclass(frozen=True)
+class Activity:
+    status: str                 # ACTIVE, UNCERTAIN or CLOSED
+    reason: str
+    evidence: dict[str, Any]    # what the status rests on
+    needs_rescan: bool = False  # only a fresh reading of the source can settle it
+
+
+def activity(posting: JobPosting, now: datetime | None = None) -> Activity:
+    """Whether the posting can be counted as open now, and on what evidence."""
+    validation = posting.raw.get("_csg_validation") or {}
+    current_time = _normalized_datetime(now or datetime.now(timezone.utc))
+    source = validation.get("active_source")
+    evidence: dict[str, Any] = {
+        "source": source, "listing_url": validation.get("listing_url") or validation.get("source_url"),
+        "board_identity": validation.get("board_identity"),
+    }
+
+    def result(status: str, reason: str, needs_rescan: bool = False) -> Activity:
+        return Activity(status, reason, evidence, needs_rescan)
+
+    if validation.get("current") == "delisted":
+        return result(CLOSED, "no longer listed on the employer's job board")
+    if _explicitly_closed(posting.raw, current_time):
+        return result(CLOSED, "the source marks it closed or past its deadline")
+    if (validation.get("ownership") != "verified" or validation.get("current") != "verified"
+            or source not in _LIVE_SOURCES):
+        return result(UNCERTAIN, "never confirmed open on the employer's own source")
+    if _STANDING.search(posting.title or ""):
+        return result(UNCERTAIN, "a standing talent-pool or general-application entry, not a vacancy")
+
+    observed = _parse_datetime(validation.get("listing_fetched_at"))
+    recorded = observed is not None
+    if observed is None and (stamped := _parse_datetime(validation.get("retrieved_at"))):
+        observed = stamped - timedelta(days=LEGACY_CACHE_BOUND_DAYS)
+    if observed is None:
+        return result(UNCERTAIN, "no record of when the source was read", True)
+    unseen = (current_time - observed).total_seconds() / 86400
+    evidence.update(
+        observed_at=observed.isoformat(), days_since_observed=round(max(0.0, unseen), 1),
+        observation_basis="recorded fetch time" if recorded else
+        f"recording time less {LEGACY_CACHE_BOUND_DAYS} days of possible caching")
+    if unseen < -1:
+        return result(UNCERTAIN, "the recorded reading is dated in the future")
+    if unseen > LIVE_BOARD_CONFIRMATION_DAYS:
+        return result(UNCERTAIN, f"not read on its source within {LIVE_BOARD_CONFIRMATION_DAYS} days; "
+                                 "a rescan is needed", True)
+
+    posted_at = posting.posted_at or posting.first_seen
+    if posted_at is None:
+        return result(ACTIVE, "offered by the employer's source when last read; posting date unknown")
+    age = (current_time - _normalized_datetime(posted_at)).total_seconds() / 86400
+    evidence.update(age_days=round(age, 1),
+                    age_basis="posting date" if posting.posted_at else "first seen by this system")
+    if age < -1:
+        return result(UNCERTAIN, "the posting date is in the future")
+    if age <= MAX_CURRENT_POSTING_AGE_DAYS:
+        return result(ACTIVE, "recently posted and offered by the employer's source when last read")
+    # Older than 45 days: only a direct reading of a board that is
+    # demonstrably the employer's can vouch for it.
+    if source != "live_ats_board":
+        return result(UNCERTAIN, f"older than {MAX_CURRENT_POSTING_AGE_DAYS} days and not on an "
+                                 "applicant-tracking board")
+    if age > MAX_LISTED_AGE_DAYS:
+        return result(UNCERTAIN, "listed for over a year: a standing or forgotten listing is likely")
+    if validation.get("board_identity") not in (LINKED_BOARD, NAMED_BOARD):
+        return result(UNCERTAIN, f"older than {MAX_CURRENT_POSTING_AGE_DAYS} days and nothing recorded "
+                                 "shows the board is the employer's own")
+    if not recorded:
+        return result(UNCERTAIN, f"older than {MAX_CURRENT_POSTING_AGE_DAYS} days with no recorded "
+                                 "direct reading of the board")
+    return result(ACTIVE, "still listed on the employer's own board when it was last read")
+
+
 def is_current_validated_posting(
     posting: JobPosting, now: datetime | None = None,
 ) -> bool:
-    """Require verified ownership, a live listing source, and non-stale dates."""
-    validation = posting.raw.get("_csg_validation") or {}
-    if validation.get("ownership") != "verified" or validation.get("current") != "verified":
-        return False
-    if validation.get("active_source") not in _LIVE_SOURCES:
-        return False
-
-    current_time = _normalized_datetime(now or datetime.now(timezone.utc))
-    if _explicitly_closed(posting.raw, current_time):
-        return False
-
-    posted_at = posting.posted_at or posting.first_seen
-    if posted_at is not None:
-        age_days = (current_time - _normalized_datetime(posted_at)).total_seconds() / 86400
-        if age_days < -1 or age_days > MAX_CURRENT_POSTING_AGE_DAYS:
-            return False
-    return True
+    """True only for a posting verified active (see ``activity``)."""
+    return activity(posting, now).status == ACTIVE

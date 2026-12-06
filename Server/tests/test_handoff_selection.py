@@ -1,0 +1,171 @@
+"""Outreach's own import and campaign code run against Research's answers.
+
+A held company -- here one a run only matched, with contacts and an older
+score -- must hand Outreach no email address under either value of
+``require_contact_email``. Nothing in the Outreach Agent is changed: its real
+selection, import and campaign functions run against its own in-memory test
+database. All data is invented.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from csg import api, db, handoff
+from csg.models import Company
+from outreach import db as outreach_db
+from outreach import ingest
+from outreach.config import load_config
+from outreach.research_client import ResearchClient
+
+_spec = importlib.util.spec_from_file_location(
+    "outreach_test_support",
+    Path(__file__).resolve().parents[2] / "Outreach_Agent" / "tests" / "conftest.py")
+support = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(support)
+
+DOMAIN = "matched.example"
+ADDRESS = "pat@matched.example"
+COMPANY = Company(domain=DOMAIN, name="Matched")
+CONTACTS = [{"email": ADDRESS, "first_name": "Pat", "last_name": "Lee", "source": "hunter",
+             "position": "Head of Talent"}]
+SCORE = {"domain": DOMAIN, "run_id": "own-run", "score": 82.0, "tier": "A", "metrics": {},
+         "dimensions": {}, "explanation": []}
+
+
+class _Conn:
+    def close(self):
+        pass
+
+
+class _Assessment:
+    """An assessment whose decision maker carries the looked-up address."""
+
+    decision_makers = [SimpleNamespace(hunter_email=ADDRESS)]
+
+    def model_dump(self, **_kwargs):
+        return {"decision_makers": [{"name": "Pat Lee", "hunter_email": ADDRESS,
+                                     "note": f"checked {ADDRESS.upper()}"}]}
+
+
+def _research(monkeypatch, *, ready: bool):
+    """The Research API's real routes over invented stored rows."""
+    monkeypatch.setattr(db, "connect", lambda *a, **k: _Conn())
+    monkeypatch.setattr(db, "get_company", lambda *a: COMPANY.model_copy(deep=True))
+    monkeypatch.setattr(db, "get_scores", lambda conn, run_id: [dict(SCORE)] if ready else [])
+    monkeypatch.setattr(db, "get_validated_postings", lambda *a, **k: [])
+    monkeypatch.setattr(db, "get_qualification",
+                        lambda *a: {"pain_summary": "p", "recommended_angle": "a"} if ready else None)
+    monkeypatch.setattr(db, "get_qualification_attempt", lambda *a: None)
+    monkeypatch.setattr(db, "get_contacts", lambda *a: [dict(c) for c in CONTACTS])
+    monkeypatch.setattr(db, "latest_score_for_domain", lambda *a: dict(SCORE))
+    monkeypatch.setattr(db, "latest_research_assessment", lambda *a: _Assessment())
+    if ready:
+        monkeypatch.setattr(handoff, "hold_reasons", lambda *a, **k: [])
+
+
+class _Client(ResearchClient):
+    """Outreach's client, answered by the Research functions instead of HTTP."""
+
+    def __init__(self, cfg=None):
+        pass
+
+    def close(self):
+        pass
+
+    def companies(self, run_id, **kwargs):
+        return [{"domain": DOMAIN, "tier": "A", "score": 82.0, "existing_match": True}]
+
+    def company_detail(self, run_id, domain):
+        return json.loads(json.dumps(api.company_detail(run_id, domain), default=str))
+
+
+def _outreach(monkeypatch, require_contact_email: bool):
+    monkeypatch.setattr(ingest, "ResearchClient", _Client)
+    monkeypatch.setattr(ingest, "draft_message", lambda *a, **k: SimpleNamespace(
+        subject="s", body="b", personalized_from="qualification"))
+    cfg = load_config()
+    cfg.raw["selection"] = {**cfg.raw.get("selection", {}),
+                            "require_contact_email": require_contact_email, "min_score": None}
+    return cfg, support.FakeConn()
+
+
+@pytest.mark.parametrize("require_contact_email", [True, False])
+def test_a_held_company_hands_outreach_no_address(monkeypatch, require_contact_email):
+    _research(monkeypatch, ready=False)
+    cfg, conn = _outreach(monkeypatch, require_contact_email)
+
+    detail = _Client().company_detail("new-run", DOMAIN)
+    assert detail["contacts"] == [] and detail["outreach_ready"] is False
+    assert detail["handoff_blocked"]["contacts_withheld"] == 1
+    assert "not_scored_in_run" in detail["handoff_blocked"]["reasons"]
+    assert ADDRESS not in json.dumps(detail).lower()
+
+    imported, excluded = ingest.import_prospects(conn, cfg, "new-run", tiers=["A", "B"])
+    if require_contact_email:
+        assert imported == [] and [e["domain"] for e in excluded] == [DOMAIN]
+    else:
+        assert [p.research_domain for p in imported] == [DOMAIN]
+        assert imported[0].contact_email is None and not imported[0].has_contact
+    assert ADDRESS not in json.dumps(conn.tables, default=str).lower()
+
+    with pytest.raises(ValueError, match="no contactable"):
+        ingest.create_campaign_from_prospects(conn, cfg, research_run_id="new-run", tiers=["A", "B"])
+    assert not conn.tables.get("outreach_items")
+
+
+@pytest.mark.parametrize("require_contact_email", [True, False])
+def test_a_ready_company_is_handed_over_as_before(monkeypatch, require_contact_email):
+    _research(monkeypatch, ready=True)
+    cfg, conn = _outreach(monkeypatch, require_contact_email)
+
+    imported, excluded = ingest.import_prospects(conn, cfg, "own-run", tiers=["A", "B"])
+    assert excluded == [] and imported[0].contact_email == ADDRESS
+    campaign, _ = ingest.create_campaign_from_prospects(
+        conn, cfg, research_run_id="own-run", tiers=["A", "B"])
+    assert [i["to_email"] for i in conn.tables["outreach_items"]] == [ADDRESS]
+
+
+def test_review_shows_held_contacts_without_making_them_eligible(monkeypatch):
+    _research(monkeypatch, ready=False)
+    review = api.company_review_contacts("new-run", DOMAIN)
+    assert review["review_only"] is True and review["outreach_eligible"] is False
+    assert [c["email"] for c in review["review_contacts"]] == [ADDRESS]
+    assert "contacts" not in review  # nothing Outreach's mapping would read
+
+
+def test_an_earlier_cached_prospect_is_left_alone_when_an_address_is_required(monkeypatch):
+    """With the default setting a held company is not written to Outreach at
+    all, so what Outreach already cached stays as it is."""
+    _research(monkeypatch, ready=True)
+    cfg, conn = _outreach(monkeypatch, True)
+    ingest.import_prospects(conn, cfg, "own-run", tiers=["A", "B"])
+    before = json.dumps(conn.tables["prospects"], default=str, sort_keys=True)
+
+    monkeypatch.setattr(db, "get_scores", lambda conn, run_id: [])
+    monkeypatch.setattr(db, "get_qualification", lambda *a: None)
+    monkeypatch.setattr(handoff, "hold_reasons", lambda *a, **k: [{"code": "x", "detail": "y"}])
+    ingest.import_prospects(conn, cfg, "later-run", tiers=["A", "B"])
+    assert json.dumps(conn.tables["prospects"], default=str, sort_keys=True) == before
+
+
+def test_without_that_requirement_outreach_overwrites_its_cached_address(monkeypatch):
+    """A limit of protecting the hand-off from Research's side: with
+    ``require_contact_email: false`` Outreach still re-imports a held company
+    and replaces its cached prospect, now without an address. Research sends
+    none; it cannot stop Outreach rewriting its own row."""
+    _research(monkeypatch, ready=True)
+    cfg, conn = _outreach(monkeypatch, False)
+    ingest.import_prospects(conn, cfg, "own-run", tiers=["A", "B"])
+    assert outreach_db.get_prospect(conn, DOMAIN).contact_email == ADDRESS
+
+    monkeypatch.setattr(db, "get_scores", lambda conn, run_id: [])
+    monkeypatch.setattr(db, "get_qualification", lambda *a: None)
+    monkeypatch.setattr(handoff, "hold_reasons", lambda *a, **k: [{"code": "x", "detail": "y"}])
+    ingest.import_prospects(conn, cfg, "later-run", tiers=["A", "B"])
+    assert outreach_db.get_prospect(conn, DOMAIN).contact_email is None

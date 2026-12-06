@@ -59,6 +59,7 @@ import re
 from typing import Optional
 from urllib.parse import urlparse
 
+from ..aliases import official_aliases
 from ..http import Fetcher
 from ..models import AtsProvider, JobPosting
 from . import ashby, bamboohr, greenhouse, lever, rippling, smartrecruiters, workable, workday
@@ -230,7 +231,8 @@ def _board_token_related(provider: str, token: str, domain: str, name: Optional[
 
 
 async def _scan_body_for_board(
-    fetcher: Fetcher, url: str, body: str, domain: str, name: Optional[str]
+    fetcher: Fetcher, url: str, body: str, domain: str, name: Optional[str],
+    aliases: tuple[str, ...] = (),
 ) -> Optional[tuple[AtsProvider, str, str, Optional[str]]]:
     """Look for a verifiable ATS board link directly in one fetched page's
     HTML. Shared by the top-level careers pages and the one-hop subpages
@@ -246,7 +248,7 @@ async def _scan_body_for_board(
                 # prefix/containment relationship, but not an unrelated
                 # tenant linked from the page; the adapter still verifies the
                 # API before acceptance.
-                if not _board_token_related(provider, token, domain, name):
+                if not any(_board_token_related(provider, token, d, name) for d in (domain, *aliases)):
                     continue
                 if await ADAPTERS[provider].verify(fetcher, token):
                     return provider, token, "careers_page", url
@@ -254,7 +256,7 @@ async def _scan_body_for_board(
     for m in workday.LINK_RE.finditer(body):
         tenant, shard, site = m.group(1), m.group(2), m.group(3)
         token = workday.encode_token(tenant, shard, site)
-        if not _board_token_related("workday", token, domain, name):
+        if not any(_board_token_related("workday", token, d, name) for d in (domain, *aliases)):
             continue
         if await workday.verify(fetcher, token):
             return "workday", token, "careers_page", url
@@ -263,7 +265,8 @@ async def _scan_body_for_board(
 
 
 async def _scan_urls(
-    fetcher: Fetcher, urls: list[str], domain: str, name: Optional[str]
+    fetcher: Fetcher, urls: list[str], domain: str, name: Optional[str],
+    aliases: tuple[str, ...] = (),
 ) -> tuple[Optional[tuple[AtsProvider, str, str, Optional[str]]], list[str]]:
     """Fetch and scan each URL for a board link; on a miss, collect
     same-domain listing-shaped subpages found in it. Returns as soon as one
@@ -274,7 +277,7 @@ async def _scan_urls(
         if status != 200 or not body:
             continue
 
-        found = await _scan_body_for_board(fetcher, url, body, domain, name)
+        found = await _scan_body_for_board(fetcher, url, body, domain, name, aliases)
         if found:
             return found, subpages
 
@@ -289,21 +292,23 @@ async def detect(
     careers_url: Optional[str] = None,
 ) -> Optional[tuple[AtsProvider, str, str, Optional[str]]]:
     """Return (provider, token, detected_by, careers_url) or None."""
-    # --- 1. careers page scan, on the apex domain ---
-    apex_urls = [f"https://{domain}{path}" for path in CAREERS_PATHS]
+    aliases = tuple(await official_aliases(fetcher, domain, name))
+    owned = (domain, *aliases)
+    # --- 1. careers page scan, on the company's own domains ---
+    apex_urls = [f"https://{d}{path}" for d in owned for path in CAREERS_PATHS]
     # The profiler may already know the official careers page. Scan that
     # exact first-party URL before path guessing; host-check it so a bad or
     # tampered stored URL can never make detection fetch an unrelated site.
     if careers_url:
         host = (urlparse(careers_url).hostname or "").lower().removeprefix("www.")
-        if host == domain or host.endswith(f".{domain}"):
+        if any(host == d or host.endswith(f".{d}") for d in owned):
             apex_urls.insert(0, careers_url)
-    found, subpages = await _scan_urls(fetcher, apex_urls, domain, name)
+    found, subpages = await _scan_urls(fetcher, apex_urls, domain, name, aliases)
     if found:
         return found
 
     # --- 1b. one hop into whatever open-positions-looking subpages we found ---
-    found, _ = await _scan_urls(fetcher, subpages[:MAX_SUBPAGES], domain, name)
+    found, _ = await _scan_urls(fetcher, subpages[:MAX_SUBPAGES], domain, name, aliases)
     if found:
         return found
 
@@ -315,21 +320,75 @@ async def detect(
     # discovered under (normalize_domain strips "www."), so prepending is
     # correct even for a multi-label public suffix like "acme.co.uk" --
     # there is no second label to (wrongly) strip off first. ---
-    subdomain_urls = [f"https://{sub}.{domain}" for sub in CAREERS_SUBDOMAINS if not domain.startswith(f"{sub}.")]
-    found, subdomain_subpages = await _scan_urls(fetcher, subdomain_urls, domain, name)
+    subdomain_urls = [f"https://{sub}.{d}" for d in owned for sub in CAREERS_SUBDOMAINS
+                      if not d.startswith(f"{sub}.")]
+    found, subdomain_subpages = await _scan_urls(fetcher, subdomain_urls, domain, name, aliases)
     if found:
         return found
-    found, _ = await _scan_urls(fetcher, subdomain_subpages[:MAX_SUBPAGES], domain, name)
+    found, _ = await _scan_urls(fetcher, subdomain_subpages[:MAX_SUBPAGES], domain, name, aliases)
     if found:
         return found
 
     # --- 2. token probe (not applicable to Workday -- shard is unguessable) ---
-    for token in candidate_tokens(domain, name):
-        for provider in PROBEABLE_PROVIDERS:
-            if _board_matches_company(provider, token, domain, name) and await ADAPTERS[provider].verify(fetcher, token):
-                return provider, token, "token_probe", None
+    return await _probe_boards(fetcher, domain, name, aliases)
 
-    return None
+
+async def _probed_board_is_foreign(fetcher: Fetcher, provider: str, token: str,
+                                   owned: tuple[str, ...], name: Optional[str]) -> bool:
+    """A guessed Greenhouse board that names a different employer is not ours."""
+    if provider != "greenhouse":
+        return False
+    status, data = await fetcher.get_json(f"{greenhouse.BASE}/{token}")
+    board_name = data.get("name") if status == 200 and isinstance(data, dict) else None
+    if not isinstance(board_name, str) or not board_name.strip():
+        return False
+    squashed = re.sub(r"[^a-z0-9]", "", board_name.lower())
+    return not any(_board_token_related(provider, squashed, d, name) for d in owned)
+
+
+async def board_name_confirms(fetcher: Fetcher, provider: str, token: str,
+                              owned: tuple[str, ...], name: Optional[str]) -> bool:
+    """The board itself names this employer. Only Greenhouse publishes a name."""
+    if provider != "greenhouse":
+        return False
+    status, data = await fetcher.get_json(f"{greenhouse.BASE}/{token}")
+    board_name = data.get("name") if status == 200 and isinstance(data, dict) else None
+    if not isinstance(board_name, str) or not board_name.strip():
+        return False
+    squashed = re.sub(r"[^a-z0-9]", "", board_name.lower())
+    return any(_board_token_related(provider, squashed, d, name) for d in owned)
+
+
+async def _probe_boards(
+    fetcher: Fetcher, domain: str, name: Optional[str], aliases: tuple[str, ...] = (),
+) -> Optional[tuple[AtsProvider, str, str, Optional[str]]]:
+    """Try every guessed token. A board with openings beats an empty one, and
+    among those the most specific (longest) token wins: ``scaleai`` over an
+    unused ``scale``. An empty board is still returned, for the caller to
+    treat as unconfirmed."""
+    owned = (domain, *aliases)
+    tokens: list[str] = []
+    for d in owned:
+        tokens += [t for t in candidate_tokens(d, name) if t not in tokens]
+    best: Optional[tuple[tuple[int, int, int], AtsProvider, str]] = None
+    order = 0
+    for token in tokens:
+        for provider in PROBEABLE_PROVIDERS:
+            if not any(_board_matches_company(provider, token, d, name) for d in owned):
+                continue
+            if not await ADAPTERS[provider].verify(fetcher, token):
+                continue
+            if await _probed_board_is_foreign(fetcher, provider, token, owned, name):
+                continue
+            try:
+                listed = len(await ADAPTERS[provider].fetch(fetcher, domain, token))
+            except Exception:
+                listed = 0
+            order += 1
+            rank = (1 if listed else 0, len(token) if listed else 0, -order)
+            if best is None or rank > best[0]:
+                best = (rank, provider, token)
+    return (best[1], best[2], "token_probe", None) if best else None
 
 
 async def fetch_postings(

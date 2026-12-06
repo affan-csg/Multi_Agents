@@ -30,7 +30,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Optional
 
-from . import research_fields
+from . import headcount, research_fields
 
 SOURCE_TIER_UNCLASSIFIED = 4
 ACCEPTED_STATUSES = frozenset({"accepted_and_mapped", "carried_forward"})
@@ -184,11 +184,20 @@ def resolve(candidates: list[Candidate]) -> Optional[Candidate]:
     return min(candidates, key=_rank)
 
 
+def _agrees(field: str, a: Candidate, b: Candidate) -> bool:
+    """Different wordings of one headcount band, or a number inside a band, are
+    not a disagreement. Only ranges that do not overlap are."""
+    if field != "employee_range":
+        return False
+    left, right = headcount.range_bounds(a.value), headcount.range_bounds(b.value)
+    return left is not None and right is not None and not headcount.bounds_disagree(left, right)
+
+
 def _conflicting(candidates: list[Candidate], winner: Candidate) -> list[Candidate]:
     """Distinct claims that disagree with the winner, strongest first."""
     groups: dict[str, Candidate] = {}
     for candidate in candidates:
-        if candidate.canonical == winner.canonical:
+        if candidate.canonical == winner.canonical or _agrees(winner.field, candidate, winner):
             continue
         current = groups.get(candidate.canonical)
         if current is None or _rank(candidate) < _rank(current):

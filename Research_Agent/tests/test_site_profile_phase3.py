@@ -75,6 +75,8 @@ def _single_page_site(json_ld: str) -> dict[str, site_profile.FetchedPage]:
         "</head><body>"
         '<a href="https://www.linkedin.com/company/acme-security/">LinkedIn</a>'
         "<h2>Trusted by</h2><ul><li>Northwind</li><li>Contoso</li></ul>"
+        '<a href="/customers/northwind"><img alt="Northwind logo" src="n.svg"></a>'
+        '<a href="/customers/contoso"><img alt="Contoso logo" src="c.svg"></a>'
         "</body></html>"
     )
     return {

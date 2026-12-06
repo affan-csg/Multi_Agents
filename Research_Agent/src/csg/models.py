@@ -56,6 +56,11 @@ class ProvenanceValue(BaseModel):
     fetched_at: Optional[datetime] = None
     method: Method = "estimated"
     confidence: Literal["high", "medium", "low"] = "medium"
+    # A headcount source states a band ("500 to 999 employees"), not a number.
+    # ``value`` stays the band's lower bound because scoring reads one integer;
+    # ``range`` keeps what the source actually said so nothing downstream
+    # presents the bound as an exact count.
+    range: Optional[dict[str, Any]] = None
 
     @classmethod
     def coerce(cls, v: Any, *, source: str = "manual") -> Optional["ProvenanceValue"]:
@@ -78,6 +83,29 @@ def provenance_value(v: Any) -> Any:
     if isinstance(v, dict):
         return v.get("value")
     return v
+
+
+def size_text(v: Any) -> str:
+    """A headcount as a reader should see it: the stated band when the source
+    gave one ("500-999"), otherwise the plain number. Empty when unknown."""
+    stated = v.get("range") if isinstance(v, dict) else getattr(v, "range", None)
+    if isinstance(stated, dict) and stated.get("min") is not None:
+        low, high = stated.get("min"), stated.get("max")
+        if high is None:
+            return f"{int(low):,}+"
+        if high != low:
+            return f"{int(low):,}–{int(high):,}"
+    value = provenance_value(v)
+    return f"{value:,}" if isinstance(value, int) and not isinstance(value, bool) else (str(value) if value else "")
+
+
+def size_cell(v: Any) -> Any:
+    """A headcount for a spreadsheet cell: the band as text when the source gave
+    one, otherwise the number itself (so a column of counts still sorts)."""
+    stated = v.get("range") if isinstance(v, dict) else getattr(v, "range", None)
+    if isinstance(stated, dict) and stated.get("min") is not None:
+        return size_text(v)
+    return provenance_value(v) or ""
 
 
 class Company(BaseModel):

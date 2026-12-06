@@ -12,10 +12,10 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
-from . import db
+from . import db, snapshots, handoff
 from .config import RUNTIME_ROOT, ensure_runtime_dir
 from .db import SupabaseConn
-from .models import Prospect, provenance_value
+from .models import Prospect, provenance_value, size_cell
 
 EXPORT_DIR = ensure_runtime_dir(RUNTIME_ROOT / "exports")
 
@@ -43,6 +43,25 @@ def _rows(conn: SupabaseConn, run_id: str, tiers: Optional[Iterable[str]] = None
     return rows
 
 
+def _handoff_contacts(conn: SupabaseConn, run_id: str, row: dict[str, Any],
+                      qualification: Optional[dict[str, Any]],
+                      by_domain: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
+    """These files are hand-off artifacts: they carry contacts only for a
+    company the company-detail route would also release them for."""
+    people = by_domain.get(row["domain"], [])
+    if not people or snapshots.lineage_missing(row):
+        return []
+    return handoff.release(
+        conn, run_id=run_id, company=db.get_company(conn, row["domain"]), score_row=row,
+        qualification=qualification, contacts=people).contacts
+
+
+def _ready_flags(released: list[dict[str, Any]]) -> dict[str, bool]:
+    """``released`` already passed the readiness rule (``_handoff_contacts``),
+    so the flags follow from it and cannot disagree with the rows written."""
+    return Prospect.compute_outreach_flags(released)
+
+
 def to_csv(conn: SupabaseConn, run_id: str, path: Path | None = None,
            tiers: Optional[Iterable[str]] = None) -> Path:
     EXPORT_DIR.mkdir(parents=True, exist_ok=True)
@@ -58,7 +77,7 @@ def to_csv(conn: SupabaseConn, run_id: str, path: Path | None = None,
             m, d = r["metrics"], r["dimensions"]
             share = m.get("relevant_share")
             qual = qualifications.get(r["domain"])
-            people = contacts_by_domain.get(r["domain"], [])
+            people = _handoff_contacts(conn, run_id, r, qual, contacts_by_domain)
             delivery = m.get("delivery_fit_counts") or {}
             w.writerow({
                 "tier": r["tier"],
@@ -68,7 +87,7 @@ def to_csv(conn: SupabaseConn, run_id: str, path: Path | None = None,
                 "region": r.get("region") or "",
                 # Provenance envelopes are unwrapped to their value for the
                 # spreadsheet; full provenance stays in the JSONL export.
-                "employee_count": provenance_value(r.get("employee_count")) or "",
+                "employee_count": size_cell(r.get("employee_count")),
                 "revenue": provenance_value(r.get("revenue")) or "",
                 "funding": provenance_value(r.get("funding")) or "",
                 "industry": r.get("industry") or "",
@@ -105,7 +124,7 @@ def to_csv(conn: SupabaseConn, run_id: str, path: Path | None = None,
                     f"<{p['email']}> ({p.get('position') or 'unknown role'})".strip()
                     for p in people
                 ),
-                **Prospect.compute_outreach_flags(people),
+                **_ready_flags(people),
                 "job_discovery_method": r.get("job_discovery_method") or "",
                 "job_source": r.get("job_source") or "",
                 "hiring_signal": r.get("hiring_signal") or "",
@@ -125,7 +144,7 @@ def to_jsonl(conn: SupabaseConn, run_id: str, path: Path | None = None,
         for r in rows:
             postings = db.get_validated_postings(conn, r["domain"], run_id=run_id)[:include_reqs]
             qual = qualifications.get(r["domain"])
-            people = contacts_by_domain.get(r["domain"], [])
+            people = _handoff_contacts(conn, run_id, r, qual, contacts_by_domain)
             p = Prospect(
                 domain=r["domain"],
                 name=r.get("name"),
@@ -164,7 +183,7 @@ def to_jsonl(conn: SupabaseConn, run_id: str, path: Path | None = None,
                     "confidence": c.get("confidence"),
                     "verification": c.get("verification"),
                 } for c in people]),
-                **Prospect.compute_outreach_flags(contact_rows),
+                **_ready_flags(contact_rows),
             )
             fh.write(p.model_dump_json() + "\n")
     return path

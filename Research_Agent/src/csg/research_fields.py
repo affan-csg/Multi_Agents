@@ -233,6 +233,21 @@ def schema_lines(fields: tuple[str, ...] | None) -> str:
 
 def question_for(name: str) -> str:
     """The focused question a targeted gap call asks about one field."""
+    if name == "leadership":
+        return (
+            "Who are the current CEO, CTO or CIO, CHRO or Chief People Officer, VP or Head of"
+            " Engineering and Head of Talent Acquisition? Name only people a source states in"
+            " that role, each with its URL and an exact excerpt."
+        )
+    core = {
+        "description": "What does the company do, in one sentence a source states?",
+        "services": "What products or services does the company itself say it offers?",
+        "hiring_service_fit": (
+            "Which functions is the company hiring for, or does it use contractors or"
+            " staffing partners? Answer only from a source that says so."),
+    }
+    if name in core:
+        return core[name] + " Give its URL and an exact excerpt."
     spec = spec_for(name)
     if spec is None:
         return f"Is there a documented value for {name}?"

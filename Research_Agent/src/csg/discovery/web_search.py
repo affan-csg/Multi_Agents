@@ -20,7 +20,7 @@ from .base import DiscoveryProvider, CompanyCandidate
 from .gemini_keys import GeminiKeyPool, is_connection_error
 from ..gemini_queue import GeminiQuotaBlocked, GeminiRetryLater, generate_content
 from ..http import Fetcher
-from ..usage_tracker import track
+from ..usage_tracker import gemini_token_details, track
 
 # Domains we never want to discover (job boards, social media, etc.)
 _BLACKLIST_DOMAINS = {
@@ -184,6 +184,7 @@ class WebSearchProvider(DiscoveryProvider):
                         completion=getattr(meta, "candidates_token_count", None),
                         total=getattr(meta, "total_token_count", None),
                     )
+                    u.token_details = gemini_token_details(meta)
                 return response
 
         def call_with_network_retry(key: str):

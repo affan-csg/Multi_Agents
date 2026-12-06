@@ -43,13 +43,15 @@ from urllib.parse import urljoin, urlparse, urlunparse
 
 import httpx
 
+from ..claim_quality import customer_name_problem
 from ..models import Company, ProvenanceValue
+from ..nav_labels import is_navigation_label
 from .research import (
     _FIELD_CRITERIA, _claim_is_call_to_action, _evidence_key, _has_malformed_text,
     _text_is_malformed, _text_supports_value, _utc_now_iso,
 )
 
-EXTRACTOR_VERSION = "official_site_v2"
+EXTRACTOR_VERSION = "official_site_v3"
 SOURCE_NAME = "official_site_fetch"
 
 USER_AGENT = (
@@ -232,6 +234,7 @@ class SiteFact:
     excerpt: str
     confidence: str = "high"
     method: str = "reported"
+    basis: str = ""  # how the value was established, where a rule must be named
 
 
 @dataclass
@@ -391,6 +394,21 @@ def _lines(html: str) -> list[str]:
         " ".join(unescape(re.sub(r"(?s)<[^>]+>", " ", block)).split())
         for block in re.findall(r"(?is)<(?:h[1-6]|p|li|div|span|td|address)\b[^>]*>.*?</(?:h[1-6]|p|li|div|span|td|address)>", _strip_noncontent(html))
     ]
+
+
+_CHROME = re.compile(r"(?is)<(nav|footer|aside)\b[^>]*>.*?</\1>")
+_HEADER = re.compile(r"(?is)<header\b[^>]*>.*?</header>")
+_MENU = re.compile(r"(?is)<(ul|div)\b[^>]*(?:class|id|role)=[\"'][^\"']*(?:\bnav\b|navbar|navigation|\bmenu\b|megamenu|breadcrumb|cookie)[^\"']*[\"'][^>]*>.*?</\1>")
+_HEADER_LINKS = 3
+
+
+def _content_lines(html: str) -> list[str]:
+    """Lines of the page body: menus, footers, sidebars and link-heavy headers
+    list pages, not what the company offers or who works there."""
+    body = _CHROME.sub(" ", html or "")
+    body = _HEADER.sub(lambda m: " " if m.group(0).lower().count("<a ") >= _HEADER_LINKS else m.group(0), body)
+    body = _MENU.sub(" ", body)
+    return _lines(body)
 
 
 def _meta_content(html: str, name: str) -> str:
@@ -959,7 +977,7 @@ def _people_from_lines(pages: list[FetchedPage], company: Company) -> list[SiteF
     for page in pages:
         if not _is_leadership_line_source(page):
             continue
-        lines = [line for line in _lines(page.body) if line]
+        lines = [line for line in _content_lines(page.body) if line]
         for index, line in enumerate(lines):
             if (
                 not _is_person_name(line) or line.casefold() in seen
@@ -993,7 +1011,7 @@ def _extract_services(pages: list[FetchedPage]) -> Optional[SiteFact]:
             for segment in urlparse(page.url).path.split("/") if segment
         ):
             continue
-        lines = [line for line in _lines(page.body) if 2 <= len(line) <= 120]
+        lines = [line for line in _content_lines(page.body) if 2 <= len(line) <= 120]
         for index, line in enumerate(lines):
             if not _HEADING_SERVICES.match(line):
                 continue
@@ -1005,6 +1023,7 @@ def _extract_services(pages: list[FetchedPage]) -> Optional[SiteFact]:
                     3 <= len(candidate) <= 90
                     and not _ROLE_RE.search(candidate)
                     and not _is_nav_or_cta(candidate)
+                    and not is_navigation_label(candidate)
                     and not _text_is_malformed(candidate)
                 ):
                     items.append(candidate)
@@ -1057,7 +1076,7 @@ def extract_facts(company: Company, domain: str, pages: list[FetchedPage]) -> li
     for extra in (
         _extract_organization(pages),
         _extract_products(pages),
-        _extract_customers(pages),
+        _extract_customers(pages, company.name or ""),
         _extract_profile_links(home, domain),
     ):
         facts.extend(extra)
@@ -1128,6 +1147,20 @@ async def profile_official_site(
     }
     try:
         home, robots_status, attempts, robots_rules = await _resolve_site(fetcher, domain)
+        crawl_domain = domain
+        if home is None:
+            # The company's own domain may redirect to the brand it now uses.
+            # That is the same company's site, but only when the redirect was
+            # proven (aliases.resolve_identity) rather than assumed.
+            from ..aliases import resolve_identity, stored_aliases
+            await resolve_identity(company, fetcher)
+            for alias in stored_aliases(company):
+                home, robots_status, more, robots_rules = await _resolve_site(fetcher, alias)
+                attempts = [*attempts, *more]
+                if home is not None:
+                    crawl_domain = alias
+                    metadata["alias"] = alias
+                    break
         blocked = bool(attempts) and all(
             attempt.get("status") == "blocked_by_robots" for attempt in attempts
         )
@@ -1143,15 +1176,15 @@ async def profile_official_site(
 
         base_url = home.url
         metadata["base_url"] = base_url
-        links = _pick_links(home.body, base_url, domain)
+        links = _pick_links(home.body, base_url, crawl_domain)
         pages: list[FetchedPage] = [home]
         metadata["pages"].append({"url": home.url, "status": home.status, "kind": "home"})
-        sitemap_urls = await _sitemap_urls(fetcher, base_url, domain)
+        sitemap_urls = await _sitemap_urls(fetcher, base_url, crawl_domain)
         metadata["sitemap_url_count"] = len(sitemap_urls)
 
         crawl_started = time.monotonic()
         fetched_paths: set[str] = {urlparse(home.url).path or "/"}
-        for kind, url in _prioritized_pages(home, links, sitemap_urls, domain):
+        for kind, url in _prioritized_pages(home, links, sitemap_urls, crawl_domain):
             if len(pages) >= MAX_PAGES:
                 break
             if time.monotonic() - crawl_started > MAX_RESPONSE_SECONDS:
@@ -1166,7 +1199,7 @@ async def profile_official_site(
                     "url": url, "status": "blocked_by_robots", "kind": kind,
                 })
                 continue
-            page = await fetcher.fetch(url, domain=domain)
+            page = await fetcher.fetch(url, domain=crawl_domain)
             metadata["pages"].append({
                 "url": url, "status": page.status or page.error or "error", "kind": kind,
                 "truncated": page.truncated,
@@ -1175,8 +1208,8 @@ async def profile_official_site(
             if page.status == 200 and page.body and not _challenged(page):
                 pages.append(page)
 
-        facts = _dedupe_facts(extract_facts(company, domain, pages))
-        careers = _extract_careers(pages, domain)
+        facts = _dedupe_facts(extract_facts(company, crawl_domain, pages))
+        careers = _extract_careers(pages, crawl_domain)
         if careers.get("careers_url") and not company.careers_url:
             # A first-party careers URL discovered on the official site is
             # operational provenance for the ATS/jobs stage, not a researched
@@ -1245,6 +1278,14 @@ def _apply_facts(company: Company, facts: list[SiteFact], *, retrieved_at: str) 
             continue
         if _outcome_is_accepted(company, fact.field) or _value_present(company, fact.field):
             continue
+        rejected = company.research_outcomes.get(fact.field)
+        if isinstance(rejected, dict) and rejected.get("status") == "found_but_rejected":
+            # Grounding validation rejected this field. What the site says is
+            # shown to a reviewer; it never turns the rejection into a fact.
+            company.research_outcomes[fact.field] = {**rejected, "site_candidate": {
+                "value": fact.value, "source_url": fact.url, "excerpt": fact.excerpt[:400],
+                "verification": SOURCE_NAME, "checked_at": retrieved_at}}
+            continue
         claim = {fact.field: fact.value}
         evidence_key = _evidence_key(fact.field, criterion, claim, fact.url, fact.excerpt)
         if not any(
@@ -1264,6 +1305,7 @@ def _apply_facts(company: Company, facts: list[SiteFact], *, retrieved_at: str) 
                 "source_tier": 1,
                 "verification_method": SOURCE_NAME,
                 "retrieved_at": retrieved_at,
+                **({"extraction": fact.basis} if fact.basis else {}),
             })
         acceptance = {
             "status": "accepted_and_mapped",
@@ -1285,8 +1327,6 @@ def _apply_facts(company: Company, facts: list[SiteFact], *, retrieved_at: str) 
             if evidence_key not in keys:
                 keys.append(evidence_key)
             acceptance["evidence_keys"] = keys
-            if previous.get("status") == "found_but_rejected" and previous.get("reason"):
-                acceptance["previous_rejection"] = previous["reason"]
         company.research_outcomes[fact.field] = acceptance
         if fact.field == "official_website" and not company.website:
             company.website = ProvenanceValue(
@@ -1637,38 +1677,65 @@ def _extract_products(pages: list[FetchedPage]) -> list[SiteFact]:
     return [fact] if fact else []
 
 
-def _extract_customers(pages: list[FetchedPage]) -> list[SiteFact]:
-    """Customer/logo names stated under a customers heading on the site."""
+_CASE_STUDY_PATH = re.compile(
+    r"/(?:customers?|customer-stor(?:y|ies)|case-stud(?:y|ies)|success-stor(?:y|ies))/([a-z0-9][a-z0-9-]*)/?$", re.I)
+_LOGO_WORD = re.compile(r"\s*[-_|:]*\s*\b(?:logo|logotype|wordmark|icon)\b.*$", re.I | re.S)
+_LINK_TARGET = re.compile(r"""(?is)<a\b[^>]*?\bhref\s*=\s*["']([^"'#?]+)""")
+_IMAGE_CAPTION = re.compile(r"""(?is)<img\b[^>]*?\balt\s*=\s*(["'])(.*?)\1""")
+# Evidence made by the rule below. Stored customer lists without it were read
+# as any short line under a heading and are not treated as verified.
+CUSTOMER_BASIS = "case_study_link_and_image"
+
+
+def _squash(text: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", text.lower())
+
+
+def _named_by_case_study(name: str, slug: str) -> bool:
+    """The slug is the name, or the name followed by a topic."""
+    wanted, words = _squash(name), slug.lower().split("-")
+    return len(wanted) >= 3 and any(wanted == "".join(words[:n]) for n in range(1, len(words) + 1))
+
+
+def _extract_customers(pages: list[FetchedPage], company_name: str = "") -> list[SiteFact]:
+    """Organisations the site itself presents as customers.
+
+    Two independent signals on one page are required: an image naming the
+    organisation (its logo or photograph caption) and a link to that
+    organisation's own case study. Text under a "Customers" heading is not
+    enough: headings, slogans, figures and quoted people read the same way.
+    """
     for page in pages:
         if _page_kind(page.url) not in {"customers", "case_studies", "about", "home", None}:
             continue
-        lines = [line for line in _lines(page.body) if 1 <= len(line) <= 80]
-        for index, line in enumerate(lines):
-            if not re.match(r"(?i)^(our\s+)?(customers|clients|trusted by|who we serve)\b", line):
+        body = _CHROME.sub(" ", page.body or "")
+        links: dict[str, str] = {}
+        for match in _LINK_TARGET.finditer(body):
+            href = unescape(match.group(1)).strip()
+            found = _CASE_STUDY_PATH.search(urlparse(urljoin(page.url, href)).path)
+            if found:
+                links.setdefault(found.group(1).lower(), href)
+        if not links:
+            continue
+        names: list[str] = []
+        proof: list[str] = []
+        for match in _IMAGE_CAPTION.finditer(body):
+            if len(names) >= 8:
+                break
+            alt = " ".join(unescape(match.group(2)).split())
+            name = _LOGO_WORD.sub("", alt).strip(" .,;:-|")
+            if customer_name_problem(name, company_name) or _squash(name) in [_squash(n) for n in names]:
                 continue
-            names: list[str] = []
-            for candidate in lines[index + 1:index + 25]:
-                if len(names) >= 6:
-                    break
-                if re.match(r"(?i)^(our\s+)?(customers|clients|trusted by)\b", candidate):
-                    break
-                cleaned = candidate.strip(" .,;:—-")
-                if (
-                    2 <= len(cleaned) <= 45
-                    and len(cleaned.split()) <= 4
-                    and not _is_nav_or_cta(cleaned)
-                    and not _ROLE_RE.search(cleaned)
-                    and not re.search(r"(?i)\b(learn more|read more|case study|all customers)\b", cleaned)
-                ):
-                    names.append(cleaned)
-            if len(names) < 2:
-                continue
-            excerpt = "\n".join([line, *lines[index + 1:index + 25]])[:1200]
-            if not all(_source_states(excerpt, name) for name in names):
-                continue
-            fact = _fact("customers", names, page.url, excerpt, structured=True)
-            if fact:
-                return [fact]
+            slug = next((s for s in links if _named_by_case_study(name, s)), None)
+            if slug:
+                names.append(name)
+                proof.append(f'{name}: image captioned "{alt}", case study {links[slug]}')
+        if not names:
+            continue
+        fact = _fact("customers", names, page.url, "\n".join(proof)[:1200], structured=True,
+                     basis=CUSTOMER_BASIS)
+        if fact:
+            return [fact]
     return []
 
 

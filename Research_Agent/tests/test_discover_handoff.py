@@ -60,7 +60,7 @@ def _score_row(domain: str, tier: str, score: float, disqualified: bool = False)
     return {"domain": domain, "tier": tier, "score": score, "disqualified": disqualified}
 
 
-def test_auto_qualify_selects_only_tier_ab_within_the_cap(monkeypatch):
+def test_auto_qualify_selects_only_tier_ab_within_the_cap(monkeypatch, gate_open):
     """Only Tier A/B (and never a disqualified company) is ever selected,
     regardless of tier interleaving in the ranked list."""
     rows = [
@@ -97,7 +97,7 @@ def test_auto_qualify_selects_only_tier_ab_within_the_cap(monkeypatch):
     assert stats.auto_qualify_skipped_tier == 0  # nothing is "skipped for tier" any more -- off-tier rows are never in the candidate pool to begin with
 
 
-def test_auto_qualify_top_n_ranks_within_tier_ab_not_across_all_tiers(monkeypatch):
+def test_auto_qualify_top_n_ranks_within_tier_ab_not_across_all_tiers(monkeypatch, gate_open):
     """Regression for the bug reported against the Dashboard: with a cap of
     2 and 3 Tier A/B companies but a higher-scoring Tier D company sitting
     ahead of them in the raw (all-tier) ranking, the OLD behavior sliced the
@@ -138,7 +138,7 @@ def test_auto_qualify_top_n_ranks_within_tier_ab_not_across_all_tiers(monkeypatc
     assert stats.auto_qualify_top_n == 2
 
 
-def test_auto_qualify_cap_limits_how_many_tier_ab_are_covered(monkeypatch):
+def test_auto_qualify_cap_limits_how_many_tier_ab_are_covered(monkeypatch, gate_open):
     """The configured cap (icp.yaml outreach.auto_qualify_top_n) bounds how
     many Tier A/B companies get qualified+contacted -- not every Tier A/B
     company in an arbitrarily large run, to protect Hunter.io's free-tier

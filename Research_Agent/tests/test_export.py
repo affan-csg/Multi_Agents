@@ -7,12 +7,16 @@ schema but never made it through the read/write path to the actual output.
 from __future__ import annotations
 
 import json
-from datetime import datetime
+from datetime import datetime, timezone
 
 import pytest
 
 from csg import db, export
 from csg.models import JobPosting
+
+# A reading of the employer's board made just now.
+READ_NOW = {"listing_fetched_at": datetime.now(timezone.utc).isoformat(),
+            "board_identity": "linked_from_company_site"}
 
 SCORE_ROW = {
     "domain": "acme.com", "run_id": "t1", "score": 71.5, "tier": "A",
@@ -55,7 +59,7 @@ def stub(monkeypatch):
         posted_at=datetime(2026, 11, 1), description="",
         practice_area="ai_ml", delivery_fit="LATAM",
         raw={"_csg_validation": {"ownership": "verified", "current": "verified",
-                      "active_source": "live_ats_board", "run_id": "t1"}})])
+                      "active_source": "live_ats_board", **READ_NOW, "run_id": "t1"}})])
     return _StubConn()
 
 
@@ -120,7 +124,7 @@ def test_csv_outreach_ready_false_with_no_contacts(stub, tmp_path):
     assert row["has_linkedin_contact"] == "False"
 
 
-def test_csv_outreach_ready_true_with_email_only_contact(stub, tmp_path, monkeypatch):
+def test_csv_outreach_ready_true_with_email_only_contact(stub, tmp_path, monkeypatch, handoff_ready):
     """The actual rule: email alone is enough, LinkedIn is not required."""
     monkeypatch.setattr(db, "contacts_by_domain", lambda c, d: {
         "acme.com": [{"email": "jane@acme.com", "linkedin_url": None}],
@@ -130,7 +134,7 @@ def test_csv_outreach_ready_true_with_email_only_contact(stub, tmp_path, monkeyp
     assert row["has_linkedin_contact"] == "False"
 
 
-def test_csv_has_linkedin_contact_true_when_present(stub, tmp_path, monkeypatch):
+def test_csv_has_linkedin_contact_true_when_present(stub, tmp_path, monkeypatch, handoff_ready):
     monkeypatch.setattr(db, "contacts_by_domain", lambda c, d: {
         "acme.com": [{"email": "jane@acme.com", "linkedin_url": "https://linkedin.com/in/jane"}],
     })
@@ -146,7 +150,7 @@ def test_jsonl_outreach_ready_false_with_no_contacts(stub, tmp_path):
     assert p["has_linkedin_contact"] is False
 
 
-def test_jsonl_outreach_ready_true_with_email_only_contact(stub, tmp_path, monkeypatch):
+def test_jsonl_outreach_ready_true_with_email_only_contact(stub, tmp_path, monkeypatch, handoff_ready):
     monkeypatch.setattr(db, "contacts_by_domain", lambda c, d: {
         "acme.com": [{"email": "jane@acme.com", "linkedin_url": None}],
     })

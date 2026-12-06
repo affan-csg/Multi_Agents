@@ -588,11 +588,13 @@ def test_profiler_outcome_merge_keeps_metadata(enable_official_site_profile):
     _profile(company, _site_pages())
 
     outcome = company.research_outcomes["description"]
-    assert outcome["status"] == "accepted_and_mapped"
-    assert "old-key" in outcome["evidence_keys"]
-    assert outcome["source_tier"] == 3
-    assert outcome["discovery_hint"] == "hint"
-    assert outcome["previous_rejection"] == "old rejection"
+    # A grounding rejection stands. The site's wording is only a candidate.
+    assert outcome["status"] == "found_but_rejected" and outcome["reason"] == "old rejection"
+    assert outcome["evidence_keys"] == ["old-key"]
+    assert outcome["source_tier"] == 3 and outcome["discovery_hint"] == "hint"
+    assert outcome["site_candidate"]["value"] and outcome["site_candidate"]["source_url"].startswith("https://")
+    assert not (company.description or "")
+    assert not [e for e in company.research_evidence if e.get("field") == "description"]
 
 
 def test_enrich_all_preserves_operational_failure_after_profiler_success(

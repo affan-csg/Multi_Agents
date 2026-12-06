@@ -16,6 +16,7 @@ def posting(*, age_days: int | None = 1, raw: dict | None = None) -> JobPosting:
         posted_at=published,
         raw={"_csg_validation": {
             "ownership": "verified", "current": "verified", "active_source": "live_ats_board",
+            "retrieved_at": NOW.isoformat(),
         }, **(raw or {})},
     )
 

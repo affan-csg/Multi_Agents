@@ -23,6 +23,8 @@ from csg.discovery import research, site_profile
 from csg.discovery.base import CompanyCandidate
 from csg.models import Company, ProvenanceValue
 
+pytestmark = pytest.mark.usefixtures("lineage_ok")
+
 
 DOMAINS = [
     "complete.example",
@@ -350,6 +352,10 @@ def test_full_research_campaign_persists_and_serves_complete_company_records(mon
         "https://conflict.example/careers": (200, "<p>No roles are listed here.</p>"),
         "https://siteonly.example/careers": (200, "<p>Careers page without structured roles.</p>"),
         "https://flaky.example/careers": (500, "temporary server error"),
+        **{f"https://{host}.example/careers/{slug}": (
+            200, f'<h1>{slug.replace("-", " ").title()}</h1><a href="#apply">Apply Now</a>')
+           for host, slug in (("complete", "senior-data-engineer"), ("complete", "platform-engineer"),
+                              ("complete", "product-manager"), ("retry", "data-engineer"))},
     }
     fetcher = FakeFetcher(gets=pages, jsons=jobs)
 
@@ -438,7 +444,22 @@ def test_full_research_campaign_persists_and_serves_complete_company_records(mon
     assert "official_website" not in complete["company"]["research_outcomes"]["_summary"]["review_fields"]
     assert complete["postings"] and all(p["url"] for p in complete["postings"])
     assert complete["qualification"]["pain_summary"].startswith("Validated evidence")
-    assert complete["contacts"][0]["email"] == "talent@complete.example"
+    # Qualified and with a contact, but its evidence does not pass the readiness
+    # gate: the address stays out of the hand-off and is shown for review only.
+    # complete.example cites its own site for every fact. Under the one-source
+    # policy a grounded statement from the company's own page is supported, so
+    # it now passes the evidence gate and its contact is released.
+    assert complete["outreach_ready"] is True and complete["contacts"]
+    # A company whose research is mostly missing is still held and its address
+    # stays out of the hand-off (the weak-evidence reason has its own tests in
+    # test_handoff_gate.py).
+    held = api.company_detail("e2e-run", "flaky.example")
+    assert held["outreach_ready"] is False and held["contacts"] == []
+    assert held["handoff_blocked"]["contacts_withheld"] == 1
+    assert "research_coverage_low" in held["handoff_blocked"]["reasons"]
+    assert "talent@flaky.example" not in json.dumps(held, default=str)
+    review = api.company_review_contacts("e2e-run", "complete.example")
+    assert [c["email"] for c in review["review_contacts"]] == ["talent@complete.example"]
     assert complete["company"]["research_evidence"]
     assert any(e["field"] == "employee_range" for e in complete["company"]["research_evidence"])
 

@@ -20,12 +20,14 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
+from fastapi.encoders import jsonable_encoder
 from fastapi import FastAPI, Header, HTTPException, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, model_validator
 
-from . import contacts as contacts_mod, db, dedupe as dedupe_mod, discover as discover_mod, qualify as qualify_mod
+from . import contacts as contacts_mod, db, dedupe as dedupe_mod, discover as discover_mod, qualify as qualify_mod, handoff
 from . import rescore as rescore_mod
+from . import snapshots
 from . import export_excel, export_pdf
 from .ats import normalize_domain
 from .config import load_config, update_icp_basics
@@ -301,6 +303,8 @@ class RescoreRequest(BaseModel):
     # failed) instead of minting a new one and duplicating the score row.
     run_id: Optional[str] = None
     qualify: bool = False
+    # The research run to take postings from; the newest one when omitted.
+    research_run_id: Optional[str] = None
 
 
 class ContactsRequest(BaseModel):
@@ -381,13 +385,14 @@ def _run_discover_job(job: Job, req: DiscoverRequest) -> None:
             ):
                 _ensure_durable_job_owned(job, worker_id, conn)
 
-        stats = asyncio.run(discover_mod.run_discovery(
-            cfg, region=req.region, limit=req.limit, conn=conn, run_id=job.run_id,
-            label=req.label, use_cache=req.use_cache, on_progress=progress,
-            auto_qualify_top=req.auto_qualify_top,
-            checkpoint_load=load_checkpoint, checkpoint_save=save_checkpoint,
-            ensure_owned=lambda: _ensure_durable_job_owned(job, worker_id, conn),
-        ))
+        with snapshots.job_scope(job.job_id):
+            stats = asyncio.run(discover_mod.run_discovery(
+                cfg, region=req.region, limit=req.limit, conn=conn, run_id=job.run_id,
+                label=req.label, use_cache=req.use_cache, on_progress=progress,
+                auto_qualify_top=req.auto_qualify_top,
+                checkpoint_load=load_checkpoint, checkpoint_save=save_checkpoint,
+                ensure_owned=lambda: _ensure_durable_job_owned(job, worker_id, conn),
+            ))
         job.publish(worker_id, run_id=stats.run_id, status="done", result=stats.as_dict())
     except asyncio.CancelledError:
         if not job.ownership_lost.is_set():
@@ -435,11 +440,12 @@ def _run_resume_job(job: Job, run_id: str, domains: list[str]) -> None:
             ):
                 _ensure_durable_job_owned(job, worker_id, conn)
 
-        stats = asyncio.run(discover_mod.resume_stalled(
-            cfg, run_id, domains, conn=conn, on_progress=progress,
-            checkpoint_load=load_checkpoint, checkpoint_save=save_checkpoint,
-            ensure_owned=lambda: _ensure_durable_job_owned(job, worker_id, conn),
-        ))
+        with snapshots.job_scope(job.job_id):
+            stats = asyncio.run(discover_mod.resume_stalled(
+                cfg, run_id, domains, conn=conn, on_progress=progress,
+                checkpoint_load=load_checkpoint, checkpoint_save=save_checkpoint,
+                ensure_owned=lambda: _ensure_durable_job_owned(job, worker_id, conn),
+            ))
         job.publish(worker_id, run_id=stats.run_id, status="done", result=stats.as_dict())
     except asyncio.CancelledError:
         if not job.ownership_lost.is_set():
@@ -1217,7 +1223,17 @@ def company_detail(run_id: str, domain: str) -> dict[str, Any]:
         postings = db.get_validated_postings(conn, domain, run_id=effective_run_id)
         qual = db.get_qualification(conn, domain, effective_run_id) if effective_run_id else None
         qual_attempt = db.get_qualification_attempt(conn, domain, effective_run_id) if effective_run_id else None
-        people = db.get_contacts(conn, domain)
+        stored_contacts = db.get_contacts(conn, domain)
+        # Outreach imports through this route, so it carries contacts only for
+        # a company that is ready. Held contacts stay stored, and a person can
+        # see them through the review route below.
+        released = handoff.release(
+            conn, run_id=effective_run_id, company=company,
+            score_row=scores[0] if scores else None, qualification=qual, contacts=stored_contacts,
+            lineage_row=(db.latest_score_for_domain(conn, domain)
+                         if stored_contacts and not scores else None))
+        people = released.contacts
+        flags = Prospect.compute_outreach_flags(people)
         research_assessment = db.latest_research_assessment(conn, domain)
         company_payload = company.model_dump()
         company_payload["research_outcomes"] = present_stored_enrichment_summary(
@@ -1226,7 +1242,7 @@ def company_detail(run_id: str, domain: str) -> dict[str, Any]:
         # The dossier is assembled from the same stored research the payload
         # already carries; the detail response only needs its compact summary.
         dossier = build_dossier(company, postings=postings)
-        return {
+        payload = {
             "company": company_payload,
             "research_dossier": dossier_summary(dossier),
             "score": scores[0] if scores else None,
@@ -1244,7 +1260,37 @@ def company_detail(run_id: str, domain: str) -> dict[str, Any]:
             # Single source of truth with the JSONL export (see
             # export.to_jsonl / Prospect.compute_outreach_flags): email is
             # required for outreach readiness, LinkedIn is a bonus signal.
-            **Prospect.compute_outreach_flags(people),
+            **flags,
+            "handoff": released.decision.payload(),
+            **({"handoff_blocked": released.blocked} if released.blocked else {}),
+        }
+        if released.decision.ready:
+            return payload
+        # A held company's addresses must not travel in any other part either.
+        addresses = [c.get("email") for c in stored_contacts]
+        if research_assessment:
+            addresses += [p.hunter_email for p in research_assessment.decision_makers]
+        return handoff.redact_addresses(jsonable_encoder(payload), addresses)
+    finally:
+        conn.close()
+
+
+@app.get("/runs/{run_id}/companies/{domain}/review-contacts")
+def company_review_contacts(run_id: str, domain: str) -> dict[str, Any]:
+    """Stored contacts for a person to review in the Dashboard, held or not.
+
+    This is not a hand-off route: Outreach does not call it, and listing a
+    contact here says nothing about whether it may be emailed -- see
+    ``outreach_eligible``.
+    """
+    detail = company_detail(run_id, domain)
+    conn = db.connect()
+    try:
+        return {
+            "domain": domain, "review_only": True,
+            "outreach_eligible": bool(detail["outreach_ready"]),
+            "reasons": detail["handoff"]["reasons"],
+            "review_contacts": db.get_contacts(conn, domain),
         }
     finally:
         conn.close()
@@ -1326,11 +1372,16 @@ def rescore_company_route(domain: str, req: Optional[RescoreRequest] = None) -> 
         try:
             result = asyncio.run(rescore_mod.rescore_domain(
                 conn, cfg, domain, run_id=req.run_id, qualify=req.qualify,
+                **({"research_run_id": req.research_run_id} if req.research_run_id else {}),
             ))
         except qualify_mod.QualificationError as exc:
             raise HTTPException(400, str(exc))
         if result["outcome"] == "missing_company":
             raise HTTPException(404, f"{domain} not found")
+        if result["outcome"] in ("invalid_run_id", "unknown_research_run"):
+            raise HTTPException(400, result["error"])
+        if result["outcome"] in ("postings_need_rescan", "postings_unassociated"):
+            raise HTTPException(409, result["error"])
         return result
     finally:
         conn.close()
@@ -1809,7 +1860,9 @@ def start_qualify(run_id: str, req: QualifyRequest, idempotency_key: Optional[st
     try:
         pending = qualify_mod.pending_rows(conn, run_id, req.tiers, force=req.force, domains=req.domains)
         if not pending:
-            return {"job_id": None, "message": "nothing to qualify"}
+            blocked = qualify_mod.blocked_domains(conn, run_id, req.tiers, req.domains)
+            return {"job_id": None, "message": "nothing to qualify",
+                    **({"blocked_lineage_missing": blocked} if blocked else {})}
         provider = qualify_mod.backend_name()
     except qualify_mod.QualificationError as exc:
         raise HTTPException(400, str(exc))

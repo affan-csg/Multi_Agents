@@ -31,6 +31,7 @@ from typing import Any, Optional
 
 from .config import Config
 from .models import Company, JobPosting, ScoreReason, ScoreResult, provenance_value
+from .text_signals import role_text
 
 MAX_RESCALE = 1.35
 RECENT_WINDOW_DAYS = 30
@@ -409,7 +410,7 @@ def _buying_signals(cfg: Config, company: Company, postings: list[JobPosting],
     g_pts = s.get("growth_signal_points")
     if g_pts is not None:
         hits = cfg.growth_signal_hits(f"{company.description or ''} " +
-                                       " ".join(p.description for p in postings))
+                                       " ".join(role_text(p.description) for p in postings))
         d.add(float(g_pts) if hits else 0.0, float(g_pts),
               f"growth language detected ({hits} hit{'s' if hits != 1 else ''}): "
               "funding/expansion/new-office signals" if hits else "no growth language detected")
@@ -471,11 +472,12 @@ def _csg_delivery_fit(cfg: Config, postings: list[JobPosting], m: dict[str, Any]
 def _posting_context(posting: JobPosting) -> str:
     """Extra text a practice-area classification may use beyond the title.
 
-    A vague title ("Member of Technical Staff") only classifies from the
-    department/description, so scoring and pipeline must look at the same
-    text or they disagree about which reqs are relevant.
+    Only the department. A description mentions security, marketing or AI for
+    all sorts of reasons, so it never assigns a practice area. Scoring and
+    pipeline must pass the same text or they disagree about which reqs are
+    relevant.
     """
-    return f"{posting.department or ''} {posting.description or ''}"
+    return posting.department or ""
 
 def compute_metrics(cfg: Config, postings: list[JobPosting], now: datetime) -> dict[str, Any]:
     ages = [a for a in (p.age_days(now) for p in postings) if a is not None]
@@ -508,9 +510,9 @@ def compute_metrics(cfg: Config, postings: list[JobPosting], now: datetime) -> d
         "median_age_days": None,
         "stale_share": None,
         "stale_count": 0,
-        "urgency_hits": sum(1 for p in postings if cfg.has_urgency(f"{p.title} {p.description}")),
-        "contract_hits": sum(1 for p in postings
-                             if cfg.has_contract_language(f"{p.title} {p.employment_type or ''} {p.description}")),
+        "urgency_hits": sum(1 for p in postings if cfg.has_urgency(f"{p.title} {role_text(p.description)}")),
+        "contract_hits": sum(1 for p in postings if cfg.has_contract_language(
+            f"{p.title} {p.employment_type or ''} {role_text(p.description)}")),
         "distinct_locations": len(locations),
         "states": _states(postings),
         "recent_30d": sum(1 for a in ages if a <= RECENT_WINDOW_DAYS),

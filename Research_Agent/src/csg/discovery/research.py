@@ -34,8 +34,11 @@ from ..gemini_queue import (
 from ..models import Company, ProvenanceValue
 from ..normalization import normalize_company_type
 from ..diagnostics import log_event
-from ..usage_tracker import track
-from .. import reconciliation
+from ..usage_tracker import gemini_token_details, track
+from .. import headcount, source_authority
+from ..aliases import resolve_identity, stored_aliases
+from . import reply_journal
+from .. import claim_quality, evidence_strength, reconciliation
 from .. import research_fields
 
 _GEMINI_MODEL = "gemini-3.8-flash"
@@ -209,7 +212,7 @@ _FALLBACK_QUERIES = (
 # Bumped whenever the field-outcome model changes meaning. A stored summary
 # carries this value so a later run can tell "researched under the current
 # request model and still has gaps" apart from "finished under an older one".
-ENRICH_REQUEST_VERSION = "2026-11-field-outcomes-v3"
+ENRICH_REQUEST_VERSION = "2026-12-role-targeted-v4"
 
 # A rejected claim on these fields is recorded on the field and still counts as
 # a gap, but it does not demote the whole company to needs_review: a leadership
@@ -234,6 +237,7 @@ _REJECTION_REASON_CODES = (
     ("supporting excerpt not found", "claim_not_in_excerpt"),
     ("malformed or replacement characters", "malformed_text"),
     ("call to action", "call_to_action"),
+    ("not a meaningful hiring fit", "not_meaningful_hiring_fit"),
     ("financial", "financial_concept_mismatch"),
     ("conflicting claims", "conflicting_claims"),
     ("criterion does not match", "criterion_mismatch"),
@@ -458,22 +462,22 @@ def _url_host(url: str) -> Optional[str]:
 # regulators), tier 3 is established business press and company databases, and
 # tier 4 is everything else (blogs, forums, social posts, aggregator scrapes).
 # Tiers never upgrade a model's stated confidence; they only cap it.
+#
+# A publication is tier 3 when it has an editorial staff that reports and edits
+# what it prints and answers for it with corrections. Sites whose company pages
+# are generated, scraped, self-submitted or estimated do not meet that test.
+# (Some company databases and review sites listed below predate it; their rank
+# is unchanged and still to be decided.) On an established publisher's site,
+# paid, partner, contributor-council and opinion sections are not its reporting
+# and stay tier 4.
 SOURCE_TIER_OFFICIAL = 1
 SOURCE_TIER_FIRST_PARTY = 2
 SOURCE_TIER_ESTABLISHED = 3
 SOURCE_TIER_UNCLASSIFIED = 4
 
-_FIRST_PARTY_SOURCE_HOSTS = (
-    "prnewswire.com", "businesswire.com", "globenewswire.com", "accesswire.com",
-    "newsfilecorp.com", "einpresswire.com", "sec.gov", "sedar.com",
-)
-_ESTABLISHED_SOURCE_HOSTS = (
-    "linkedin.com", "crunchbase.com", "pitchbook.com", "cbinsights.com",
-    "bloomberg.com", "reuters.com", "ft.com", "wsj.com", "cnbc.com",
-    "forbes.com", "businessinsider.com", "techcrunch.com", "axios.com",
-    "g2.com", "capterra.com", "gartner.com", "wikipedia.org", "owler.com",
-    "zoominfo.com", "glassdoor.com", "builtin.com",
-)
+_FIRST_PARTY_SOURCE_HOSTS = source_authority.FIRST_PARTY_HOSTS
+_ESTABLISHED_SOURCE_HOSTS = source_authority.ESTABLISHED_HOSTS
+_NOT_REPORTING_SEGMENTS = source_authority.NOT_REPORTING_SEGMENTS
 _CONFIDENCE_ORDER = ("low", "medium", "high")
 _SOURCE_TIER_CONFIDENCE_CAP = {
     SOURCE_TIER_OFFICIAL: "high",
@@ -517,7 +521,8 @@ def _source_quality_tier(
     if any(host == name or host.endswith(f".{name}") for name in _FIRST_PARTY_SOURCE_HOSTS):
         return SOURCE_TIER_FIRST_PARTY
     if any(host == name or host.endswith(f".{name}") for name in _ESTABLISHED_SOURCE_HOSTS):
-        return SOURCE_TIER_ESTABLISHED
+        segments = {s.lower() for s in httpx.URL(url).path.split("/") if s}
+        return SOURCE_TIER_UNCLASSIFIED if segments & _NOT_REPORTING_SEGMENTS else SOURCE_TIER_ESTABLISHED
     return SOURCE_TIER_UNCLASSIFIED
 
 
@@ -793,6 +798,27 @@ def enrichment_completeness(company: Company) -> dict[str, Any]:
             depth_missing[depth_spec.name] = (
                 depth_outcome.get("reason") or "not researched"
             )
+    # "Verified" covers very different evidence. Say which fields rest on
+    # authoritative or confirmed sources and which on weak ones.
+    company_data = company.model_dump(mode="json")
+    strength = {field: evidence_strength.accepted_field_strength(company_data, field)
+                for field in (*verified, *carried)}
+    strong = sorted(f for f, s in strength.items() if s in evidence_strength.SUPPORTED_CLASSES)
+    parent = company.research_outcomes.get("parent_company")
+    ownership_flag = None
+    if isinstance(parent, dict) and parent.get("status") in ("accepted_and_mapped", "carried_forward"):
+        parent_strength = strength.get("parent_company", "weak")
+        verified_parent = parent_strength in evidence_strength.SUPPORTED_CLASSES
+        ownership_flag = {
+            "parent_company": evidence_strength.parent_values(company_data),
+            "evidence_class": parent_strength,
+            "verified": verified_parent,
+            "review_reason": (
+                "the company has a parent or acquirer; confirm it is still the right outreach target"
+                if verified_parent else
+                "a parent or acquirer is reported on weak evidence; check it before relying on it "
+                "or contacting the company"),
+        }
     accepted = bool(verified) or bool(carried)
     if review:
         status = "needs_review"
@@ -817,9 +843,15 @@ def enrichment_completeness(company: Company) -> dict[str, Any]:
         "verified_fields": verified,
         "carried_fields": carried,
         "hint_fields": hints,
+        "evidence_strength": strength,
+        "strong_fields": strong,
+        "weak_fields": sorted(set(strength) - set(strong)),
+        "ownership_flag": ownership_flag,
         "counts": {
             "verified": len(verified),
             "carried_forward": len(carried),
+            "strong_evidence": len(strong),
+            "weak_evidence": len(strength) - len(strong),
             "discovery_hints": len(hints),
             "searched_but_not_found": len(missing) - len(hints) - len(review),
             "found_but_rejected": len(review),
@@ -840,6 +872,16 @@ def enrichment_completeness(company: Company) -> dict[str, Any]:
             "not_applicable": len(depth_not_applicable),
         },
         "request_version": ENRICH_REQUEST_VERSION,
+    }
+
+
+def operational_stage_failures(outcomes: Any) -> dict[str, str]:
+    """Stages that did not get an answer: the request failed or was never sent."""
+    metrics = (outcomes or {}).get("_metrics") if isinstance(outcomes, dict) else None
+    return {
+        item["stage"]: item["reason"]
+        for item in (metrics or {}).get("stage_metrics") or []
+        if isinstance(item, dict) and item.get("stage") and item.get("reason") in _OPERATIONAL_ENRICHMENT_REASONS
     }
 
 
@@ -1042,50 +1084,8 @@ def _is_gemini_transient_rate_limit(exc: Exception) -> bool:
     return status == 429 and not is_daily_quota_exhausted(exc)
 
 
-def _parse_number(text: str) -> Optional[int]:
-    """Parse a number from text like '1,200', '~500', '200+', '1.2k', '1200'."""
-    if not text:
-        return None
-    text = text.strip().replace(",", "").replace("+", "").replace("~", "").replace("approximately", "")
-    # Handle 'k' suffix (e.g., '1.2k' -> 1200)
-    if text.lower().endswith("k"):
-        try:
-            return int(float(text[:-1]) * 1000)
-        except ValueError:
-            pass
-    try:
-        return int(float(text))
-    except ValueError:
-        return None
-
-
-def _employee_range_bounds(value: Any) -> tuple[float, float] | None:
-    if isinstance(value, dict):
-        bounds = [_employee_range_bounds(item) for item in value.values()]
-        numeric_bounds = [item for item in bounds if item is not None]
-        if numeric_bounds:
-            return min(item[0] for item in numeric_bounds), max(item[1] for item in numeric_bounds)
-        return None
-    if isinstance(value, (list, tuple)):
-        bounds = [_employee_range_bounds(item) for item in value]
-        numeric_bounds = [item for item in bounds if item is not None]
-        if numeric_bounds:
-            return min(item[0] for item in numeric_bounds), max(item[1] for item in numeric_bounds)
-        return None
-    if not isinstance(value, (int, float, str)) or isinstance(value, bool):
-        return None
-    text = str(value).lower().replace(",", "")
-    matches = re.findall(r"\d+(?:\.\d+)?\s*k?", text)
-    numbers = [float(_parse_number(item.strip())) for item in matches if _parse_number(item.strip()) is not None]
-    if not numbers:
-        return None
-    has_range_marker = re.search(r"\d[^\s]*(?:-|\bto\b)\s*\d", text) is not None
-    if len(numbers) > 1 and has_range_marker:
-        return min(numbers), max(numbers)
-    number = numbers[0]
-    if "+" in text:
-        return number, float("inf")
-    return number, number
+_parse_number = headcount.parse_number
+_employee_range_bounds = headcount.range_bounds
 
 
 def _parse_revenue(text: str) -> Optional[str]:
@@ -1435,7 +1435,17 @@ _FIELD_RULES: dict[str, str] = {
     ),
     "leadership": (
         "- Leadership must use one consistent schema: each item is an object with exactly name and title (plus source_url and excerpt). Every leadership item needs both a name and a title; omit items missing either.\n"
+        "- Look specifically for the people who buy or approve technology staffing: CEO, CTO, CIO, CISO, CHRO or Chief People Officer, VP or Head of Engineering, and Head of Talent Acquisition or Recruiting. Read the company's leadership, team or about page first, then search each role still missing by company name and role. Include a role only when a source names the person in that role now; omit it otherwise.\n"
         "- For leadership, include only names and titles explicitly present in a source. Do not claim a person is a validated decision-maker; that requires the existing contact validation flow."
+    ),
+    "parent_company": (
+        "- Check for ownership changes: search the company name with \"acquired by\", \"parent company\" and \"formerly known as\". Report a parent or former name only when a source states it."
+    ),
+    "technology_stack": (
+        "- technology_stack means what the company builds on: use its engineering blog, documentation and job descriptions. Analytics tags, tag managers and website builders are not a technology stack."
+    ),
+    "hiring_trends": (
+        "- For hiring trends, prefer the company's own careers and news pages and reliable reporting from the last 12 months, and keep the stated date."
     ),
     "services": (
         "- Keep company services separate from hiring/service-fit. Do not claim staffing openness or CSG service fit from a general services description."
@@ -1660,6 +1670,8 @@ def _apply_firmographics(
         return {alias_host}
 
     official_aliases.update(verified_official_alias_hosts())
+    # A rebrand proven by the company's own redirect (aliases.resolve_identity).
+    official_aliases.update(stored_aliases(company))
     searched_fields = set(_FIELD_CRITERIA) if searched_fields is None else searched_fields
     initial_employee_count = company.employee_count
 
@@ -2060,6 +2072,14 @@ def _apply_firmographics(
                 save_fact("employee_count", range_estimate, "employee_range", "employee_range",
                           method="estimated", confidence="medium")
 
+    # Keep the stated band beside the single number scoring reads: the stored
+    # integer is the band's lower bound, not a counted headcount.
+    stated_band = headcount.range_record(data.get("employee_range"))
+    stored_size = company.employee_count
+    if (stated_band and "employee_range" in accepted_fields and stored_size is not None
+            and stored_size.value == stated_band["min"]):
+        stored_size.range = stated_band
+
     # --- Revenue ---
     rev = _parse_revenue(data.get("revenue") or "")
     if rev:
@@ -2138,6 +2158,7 @@ def _apply_firmographics(
             "source_url": stored_source(evidence_source), "excerpt": excerpt,
             "evidence_type": "inferred", "confidence": tiered_confidence(evidence_source, "medium"),
             "source_tier": tier_for(evidence_source),
+            **({"grounded_statement": True} if support else {}),
         })
     raw_leadership = data.get("leadership")
     _leadership_dropped: list[dict[str, Any]] = []
@@ -2230,6 +2251,16 @@ def _apply_firmographics(
         if not isinstance(stored_url, str) or not stored_url:
             continue
         claim = {outcome_field: stored.value}
+        if outcome_field == "employee_range" and getattr(stored, "range", None) and any(
+            isinstance(item, dict) and item.get("field") == outcome_field
+            and _normalize_grounding_url(item.get("source_url")) == _normalize_grounding_url(stored_url)
+            and isinstance(bounds := _employee_range_bounds(
+                (item.get("claim") or {}).get(outcome_field)), tuple)
+            and bounds[0] <= stored.value <= bounds[1]
+            for item in research_evidence
+        ):
+            # The band is already the claim; the number is only its lower bound.
+            continue
         if any(
             isinstance(item, dict) and item.get("field") == outcome_field
             and item.get("claim") == claim
@@ -2260,6 +2291,7 @@ def _apply_firmographics(
             "excerpt": excerpt, "evidence_type": "inferred",
             "confidence": tiered_confidence(evidence_source, "medium"),
             "source_tier": tier_for(evidence_source),
+            **({"grounded_statement": True} if support else {}),
         })
 
     # A count that no returned size band can contain is worth flagging to the
@@ -2367,6 +2399,11 @@ def _apply_firmographics(
             if any(_claim_is_call_to_action(str(value)) for value in claim.values()):
                 rejection_reasons[field] = "claim is a call to action, not a description of the company"
                 continue
+            if field == "hiring_service_fit":
+                problem = claim_quality.hiring_fit_problem(" ".join(str(v) for v in claim.values()))
+                if problem:
+                    rejection_reasons[field] = f"not a meaningful hiring fit: {problem}"
+                    continue
             evidence_type = str(item.get("evidence_type") or "inferred").lower()
             if evidence_type not in {"direct", "inferred"}:
                 evidence_type = "inferred"
@@ -2381,6 +2418,9 @@ def _apply_firmographics(
                 "evidence_type": evidence_type,
                 "confidence": tiered_confidence(source_url, confidence),
                 "source_tier": tier_for(source_url), "retrieved_at": now,
+                # The excerpt is the provider's grounding segment for this
+                # source, not a quotation from the page.
+                **({"grounded_statement": True} if source == "gemini_grounded_search" else {}),
             })
             if field in _EVIDENCE_ONLY_FIELDS:
                 accepted_fields.add(field)
@@ -2578,6 +2618,11 @@ def _apply_firmographics(
             outcome["reason_code"] = _rejection_code(outcome["reason"])
         outcomes[field] = outcome
     company.research_outcomes.update(outcomes)
+    size = company.employee_count
+    size_outcome = company.research_outcomes.get("employee_range")
+    if (size is not None and size.range and isinstance(size_outcome, dict)
+            and size_outcome.get("status") == "accepted_and_mapped"):
+        size_outcome["bounds"] = {"min": size.range["min"], "max": size.range["max"]}
     # Phase 4: every additional researched field rides along with the same
     # grounding machinery, so a depth claim can never be weaker than a core one.
     _apply_depth_fields(
@@ -2766,6 +2811,7 @@ def _apply_depth_fields(
                 "confidence": confidence,
                 "source_tier": tier,
                 "retrieved_at": hooks["now"],
+                **({"grounded_statement": True} if support is not None else {}),
             })
         company.research_outcomes[spec.name] = {
             "status": research_fields.ACCEPTED,
@@ -3460,6 +3506,24 @@ def _gemini_fallback_required(
     ))
 
 
+def _request_config() -> dict[str, Any]:
+    """The one request shape every research call uses.
+
+    Two experiments exist for a future, approved, request-capped live test and
+    are OFF unless their variable is set; neither is a fix, because neither can
+    be shown to help without live calls:
+
+    * ``RESEARCH_GEMINI_THINKING_LEVEL`` (low|medium|high): the reply spends
+      11-20k thinking tokens before answering, which is most of a call's 150 s.
+    * ``RESEARCH_COMPACT_ANSWERS``: see ``_render_prompt``.
+    """
+    config: dict[str, Any] = {"temperature": 0.1, "tools": [{"google_search": {}}]}
+    level = os.environ.get("RESEARCH_GEMINI_THINKING_LEVEL", "").strip().lower()
+    if level in {"low", "medium", "high"}:
+        config["thinking_config"] = {"thinking_level": level.upper()}
+    return config
+
+
 async def _fetch_stage(
     company: Company,
     stage: str,
@@ -3487,6 +3551,9 @@ async def _fetch_stage(
     ``data``, grounding URLs/supports/redirects, and the attempt count.
     """
     attempts_used = 0
+    replies: list[dict[str, Any]] = []
+    retry_error: Optional[str] = None
+    journal = reply_journal.current()
 
     try:
         from .gemini_keys import gemini_client_profile, make_gemini_client
@@ -3507,12 +3574,19 @@ async def _fetch_stage(
                     pass
 
         async def _generate(client: Any):
+            response = await _send(client)
+            if journal:
+                # Before the queue, the parser or anything else can fail.
+                journal.keep(stage, prompt, response)
+            return response
+
+        async def _send(client: Any):
             async_models = getattr(getattr(client, "aio", None), "models", None)
             if async_models is not None and hasattr(async_models, "generate_content"):
                 return await async_models.generate_content(
                     model=_GEMINI_MODEL,
                     contents=prompt,
-                    config={"temperature": 0.1, "tools": [{"google_search": {}}]},
+                    config=_request_config(),
                 )
             # Compatibility for test doubles and older SDK shims that only
             # expose the synchronous surface. Production always takes the
@@ -3521,10 +3595,15 @@ async def _fetch_stage(
                 client.models.generate_content,
                 model=_GEMINI_MODEL,
                 contents=prompt,
-                config={"temperature": 0.1, "tools": [{"google_search": {}}]},
+                config=_request_config(),
             )
 
         async def _call_with_connection_retry(key: str):
+            saved = journal.take(stage, prompt) if journal else None
+            if saved is not None:
+                log_event("gemini_saved_reply_reused", domain=company.domain, run_id=run_id, stage=stage)
+                replies.append(_reply_summary(saved, replayed=True))
+                return saved
             with track("gemini", "enrich_firmographics", run_id=run_id, domain=company.domain) as u:
                 connection_retries = 0
                 while True:
@@ -3550,6 +3629,8 @@ async def _fetch_stage(
                                 completion=getattr(meta, "candidates_token_count", None),
                                 total=getattr(meta, "total_token_count", None),
                             )
+                            u.token_details = gemini_token_details(meta)
+                        replies.append(_reply_summary(response, replayed=False))
                         return response
                     except Exception as exc:
                         if is_connection_error(exc) and connection_retries < _CONNECTION_ERROR_RETRIES:
@@ -3599,6 +3680,10 @@ async def _fetch_stage(
                 except Exception as exc:
                     if isinstance(exc, (GeminiRetryLater, GeminiQuotaBlocked)):
                         raise
+                    from ..usage_tracker import classify_error
+                    retry_error = classify_error(exc)
+                    if retry_error not in _OPERATIONAL_ENRICHMENT_REASONS:
+                        retry_error = "request_error"
                     break
                 response = retried_response
             break
@@ -3616,6 +3701,7 @@ async def _fetch_stage(
             print(f"  [WARN] {reason} for {company.domain}: {last_exc}")
             return {
                 "failed": True,
+                "replies": replies,
                 "result": _stage_result(
                     classified if classified in {
                         "quota_exhausted", "connection_error", "timeout", "rate_limited",
@@ -3638,6 +3724,7 @@ async def _fetch_stage(
             )
             return {
                 "failed": True,
+                "replies": replies,
                 "result": _stage_result("empty_response", attempts_used, set()),
                 "empty_response_reason": reason,
             }
@@ -3693,6 +3780,8 @@ async def _fetch_stage(
 
         return {
             "failed": False,
+            "replies": replies,
+            **({"retry_error": retry_error} if retry_error else {}),
             "attempts_used": attempts_used,
             "data": data,
             "grounding_urls": grounding_urls,
@@ -3708,7 +3797,8 @@ async def _fetch_stage(
             f"  [WARN] Could not parse Gemini {stage} response for "
             f"{company.domain}: {e}"
         )
-        return {"failed": True, "result": _stage_result("parse_error", attempts_used, set())}
+        return {"failed": True, "replies": replies,
+                "result": _stage_result("parse_error", attempts_used, set())}
     except (GeminiQuotaBlocked, GeminiRetryLater):
         raise
     except Exception as e:
@@ -3733,7 +3823,61 @@ async def _fetch_stage(
         }
 
 
+def _reply_summary(response: Any, *, replayed: bool) -> dict[str, Any]:
+    """What one reply carried, in counts only: enough to tell a search that
+    returned no sources from an empty answer or a mapping fault."""
+    found = _gemini_response_diagnostics(response)
+    return {
+        "grounded": bool(_extract_gemini_grounding_supports(response)),
+        "metadata_present": found["grounding_metadata_present"],
+        "chunks": found["grounding_chunk_count"],
+        "supports": found["grounding_support_count"],
+        "queries": found["web_search_query_count"],
+        "finish_reasons": found["finish_reasons"],
+        "text_length": found["text_length"],
+        **_reply_cost(response),
+        **({"replayed": True} if replayed else {}),
+    }
+
+
+def _reply_cost(response: Any) -> dict[str, Any]:
+    """Tokens spent and search-query quality, counts only: enough to compare a
+    reply that grounded with one that did not."""
+    meta = _grounding_value(response, "usage_metadata", "usageMetadata")
+    out: dict[str, Any] = {}
+    for key, names in (("thinking_tokens", ("thoughts_token_count", "thoughtsTokenCount")),
+                       ("answer_tokens", ("candidates_token_count", "candidatesTokenCount")),
+                       ("prompt_tokens", ("prompt_token_count", "promptTokenCount"))):
+        value = _grounding_value(meta, *names) if meta is not None else None
+        if isinstance(value, int):
+            out[key] = value
+    candidates = _grounding_value(response, "candidates") or []
+    queries: list[str] = []
+    for candidate in candidates if isinstance(candidates, (list, tuple)) else []:
+        metadata = _grounding_value(candidate, "grounding_metadata", "groundingMetadata")
+        found = _grounding_value(metadata, "web_search_queries", "webSearchQueries") if metadata is not None else None
+        queries += [q for q in (found or []) if isinstance(q, str)]
+    if queries:
+        # A query with no searchable term left ("OR OR", a bare "OR") searched nothing.
+        out["empty_queries"] = sum(
+            1 for q in queries if len(re.sub(r"\b(?:or|and)\b|[^A-Za-z0-9]", "", q, flags=re.I)) < 3)
+    return out
+
+
 def _apply_stage(
+    company: Company,
+    stage: str,
+    stage_fields: tuple[str, ...],
+    fetched: dict[str, Any],
+    *,
+    run_id: Optional[str] = None,
+) -> dict[str, Any]:
+    """Apply one fetched stage and carry what its replies looked like."""
+    result = _apply_fetched(company, stage, stage_fields, fetched, run_id=run_id)
+    return {**result, **{k: fetched[k] for k in ("replies", "retry_error") if fetched.get(k)}}
+
+
+def _apply_fetched(
     company: Company,
     stage: str,
     stage_fields: tuple[str, ...],
@@ -3790,6 +3934,11 @@ def _apply_stage(
             "url_count": len(grounding_urls),
             **grounding_shape,
         }
+        if grounding_available and previous_grounding.get("unavailable_stages"):
+            # Researched again and grounded this time: a later resume must not
+            # buy it a third time.
+            company.research_outcomes["_grounding"]["unavailable_stages"] = [
+                s for s in previous_grounding["unavailable_stages"] if s != stage]
 
         grounding_rejections = _grounding_rejections(
             data, grounding_urls, grounding_supports, grounding_redirects,
@@ -4104,11 +4253,24 @@ def _render_prompt(
     scope = _stage_scope_text(fields) if fields else (
         "Research and return every field in the JSON object below."
     )
-    return _PROMPT_TEMPLATE.format(
+    prompt = _PROMPT_TEMPLATE.format(
         domain=domain, name=name, stage_scope=scope, known_facts=known_facts,
         depth_schema=research_fields.schema_lines(fields),
         field_rules=_field_rules_text(fields),
     )
+    if os.environ.get("RESEARCH_COMPACT_ANSWERS", "").lower() in {"1", "true", "yes"}:
+        # Grounded claims are validated against the provider's own support
+        # segments and the model's *_excerpt copies are discarded, so asking
+        # for them roughly doubles the answer (the two ungrounded Abnormal
+        # profile replies were the two longest, 14-15k characters).
+        prompt += (
+            "\n- Compact answer (this OVERRIDES every earlier instruction to supply excerpts or"
+            " evidence arrays; follow it where they disagree): do NOT include any key ending in"
+            " _excerpt, and return research_evidence and classification_evidence as empty arrays"
+            " (or omit them). Still give every field's *_source_url and its value. The FINDINGS"
+            " sentence and its URL are the evidence. Keep each JSON value to the findings wording.\n"
+        )
+    return prompt
 
 
 def _merge_missing_response_keys(
@@ -4180,17 +4342,25 @@ def _gap_questions_text(fields: tuple[str, ...]) -> str:
     )
 
 
+# Ordered by what a staffing pitch needs first: who to contact, who owns the
+# company, and what it is hiring for. Other depth fields use leftover slots.
 _PRIORITY_DEPTH_FIELDS: tuple[str, ...] = (
-    "founders", "technology_stack", "growth_signals", "hiring_trends",
+    "leadership", "parent_company", "hiring_trends", "technology_stack",
 )
 
 
-#  Half the budget is reserved for the priority depth fields so an
+#  Half the budget is reserved for the priority fields so an
 # all-8-core-unresolved company still gets them considered -- otherwise the
 # uncapped core-field pass below would alone exhaust the 8-field limit before
 # any depth field is ever tried. Reserving, not reordering, keeps core fields
 # from being permanently starved in turn: whatever the priority reservation
 # does not use still falls to core fields first, in their existing order.
+# Core profile facts the profile stage was asked for. When that whole stage came
+# back without search grounding they are unanswered, not rejected, and they count
+# toward core coverage, so the one gap call asks for them before it spends slots
+# on optional depth fields.
+_LOST_PROFILE_FIELDS: tuple[str, ...] = ("description", "services", "hiring_service_fit")
+
 _GAP_FILL_PRIORITY_RESERVED_SLOTS = min(
     len(_PRIORITY_DEPTH_FIELDS), RESEARCH_GAP_FIELD_LIMIT // 2,
 )
@@ -4223,6 +4393,11 @@ def _gap_fill_fields(company: Company) -> tuple[str, ...]:
         spent = attempts.get(name) or {}
         return int(spent.get("attempts") or 0) < RESEARCH_GAP_MAX_ATTEMPTS
 
+    unanswered_stages = set((company.research_outcomes.get("_grounding") or {}).get("unavailable_stages") or [])
+    lost_profile = [
+        field for field in _LOST_PROFILE_FIELDS
+        if "profile" in unanswered_stages and _eligible(field)
+    ]
     eligible_core = [field for field in _GAP_FILL_FIELDS if _eligible(field)]
     eligible_priority = [field for field in _PRIORITY_DEPTH_FIELDS if _eligible(field)]
 
@@ -4242,6 +4417,7 @@ def _gap_fill_fields(company: Company) -> tuple[str, ...]:
     # reservation so core fields still get at least the remaining half.
     reserved = min(_GAP_FILL_PRIORITY_RESERVED_SLOTS, len(eligible_priority))
     _take(eligible_priority[:reserved])
+    _take(lost_profile)
     # Core fields take the rest of the budget, in their existing order.
     _take(eligible_core)
     # Backfill any still-unused slots: remaining priority fields first, then
@@ -4530,6 +4706,8 @@ async def enrich_company_firmographics(
     _mark_research_not_searched(
         company, "provider call has not returned usable research results",
     )
+    # Who the company is, before any source is graded: one read of its home page.
+    await resolve_identity(company)
     # Response-schema gaps are diagnostics of *this* run: a previous run's list
     # must not be inherited (it may predate stage-scoped key accounting).
     company.research_outcomes.pop("_missing_response_fields", None)
@@ -4563,6 +4741,7 @@ async def enrich_company_firmographics(
             "calls": result["calls"],
             "reason": result["reason"],
             "elapsed_ms": int((_time.monotonic() - stage_started) * 1000),
+            **{k: result[k] for k in ("replies", "retry_error") if result.get(k)},
         })
         if result["reason"]:
             failures[stage] = result["reason"]
@@ -4583,6 +4762,9 @@ async def enrich_company_firmographics(
             )
         if stage_callback:
             stage_callback(stage, result["reason"])
+        journal = reply_journal.current()
+        if journal:
+            journal.settle(stage)  # only after the stage itself is saved
         return result["reason"] is None
 
     async def run_stage(stage: str, fields: tuple[str, ...]) -> bool:
@@ -4845,7 +5027,9 @@ async def enrich_company_firmographics(
     pending_stages = [
         (stage, _STAGE_FIELDS[stage]) for stage in _STAGE_ORDER if stage not in resumed
     ]
-    for stage in _STAGE_ORDER:
+    # A finished gap call is only worth repeating if a stage is being redone.
+    gap_done = GAP_FILL_STAGE in resumed and not pending_stages
+    for stage in (*_STAGE_ORDER, *((GAP_FILL_STAGE,) if gap_done else ())):
         if stage in resumed:
             previous = previous_stage_metrics.get(stage) or {
                 "stage": stage, "calls": 0, "elapsed_ms": 0,
@@ -4860,7 +5044,7 @@ async def enrich_company_firmographics(
         for stage, fields in pending_stages:
             await run_stage(stage, fields)
 
-    for _gap_call in range(RESEARCH_GAP_CALL_BUDGET):
+    for _gap_call in range(0 if gap_done else RESEARCH_GAP_CALL_BUDGET):
         gaps = _gap_fill_fields(company)
         if not gaps:
             break
@@ -4895,6 +5079,10 @@ async def enrich_company_firmographics(
     _log_enrichment_outcomes(
         company, run_id=run_id, stages=stages_run, calls=calls,
     )
+    # A stage the provider never answered outranks an earlier ungrounded one:
+    # the caller must not mistake this company for finished.
+    unanswered = next(iter(operational_stage_failures(company.research_outcomes).values()), None)
+    first_failure = unanswered or first_failure
     status = summary["status"]
     if status == "complete_with_gaps":
         print(f"  [OK] Enriched {company.domain} with documented gaps")

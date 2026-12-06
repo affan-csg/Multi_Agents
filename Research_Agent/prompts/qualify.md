@@ -31,7 +31,9 @@ Focus on observable signals such as:
 
 Separate **what the data shows** from any interpretation. Use cautious language such as "the data suggests" or "the hiring pattern indicates" when appropriate.
 
-Do not invent information that is not present. Do not add funding news, company growth, leadership changes, layoffs, headcount changes, business problems, or other external context.
+Do not invent information that is not present. Do not add funding news, company growth, leadership changes, layoffs, headcount changes, business problems, or other context that the input does not contain.
+
+The input may include `verified_research`: company facts that each carry a source, and hiring facts counted from the company's current job postings. You may use them to make the summary and angle specific (for example, a technology named in several current postings). State only what they say, do not combine them into a conclusion they do not state, and never treat their absence as evidence of anything.
 
 If the available data is insufficient to identify a meaningful hiring pain, say so clearly rather than filling the summary with generic staffing assumptions.
 
@@ -54,7 +56,7 @@ Do not recommend a service simply because CSG offers it. Choose the approach tha
 ### Rules
 
 * Ground every claim in the supplied data.
-* Do not fabricate company news, funding, leadership changes, hiring plans, relationships, or other external facts.
+* Do not fabricate company news, funding, leadership changes, hiring plans, relationships, or other facts that are not in the input.
 * Never claim or imply that CSG already has a relationship with the company.
 * Do not infer a specific hiring problem when the data does not support it.
 * Respect `data_completeness`. If an important dimension is incomplete, explicitly reflect that uncertainty.

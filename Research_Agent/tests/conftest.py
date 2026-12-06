@@ -14,6 +14,54 @@ def disable_external_gemini_scheduler(monkeypatch, request):
     monkeypatch.setattr(gemini_queue, "_record", lambda *_args, **_kwargs: {"current_rpm": 0.5})
 
 
+# --- Snapshot lineage stand-in ----------------------------------------------
+# Tests whose fake database has no migration-017 functions opt in to this. The
+# real behaviour is covered by test_snapshots.py and, against a disposable
+# PostgreSQL, test_snapshots_postgres.py.
+
+@pytest.fixture
+def lineage_ok(monkeypatch):
+    from csg import db, snapshots
+
+    captured: list[tuple[str, str]] = []
+
+    def capture(conn, company, *args, **kwargs):
+        captured.append((company.domain, kwargs["reason"]))
+        return snapshots.Snapshot(f"snapshot-{len(captured)}", 1, False)
+
+    def record_score(conn, run_id, result, snapshot, postings, cfg, **kwargs):
+        result.metrics["lineage"] = {"status": snapshots.RECORDED, "snapshot_id": snapshot.snapshot_id}
+        db.save_score(conn, run_id, result)
+
+    monkeypatch.setattr(snapshots, "capture", capture)
+    monkeypatch.setattr(snapshots, "capture_stored", capture)
+    monkeypatch.setattr(snapshots, "record_score", record_score)
+    monkeypatch.setattr(snapshots, "score_exists", lambda *args: False)
+    return captured
+
+
+# --- Readiness gate stand-ins -----------------------------------------------
+# Tests about something other than the gate itself opt in to an open gate.
+# The gate's own rules are covered by test_handoff_gate.py.
+
+@pytest.fixture
+def gate_open(monkeypatch):
+    from csg import db, handoff
+    from csg.models import Company
+
+    monkeypatch.setattr(db, "get_company", lambda conn, domain: Company(domain=domain))
+    monkeypatch.setattr(handoff, "hold_reasons", lambda *args, **kwargs: [])
+
+
+@pytest.fixture
+def handoff_ready(monkeypatch):
+    from csg import db, handoff
+
+    monkeypatch.setattr(db, "get_company", lambda conn, domain: None)
+    monkeypatch.setattr(db, "get_qualification", lambda *args: None)
+    monkeypatch.setattr(handoff, "decide", lambda *args, **kwargs: handoff.Decision(True, []))
+
+
 # --- Provider telemetry isolation -------------------------------------------
 # usage_tracker and diagnostics write through a daemon thread per event. A
 # test that exercises a provider call site therefore keeps writing after the
@@ -81,6 +129,25 @@ def disable_official_site_network(request, monkeypatch):
     monkeypatch.setattr(site_profile, "profile_official_site", _disabled)
 
 
+# --- Page confirmation isolation --------------------------------------------
+# Tests never read real source pages; page confirmation's own tests supply a
+# fetcher of their own.
+
+@pytest.fixture(autouse=True)
+def disable_page_confirmation_network(monkeypatch):
+    from csg import page_confirmation
+    from csg.discovery import site_profile
+
+    class _Offline:
+        async def fetch(self, url, **_options):
+            return site_profile.FetchedPage(url=url, error="offline_test")
+
+        async def __aexit__(self, *_exc):
+            return None
+
+    monkeypatch.setattr(page_confirmation, "new_fetcher", _Offline)
+
+
 # --- Parallel-stage mode isolation -------------------------------------------
 # research.PARALLEL_STAGES is read once from RESEARCH_PARALLEL_STAGES at
 # import time, so a value left set in the shell environment (e.g. while
@@ -97,3 +164,29 @@ def default_sequential_stage_mode(monkeypatch):
 
     monkeypatch.setattr(research, "PARALLEL_STAGES", False)
     monkeypatch.setattr(research, "SAFE_PARALLEL_STAGES", False)
+
+
+# --- Company identity isolation -----------------------------------------------
+# Enrichment reads the company's own home page once to learn about a rebrand.
+# Tests are offline, so that read is a no-op unless the test opts in (and then
+# supplies its own fetcher).
+
+@pytest.fixture
+def enable_identity_resolution():
+    """Opt in to the real home-page read (with a fake fetcher)."""
+    return None
+
+
+@pytest.fixture(autouse=True)
+def disable_identity_network(request, monkeypatch):
+    if "enable_identity_resolution" in request.fixturenames:
+        return
+    from csg import aliases
+    from csg.discovery import research
+
+    async def _none(company, fetcher=None):
+        return aliases.stored_aliases(company)
+
+    monkeypatch.setattr(aliases, "resolve_identity", _none)
+    monkeypatch.setattr(research, "resolve_identity", _none)
+

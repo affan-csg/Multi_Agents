@@ -83,7 +83,9 @@ def _posting(
             "current": "inferred" if source == "web_search" else "verified",
             "active_source": "live_ats_board" if source == "ats" else "live_careers_listing",
             "run_id": run_id,
-            "retrieved_at": "2026-11-05T12:00:00Z",
+            "retrieved_at": datetime.now(timezone.utc).isoformat(),
+            "listing_fetched_at": datetime.now(timezone.utc).isoformat(),
+            "board_identity": "linked_from_company_site",
             "reason": "test fixture source",
         }},
     )
@@ -149,7 +151,7 @@ def test_company_research_evidence_maps_without_bypassing_assessment_requirement
              "source_url": source_url, "source_name": "Services", "excerpt": "We implement software.",
              "evidence_type": "direct", "confidence": "high", "retrieved_at": "2026-11-12T10:00:00Z"},
             {"evidence_key": "fit-key", "field": "hiring_service_fit",
-             "criterion": "company_hiring_fit", "claim": {"hiring_signal": "roles listed"},
+             "criterion": "company_hiring_fit", "claim": {"hiring_signal": "engineering roles listed"},
              "source_url": source_url, "source_name": "Careers", "excerpt": "Open engineering positions",
              "evidence_type": "direct", "confidence": "high", "retrieved_at": "2026-11-12T10:00:00Z"},
         ],
@@ -525,7 +527,7 @@ def test_cached_contacts_allow_assessment_retry_after_transient_failure(monkeypa
     assert retried.decision_makers[0].hunter_outcome == "valid"
 
 
-def test_assessment_generation_failure_does_not_interrupt_pipeline(monkeypatch, capsys):
+def test_assessment_generation_failure_does_not_interrupt_pipeline(monkeypatch, capsys, gate_open):
     conn = FakeConn()
     company = Company(domain="example.com", name="Example Co")
     saved_scores: list[ScoreResult] = []

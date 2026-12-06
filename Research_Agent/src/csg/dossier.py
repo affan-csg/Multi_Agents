@@ -30,7 +30,8 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any, Iterable, Optional
 
-from . import research_fields
+from . import hiring_signals, references, research_fields
+from .models import size_text
 from .discovery import research
 from .models import Company
 
@@ -305,6 +306,11 @@ def _field_entry(company: Company, field: str) -> Optional[dict[str, Any]]:
     if value in (None, "", [], {}) and best is not None and status in _VERIFIED:
         value = _claim_for(best, field)
     display = _display(value)
+    if field == "employee_range" and company.employee_count is not None:
+        # The stored integer is a band's lower bound when the source gave a band.
+        shown = size_text(company.employee_count)
+        if shown:
+            display = f"{shown} employees" + (" (stated band)" if company.employee_count.range else "")
 
     if not display and status not in {"not_applicable"}:
         if status:
@@ -332,7 +338,10 @@ def _field_entry(company: Company, field: str) -> Optional[dict[str, Any]]:
         outcome.get("checked_at") or (best or {}).get("retrieved_at") or payload.get("fetched_at")
     )
     conflicts = _conflicts(outcome)
+    cited = (references.field_references(company.model_dump(mode="json"), field)
+             if status in {"accepted_and_mapped", "carried_forward"} else {})
     return {
+        **cited,
         "field": field,
         "label": label,
         "section": section,
@@ -687,6 +696,7 @@ def build_dossier(
             "site_status": (company.research_outcomes.get("_site_profile") or {}).get("status"),
         },
         "sources": _sources(company),
+        "hiring_signals": hiring_signals.summarize(postings, generated_at),
         "conflicts": conflicts,
         "limitations": _limitations(company),
         "counts": {

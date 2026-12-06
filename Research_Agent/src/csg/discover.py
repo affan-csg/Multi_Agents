@@ -27,21 +27,22 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import os
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Optional
 
-from . import contacts as contacts_mod, db, export, pipeline, qualify as qualify_mod
+from . import contacts as contacts_mod, db, export, pipeline, qualify as qualify_mod, snapshots, handoff
 from .dedupe import ExistingCompanies, Match
 from .config import Config
 from .db import SupabaseConn
 from .discovery import (DiscoveryError, WebSearchProvider, deduplicate_and_resolve,
                         enrich_company_firmographics)
-from .discovery import site_profile
+from .discovery import reply_journal, site_profile
 from .discovery.research import (
     ENRICH_REQUEST_VERSION, completed_enrichment_stages, enrichment_completeness,
-    is_field_level_enrichment_reason,
+    is_field_level_enrichment_reason, operational_stage_failures,
     present_discover_result, present_stored_enrichment_summary,
     stored_enrichment_is_terminal,
 )
@@ -57,7 +58,11 @@ from .usage_tracker import classify_error
 # Enrichment is one LLM round trip per company; run a bounded number at once so
 # a 100-company region does not take 100 sequential calls. Kept modest to stay
 # well inside provider rate limits.
-ENRICH_CONCURRENCY = 2
+# Each company is ~4 sequential calls of 110-170 s, so at 2 the day's arithmetic
+# is about 10 hours per 100 companies. Raising it is
+# a capacity decision that needs a live check on whether grounding holds under
+# more simultaneous searches; the default is therefore unchanged.
+ENRICH_CONCURRENCY = max(1, int(os.environ.get("RESEARCH_ENRICH_CONCURRENCY", "2") or 2))
 
 ProgressFn = Callable[[str, int, int, str], None]
 ENRICH_TIMEOUT_SECONDS = 180.0
@@ -288,6 +293,8 @@ def _enrichment_checkpoint_is_reusable(checkpoint: Optional[dict[str, Any]]) -> 
     reason = payload.get("reason")
     outcomes = (payload.get("company") or {}).get("research_outcomes") or {}
     summary = outcomes.get("_summary") or payload.get("completeness") or {}
+    if operational_stage_failures(outcomes):
+        return False  # a stage never got its answer, whatever the record says
     if isinstance(summary, dict) and summary.get("status") == "research_incomplete":
         return False
     if _zero_evidence_review(summary, outcomes):
@@ -337,6 +344,8 @@ def _restore_site_checkpoint(company: Company, payload: dict[str, Any]) -> dict[
     profile = payload.get("profile")
     if not isinstance(profile, dict) or profile.get("status") != "ok":
         return None
+    if profile.get("extractor") != site_profile.EXTRACTOR_VERSION:
+        return None  # read by older rules: read the site again
     saved = _site_checkpoint_company(payload)
     if saved is None:
         return None
@@ -390,6 +399,8 @@ class DiscoveryStats:
     contacts: Optional[dict[str, Any]] = None
     auto_qualify_top_n: int = 0
     auto_qualify_skipped_tier: int = 0
+    # Tier A/B companies not auto-qualified, with the reasons.
+    held_for_review: dict = field(default_factory=dict)
     duplicates_existing: int = 0
     company_outcomes: list[dict[str, Any]] = field(default_factory=list)
     reeligible: int = 0
@@ -438,6 +449,7 @@ class DiscoveryStats:
                 *(self.pipeline.company_outcomes if self.pipeline else []),
             ],
             "scoring_failures": self.pipeline.failed if self.pipeline else 0,
+            "lineage_missing": p.lineage_missing if p else 0,
             "reeligible": self.reeligible,
             "existing_matches": self.existing_matches,
             "companies": p.companies if p else 0,
@@ -466,6 +478,7 @@ class DiscoveryStats:
             "contacts": self.contacts,
             "auto_qualify_top_n": self.auto_qualify_top_n,
             "auto_qualify_skipped_tier": self.auto_qualify_skipped_tier,
+            "held_for_review": self.held_for_review,
             "outreach": self.outreach,
         }
         return present_discover_result(payload)
@@ -616,6 +629,15 @@ async def _enrich_all(
 
     for c in candidates:
         existing = db.get_company(conn, c.domain)
+        if existing is not None:
+            # Everything below may overwrite the stored research. Record it
+            # first; without that record this company is left untouched.
+            try:
+                snapshots.capture_stored(conn, existing, reason="pre_overwrite", run_id=run_id)
+            except snapshots.LineageError as exc:
+                print(f"  [WARN] not re-researching {c.domain}: {exc}")
+                failures["lineage_unavailable"] = failures.get("lineage_unavailable", 0) + 1
+                continue
         company = Company(
             domain=c.domain,
             name=c.name or (existing.name if existing else None),
@@ -646,8 +668,10 @@ async def _enrich_all(
             or {}
         )
 
+        unanswered = operational_stage_failures(checkpoint_outcomes)
         if checkpoint and (
             checkpoint.get("status") in {"failed", "queued"}
+            or (checkpoint.get("status") in {"done", "researched"} and unanswered)
             or (
                 checkpoint.get("status") == "done"
                 and (
@@ -661,7 +685,7 @@ async def _enrich_all(
             _current_company = company
             company = Company.model_validate(saved.get("company") or company.model_dump(mode="json"))
             _carry_operator_facts(company, _current_company)
-            if checkpoint.get("status") == "researched":
+            if checkpoint.get("status") == "researched" and not unanswered:
                 resumed_gemini.add(company.domain)
             else:
                 resume_stages_by_domain[company.domain] = _resumable_enrichment_stages(company)
@@ -762,7 +786,11 @@ async def _enrich_all(
                     # later stages could run. The job lease and heartbeat keep
                     # the worker alive while those stages run, and the provider
                     # call's own timeout bounds each one.
-                    reason = await enrichment
+                    journal = reply_journal.ReplyJournal(
+                        company.domain, checkpoint_load, checkpoint_save, ENRICH_REQUEST_VERSION,
+                    ) if checkpoint_load and checkpoint_save else None
+                    with reply_journal.use(journal):
+                        reason = await enrichment
                 if ensure_owned:
                     ensure_owned()
                 completeness = enrichment_completeness(company)
@@ -989,6 +1017,12 @@ async def run_discovery(
             ensure_owned=ensure_owned,
             run_id=rid,
         )
+        researched = {candidate.domain for candidate, _ in pairs}
+        lineage_blocked = sorted(c.domain for c in candidates if c.domain not in researched)
+        stats.company_outcomes.extend(
+            {"domain": domain, "outcome": "failed", "reason": "lineage_unavailable"}
+            for domain in lineage_blocked
+        )
         stats.enrichment_summary = _enrichment_summaries([company for _, company in pairs])
         stats.enriched = max(0, sum(
             summary.get("status") == "complete"
@@ -1082,7 +1116,9 @@ async def run_discovery(
             # matches have a run to live under) but score/hand off nothing.
             db.start_run(conn, rid, cfg.raw.get("profile", "default"), 0,
                          label=label or f"discover {region}")
-            db.finish_run(conn, rid, notes="all discovered companies already exist")
+            db.finish_run(conn, rid, notes=(
+                f"not researched, lineage unavailable: {', '.join(lineage_blocked)}"
+                if lineage_blocked else "all discovered companies already exist"))
             return stats
 
         # --- 4. ATS + jobs + scoring ---
@@ -1203,6 +1239,11 @@ async def resume_stalled(
             run_id=rid,
         )
         companies = [company for _, company in pairs]
+        if not companies:
+            raise DiscoveryError(
+                "nothing was resumed: the stored research of these companies could not be "
+                "snapshotted first, so none of it was overwritten"
+            )
         stats.enrichment_summary = _enrichment_summaries(companies)
         stats.enriched = max(0, sum(
             summary.get("status") == "complete"
@@ -1275,8 +1316,21 @@ async def _auto_qualify_and_contact(
     """
     eligible = [r for r in db.get_scores(conn, run_id)
                 if not r.get("disqualified") and r["tier"] in ("A", "B")
-                and not (r.get("metrics") or {}).get("research_incomplete")]
-    ranked = eligible[:top_n]
+                and not (r.get("metrics") or {}).get("research_incomplete")
+                and not snapshots.lineage_missing(r)]
+    # Inadequate evidence or conflicting job data holds a company for review.
+    # Held companies take no place in the top-N and spend no contact lookup.
+    ranked = []
+    for row in eligible:
+        if len(ranked) >= top_n:
+            break
+        company = db.get_company(conn, row["domain"])
+        reasons = (handoff.hold_reasons(conn, company, row, run_id) if company
+                   else [{"code": "company_missing", "detail": "no stored company record"}])
+        if reasons:
+            stats.held_for_review[row["domain"]] = reasons
+        else:
+            ranked.append(row)
     domains = [r["domain"] for r in ranked]
     stats.auto_qualify_top_n = len(ranked)
     stats.auto_qualify_skipped_tier = 0

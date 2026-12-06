@@ -1353,6 +1353,8 @@ class TestFieldConditionalRules:
         "revenue", "employee_range", "company_classification",
         "business_category", "industry", "headquarters", "leadership",
         "services", "hiring_service_fit",
+        # added 2026-12: ownership, product technology and recent hiring
+        "parent_company", "technology_stack", "hiring_trends",
     })
 
     def test_no_field_rule_was_dropped_from_the_original_inventory(self):

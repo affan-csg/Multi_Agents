@@ -41,6 +41,7 @@ def _stub_db(monkeypatch):
     monkeypatch.setattr(api, "_run_qualify_job", lambda job, run_id, req: None)
     monkeypatch.setattr(api, "_run_qualify_retry_job", lambda job, run_id: None)
     monkeypatch.setattr(qualify_mod, "backend_name", lambda: "gemini-3.8-flash")
+    monkeypatch.setattr(qualify_mod, "blocked_domains", lambda *args, **kwargs: [])
 
 
 # --- POST /runs/{run_id}/qualify ---------------------------------------------

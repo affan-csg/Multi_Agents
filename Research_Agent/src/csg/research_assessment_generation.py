@@ -9,7 +9,7 @@ from datetime import datetime
 from typing import Any
 from urllib.parse import urlparse
 
-from . import db
+from . import claim_quality, db, evidence_strength
 from .db import SupabaseConn
 from .models import Company, JobPosting, ProvenanceValue
 from .research_assessment import (
@@ -152,8 +152,16 @@ def _company_research_evidence(company: Company) -> list[CompanyEvidence]:
         claim = item.get("claim")
         if criterion not in valid_criteria or not _has_url(source_url) or not isinstance(claim, dict) or not claim:
             continue
+        if criterion == "company_hiring_fit" and claim_quality.hiring_fit_problem(
+                evidence_strength.hiring_statement(claim)):
+            continue  # establishes nothing about hiring need
         evidence_type = str(item.get("evidence_type") or "inferred").lower()
         status = "verified" if evidence_type == "direct" else "inferred"
+        # A claim its own cited page was read and did not back is not verified,
+        # and neither is a present-tense claim only older evidence states.
+        checked = {v.get("result") for v in (item.get("page_check") or {}).get("values") or []}
+        if checked & set(evidence_strength.PAGE_REFUTED_RESULTS)                 or evidence_strength.item_stale(item, str(item.get("field") or "")):
+            status = "inferred"
         rows.append(CompanyEvidence(
             evidence_id=_stable_id("company_research", item.get("evidence_key") or {
                 "domain": company.domain, "criterion": criterion, "claim": claim,
@@ -332,13 +340,18 @@ def _startup_stage(funding: Any) -> str | None:
 
 def _persona(title: str) -> str:
     normalized = title.lower()
-    if any(term in normalized for term in ("founder", "chief executive", "ceo")):
+
+    def has(*terms: str) -> bool:
+        # Whole words only: "cto" must not match "director", "hr" not "three".
+        return any(re.search(rf"\b{term}", normalized) for term in terms)
+
+    if has("founder", "co-?founder", "chief executive", r"ceo\b"):
         return "founder_ceo"
-    if any(term in normalized for term in ("chief technology", "cto", "chief information", "cio")):
+    if has("chief technology", r"cto\b", "chief information", r"cio\b", r"ciso\b"):
         return "technical_executive"
-    if any(term in normalized for term in ("engineering", "data leader", "vp of data")):
+    if has("engineering", "data leader", "vp of data"):
         return "engineering_data_leader"
-    if any(term in normalized for term in ("talent", "recruit", "people", "human resources", "hr")):
+    if has("talent", "recruit", "people", "human resources", r"hr\b", r"chro\b"):
         return "talent_hr_leader"
     if "delivery" in normalized:
         return "delivery_leader"
@@ -395,6 +408,40 @@ def _merge_decision_makers(
         return (persona_rank + int(purchase_language) * 2, verification_rank, person.name.lower())
 
     return sorted(by_email.values(), key=priority, reverse=True)
+
+
+def _link_people_to_evidence(
+    people: list[DecisionMaker], evidence: list[CompanyEvidence],
+) -> list[DecisionMaker]:
+    """Attach the public leadership evidence that names each person.
+
+    A page of the company's own that names them validates them on the official
+    site; a LinkedIn source does so for LinkedIn. A Hunter result validates
+    neither, and a name that no source states links to nothing.
+    """
+    named: list[tuple[str, CompanyEvidence]] = []
+    for row in evidence:
+        if row.evidence_status != "verified" or "leadership" not in row.criterion:
+            continue
+        named.append((" ".join(re.findall(r"[a-z]+", str(row.claim).lower())), row))
+    linked = []
+    for person in people:
+        words = re.findall(r"[a-z]+", person.name.lower())
+        rows = [row for text, row in named
+                if len(words) >= 2 and re.search(rf"\b{' '.join(words)}\b", text)]
+        if not rows:
+            linked.append(person)
+            continue
+        official = sorted(r.evidence_id for r in rows if r.source_type == "official_company" and r.source_url)
+        linkedin = sorted(r.evidence_id for r in rows if r.source_type == "linkedin" and r.source_url)
+        update: dict[str, Any] = {
+            "evidence_ids": sorted(set(person.evidence_ids) | {r.evidence_id for r in rows})}
+        if official:
+            update.update(official_site_validation="validated", official_site_evidence_ids=official)
+        if linkedin:
+            update.update(linkedin_validation="validated", linkedin_evidence_ids=linkedin)
+        linked.append(person.model_copy(update=update))
+    return linked
 
 
 def _merge_categories(
@@ -615,9 +662,9 @@ def _assessment_payload(
         if set(row.evidence_ids + row.regional_hiring_evidence_ids) <= current_evidence_ids
     }
     hiring_models = _merge_hiring_models(hiring_models, old_hiring)
-    decision_makers = _merge_decision_makers(
+    decision_makers = _link_people_to_evidence(_merge_decision_makers(
         db.get_contacts(conn, company.domain), previous.decision_makers if previous else [],
-    )
+    ), list(evidence.values()))
 
     known_evidence = {row.evidence_id for row in evidence.values()}
     role_links = [row for row in evidence.values()

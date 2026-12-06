@@ -12,8 +12,10 @@ import hashlib
 import json
 import logging
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 from urllib.parse import urlparse
 
 import httpx
@@ -22,6 +24,28 @@ from .config import RUNTIME_ROOT, ensure_runtime_dir
 
 logger = logging.getLogger(__name__)
 CACHE_DIR = RUNTIME_ROOT / "cache"
+
+# (url -> when its response really came off the network, oldest cache age accepted)
+_OBSERVED: ContextVar[Optional[tuple[dict[str, float], float]]] = ContextVar("csg_observed", default=None)
+
+
+@contextmanager
+def observed_fetches(max_cache_age_seconds: float) -> Iterator[dict[str, float]]:
+    """For readings that must be recent, such as whether a job is still listed:
+    cached responses older than the limit are refetched, and the time each
+    response was actually fetched is collected."""
+    seen: dict[str, float] = {}
+    token = _OBSERVED.set((seen, max_cache_age_seconds))
+    try:
+        yield seen
+    finally:
+        _OBSERVED.reset(token)
+
+
+def _observe(url: str, fetched_at: float) -> None:
+    current = _OBSERVED.get()
+    if current is not None:
+        current[0].setdefault(url, fetched_at)
 
 
 class Fetcher:
@@ -66,19 +90,23 @@ class Fetcher:
         if not self.use_cache:
             return None
         p = self._cache_path(key)
-        if not p.exists() or (time.time() - p.stat().st_mtime) > self.cache_ttl:
+        observing = _OBSERVED.get()
+        limit = min(self.cache_ttl, observing[1]) if observing else self.cache_ttl
+        if not p.exists() or (time.time() - p.stat().st_mtime) > limit:
             return None
         try:
             return json.loads(p.read_text(encoding="utf-8"))
         except (json.JSONDecodeError, OSError):
             return None
 
-    def _write_cache(self, key: str, url: str, status: int, body: str) -> None:
+    def _write_cache(self, key: str, url: str, status: int, body: str,
+                     final_url: Optional[str] = None) -> None:
         path = self._cache_path(key)
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(
-                json.dumps({"url": url, "status": status, "body": body}),
+                json.dumps({"url": url, "status": status, "body": body,
+                            "final_url": final_url or url}),
                 encoding="utf-8",
             )
         except OSError:
@@ -89,11 +117,18 @@ class Fetcher:
     # -- fetch ------------------------------------------------------------
     async def get(self, url: str) -> tuple[int, str]:
         """Return (status, body). Network failures surface as status 0."""
+        status, body, _ = await self.get_page(url)
+        return status, body
+
+    async def get_page(self, url: str) -> tuple[int, str, str]:
+        """Like ``get``, plus the URL the response came from after redirects."""
         key = self._cache_key(url)
         cached = self._read_cache(key)
-        if cached is not None:
+        if cached is not None and "final_url" in cached:
             self.stats["hits"] += 1
-            return cached["status"], cached["body"]
+            _observe(url, self._cache_path(key).stat().st_mtime)
+            return cached["status"], cached["body"], cached["final_url"]
+        final_url = url
 
         host = urlparse(url).netloc
         lock = self._host_locks.setdefault(host, asyncio.Lock())
@@ -105,7 +140,7 @@ class Fetcher:
                     await asyncio.sleep(self.per_host_delay - gap)
                 try:
                     r = await self._client.get(url)
-                    status, body = r.status_code, r.text
+                    status, body, final_url = r.status_code, r.text, str(r.url)
                 except (httpx.HTTPError, UnicodeDecodeError):
                     self.stats["errors"] += 1
                     status, body = 0, ""
@@ -113,10 +148,11 @@ class Fetcher:
                     self._host_last[host] = time.monotonic()
 
         self.stats["misses"] += 1
+        _observe(url, time.time())
         # Cache negatives too -- a 404 board token should not be re-probed.
         if status in (0, 200, 404, 403, 410):
-            self._write_cache(key, url, status, body)
-        return status, body
+            self._write_cache(key, url, status, body, final_url)
+        return status, body, final_url
 
     async def get_json(self, url: str) -> tuple[int, Any]:
         status, body = await self.get(url)
@@ -137,6 +173,7 @@ class Fetcher:
         cached = self._read_cache(key)
         if cached is not None:
             self.stats["hits"] += 1
+            _observe(url, self._cache_path(key).stat().st_mtime)
             status, text = cached["status"], cached["body"]
         else:
             host = urlparse(url).netloc
@@ -157,6 +194,7 @@ class Fetcher:
                         self._host_last[host] = time.monotonic()
 
             self.stats["misses"] += 1
+            _observe(url, time.time())
             if status in (0, 200, 404, 403, 410):
                 self._write_cache(key, url, status, text)
 

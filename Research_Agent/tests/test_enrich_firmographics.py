@@ -1412,7 +1412,13 @@ def test_empty_grounding_retry_call_error_keeps_original_response(gemini_keys, m
 
     # The stage completes using the original (ungrounded) response rather
     # than being reported as request_error.
-    assert reason == "ungrounded_response"
+    stages = company.research_outcomes["_metrics"]["stage_metrics"]
+    assert stages[0]["reason"] == "ungrounded_response"
+    assert stages[0]["retry_error"]
+    # Every later stage's request failed outright. That outranks the earlier
+    # ungrounded stage, so the company is not mistaken for finished.
+    assert {s["reason"] for s in stages[1:]} == {"request_error"}
+    assert reason == "request_error"
     assert company.employee_count is None
     assert company.research_outcomes["_summary"]["status"] == "needs_review"
 

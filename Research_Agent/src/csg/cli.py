@@ -21,9 +21,9 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
-from . import (contacts as contacts_mod, db, discover as discover_mod, export,
+from . import (contacts as contacts_mod, db, discover as discover_mod, export, page_confirmation,
                pipeline, qualify as qualify_mod, re_research as re_research_mod,
-               rescore as rescore_mod)
+               rescore as rescore_mod, snapshots)
 from .config import load_config
 from .discovery import DiscoveryError, research as research_mod
 from .models import provenance_value
@@ -639,7 +639,10 @@ def re_research_cmd(
             return typer.confirm(text + chr(10) + "Proceed?", default=False)
 
         def enrich(company):
-            return asyncio.run(research_mod.enrich_company_firmographics(company))
+            failure = asyncio.run(research_mod.enrich_company_firmographics(company))
+            asyncio.run(page_confirmation.confirm_once(
+                company, postings=db.get_validated_postings(conn, company.domain)))
+            return failure
 
         def run_rescore(company):
             return asyncio.run(rescore_mod.rescore_domain(conn, cfg, company.domain))
@@ -650,6 +653,7 @@ def re_research_cmd(
             save=lambda company: db.upsert_company(conn, company),
             enrich=enrich,
             rescore=run_rescore if rescore else None,
+            snapshot=lambda company, reason: snapshots.capture_stored(conn, company, reason=reason),
         )
         if as_json:
             typer.echo(json.dumps(report))
@@ -688,6 +692,8 @@ def rescore(
         help="Also qualify this company under the rescore run_id (tier A/B, Gemini call, costs quota).",
     ),
     config: Optional[Path] = typer.Option(None, "--config"),
+    research_run: Optional[str] = typer.Option(
+        None, "--research-run", help="Research run to take postings from (default: the newest)."),
     as_json: bool = typer.Option(False, "--json", help="Print the result as JSON."),
 ) -> None:
     """Rescore one already-researched company under a new synthetic run_id.
@@ -703,7 +709,7 @@ def rescore(
     cfg = _cfg(config)
     try:
         result = asyncio.run(rescore_mod.rescore_domain(
-            conn, cfg, domain, run_id=run_id, qualify=qualify,
+            conn, cfg, domain, run_id=run_id, qualify=qualify, research_run_id=research_run,
         ))
     finally:
         conn.close()
@@ -719,12 +725,13 @@ def rescore(
     if outcome == "missing_company":
         console.print(f"[red]{domain} not found[/red]")
         raise typer.Exit(1)
-    if outcome == "score_failed":
+    if outcome in ("score_failed", "lineage_unavailable", "invalid_run_id", "unknown_research_run",
+                   "postings_need_rescan", "postings_unassociated"):
         console.print(f"[red]rescoring failed[/red]: {result.get('error')}")
         raise typer.Exit(1)
 
     console.print(
-        f"[green]rescored[/green] {domain}  run_id={result['run_id']}  "
+        f"[green]{'kept' if result.get('reused') else 'rescored'}[/green] {domain}  run_id={result['run_id']}  "
         f"score={result['score']}  tier={result['tier']}"
         + ("  [yellow]research_incomplete[/yellow]" if result.get("research_incomplete") else "")
     )

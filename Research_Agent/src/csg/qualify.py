@@ -25,11 +25,11 @@ from typing import Any, Optional, Protocol
 
 from pydantic import BaseModel
 
-from . import db
+from . import db, snapshots, handoff
 from .config import asset_path
 from .db import SupabaseConn
 from .gemini_queue import GeminiQuotaBlocked, GeminiRetryLater, generate_content
-from .usage_tracker import classify_error, track
+from .usage_tracker import classify_error, gemini_token_details, track
 
 PROMPT_PATH = asset_path("prompts", "qualify.md")
 GEMINI_MODEL = "gemini-3.8-flash"
@@ -48,7 +48,8 @@ class _Qualification(BaseModel):
     recommended_angle: str
 
 
-def _build_context(row: dict[str, Any], postings: list[dict[str, Any]]) -> dict[str, Any]:
+def _build_context(row: dict[str, Any], postings: list[dict[str, Any]],
+                   research: dict[str, Any] | None = None) -> dict[str, Any]:
     # hiring_signal is included explicitly (not just left inside `metrics`,
     # which doesn't even carry it) so the prompt can tell the LLM the
     # difference between "confirmed: this company has no open reqs right
@@ -70,15 +71,27 @@ def _build_context(row: dict[str, Any], postings: list[dict[str, Any]]) -> dict[
         "metrics": {k: v for k, v in row["metrics"].items() if k != "top_titles"},
         "open_reqs_sample": postings,
         "hiring_signal": row.get("hiring_signal") or "unknown",
+        **({"verified_research": research} if research else {}),
     }
+
+
+def _research_context(conn: SupabaseConn, domain: str) -> dict[str, Any] | None:
+    """Strongly evidenced research for the prompt. Optional: if it cannot be
+    read, the qualification runs on the scoring data alone."""
+    try:
+        return handoff.citable_facts(db.get_company(conn, domain))
+    except Exception as exc:
+        print(f"[qualify] {domain}: research context unavailable ({classify_error(exc)})")
+        return None
 
 
 def _load_prompt_template() -> str:
     return PROMPT_PATH.read_text(encoding="utf-8")
 
 
-def _render_prompt(row: dict[str, Any], postings: list[dict[str, Any]]) -> str:
-    context = _build_context(row, postings)
+def _render_prompt(row: dict[str, Any], postings: list[dict[str, Any]],
+                   research: dict[str, Any] | None = None) -> str:
+    context = _build_context(row, postings, research)
     template = _load_prompt_template()
     return template.replace("{context_json}", json.dumps(context, indent=2, default=str))
 
@@ -138,6 +151,7 @@ class _GeminiBackend:
                             completion=getattr(meta, "candidates_token_count", None),
                             total=getattr(meta, "total_token_count", None),
                         )
+                        u.token_details = gemini_token_details(meta)
             except Exception as exc:
                 last_exc = exc
                 if isinstance(exc, (GeminiRetryLater, GeminiQuotaBlocked)):
@@ -273,15 +287,32 @@ def pending_rows(
     is picked up again on the very next un-forced run without needing
     `force=True` at all. See `failed_rows` for filtering to just those.
     """
+    # A score without recorded lineage is never qualified, `force` included.
+    rows = [r for r in _tier_rows(conn, run_id, tiers, domains) if not snapshots.lineage_missing(r)]
+    if force:
+        return rows
+    already = set(db.get_qualifications(conn, run_id).keys())
+    return [r for r in rows if r["domain"] not in already]
+
+
+def _tier_rows(
+    conn: SupabaseConn, run_id: str, tiers: Optional[list[str]], domains: Optional[list[str]],
+) -> list[dict[str, Any]]:
     want = {t.upper() for t in (tiers or ["A", "B"])}
     rows = [r for r in db.get_scores(conn, run_id) if r["tier"] in want]
     if domains is not None:
         domain_set = set(domains)
         rows = [r for r in rows if r["domain"] in domain_set]
-    if force:
-        return rows
-    already = set(db.get_qualifications(conn, run_id).keys())
-    return [r for r in rows if r["domain"] not in already]
+    return rows
+
+
+def blocked_domains(
+    conn: SupabaseConn, run_id: str, tiers: Optional[list[str]] = None,
+    domains: Optional[list[str]] = None,
+) -> list[str]:
+    """Domains excluded from qualification because their score has no lineage."""
+    return sorted(r["domain"] for r in _tier_rows(conn, run_id, tiers, domains)
+                  if snapshots.lineage_missing(r))
 
 
 def failed_rows(conn: SupabaseConn, run_id: str) -> list[dict[str, Any]]:
@@ -296,7 +327,8 @@ def failed_rows(conn: SupabaseConn, run_id: str) -> list[dict[str, Any]]:
         return []
     already = set(db.get_qualifications(conn, run_id).keys())
     failed_domains -= already
-    return [r for r in db.get_scores(conn, run_id) if r["domain"] in failed_domains]
+    return [r for r in db.get_scores(conn, run_id)
+            if r["domain"] in failed_domains and not snapshots.lineage_missing(r)]
 
 
 async def qualify_run(
@@ -322,6 +354,9 @@ async def qualify_run(
     rows = pending_rows(conn, run_id, tiers, force=force, domains=domains)
 
     stats: dict[str, Any] = {"qualified": 0, "skipped": 0, "errors": 0, "error_details": {}}
+    blocked = blocked_domains(conn, run_id, tiers, domains)
+    if blocked:
+        stats["blocked_lineage_missing"] = blocked
     if not rows:
         return stats
 
@@ -346,7 +381,9 @@ async def qualify_run(
                 for p in postings
             ]
             try:
-                prompt = _render_prompt(row, postings_ctx)
+                research = _research_context(conn, row["domain"])
+                prompt = (_render_prompt(row, postings_ctx, research) if research
+                          else _render_prompt(row, postings_ctx))
                 qual = await _complete_with_retry(
                     backend, prompt, run_id=run_id, domain=row["domain"],
                 )

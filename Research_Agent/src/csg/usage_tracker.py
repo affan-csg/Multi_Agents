@@ -46,6 +46,10 @@ class _Usage:
     completion_tokens: Optional[int] = None
     total_tokens: Optional[int] = None
     error_details: Optional[dict[str, Any]] = None
+    # Token components the api_usage columns do not carry (thinking, search
+    # tool, cache). Logged on the provider_call diagnostic event only -- no
+    # schema change.
+    token_details: Optional[dict[str, int]] = None
     _start: float = field(default_factory=time.monotonic)
 
     def mark_failure(
@@ -66,6 +70,25 @@ class _Usage:
         self.total_tokens = total if total is not None else (
             (prompt or 0) + (completion or 0) if prompt is not None or completion is not None else None
         )
+
+
+_TOKEN_DETAIL_FIELDS = {
+    "thoughts": "thoughts_token_count",
+    "tool_use_prompt": "tool_use_prompt_token_count",
+    "cached_content": "cached_content_token_count",
+}
+
+
+def gemini_token_details(meta: Any) -> Optional[dict[str, int]]:
+    """Thinking / search-tool / cached token counts from Gemini usage
+    metadata, when the SDK reports them; None when it reports none."""
+    if meta is None:
+        return None
+    details = {
+        name: value for name, attr in _TOKEN_DETAIL_FIELDS.items()
+        if isinstance(value := getattr(meta, attr, None), int)
+    }
+    return details or None
 
 
 @contextmanager
@@ -245,6 +268,7 @@ def _record_async(usage: _Usage, latency_ms: int) -> None:
         retry_count=usage.retry_count,
         latency_ms=latency_ms,
         created_at=row["created_at"],
+        **({"token_details": usage.token_details} if usage.token_details else {}),
     )
     # A daemon thread per call is deliberately simple (usage volume is low --
     # at most a few dozen calls per research run) rather than a shared queue/

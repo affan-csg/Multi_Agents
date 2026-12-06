@@ -49,6 +49,11 @@ def _company(domain: str = "acme.com", name: str = "Acme") -> Company:
     return Company(domain=domain, name=name)
 
 
+def _job_page(title: str) -> tuple[int, str]:
+    """A live job page: the title as heading and a way to apply."""
+    return 200, f"<html><h1>{title}</h1><p>What you will do.</p><a href='#apply'>Apply Now</a></html>"
+
+
 
 # --------------------------------------------------------------------------
 # 1. ATS detected -> jobs found
@@ -103,7 +108,11 @@ def test_no_ats_careers_page_scrape_finds_jobs():
         '<a href="/about">About</a>'
         '</body></html>'
     )
-    fetcher = FakeFetcher(gets={careers_url: (200, body)})
+    fetcher = FakeFetcher(gets={
+        careers_url: (200, body),
+        "https://acme.com/careers/senior-backend-engineer": _job_page("Senior Backend Engineer"),
+        "https://acme.com/careers/product-manager": _job_page("Product Manager"),
+    })
 
     result = asyncio.run(discover_jobs(fetcher, _company(), None))
 
@@ -195,8 +204,10 @@ def test_unsupported_ats_continues_to_fallback():
     # ats_result is None (as ats.detect() returns for an unsupported/undetectable
     # platform, e.g. Phenom/iCIMS) -- must not short-circuit to zero.
     careers_url = "https://acme.com/careers"
-    body = '<a href="/jobs/site-reliability-engineer">SRE</a>'
-    fetcher = FakeFetcher(gets={careers_url: (200, body)})
+    body = '<a href="/jobs/site-reliability-engineer">Site Reliability Engineer</a>'
+    fetcher = FakeFetcher(gets={careers_url: (200, body),
+                                "https://acme.com/jobs/site-reliability-engineer":
+                                    _job_page("Site Reliability Engineer")})
 
     result = asyncio.run(discover_jobs(fetcher, _company(), None))
 
@@ -214,7 +225,8 @@ def test_ats_fetch_error_continues_to_careers_page():
     body = '<a href="/careers/backend-engineer">Backend Engineer</a>'
     fetcher = FakeFetcher(
         raise_on={gh_url: httpx.ConnectTimeout("timed out")},
-        gets={careers_url: (200, body)},
+        gets={careers_url: (200, body),
+              "https://acme.com/careers/backend-engineer": _job_page("Backend Engineer")},
     )
     ats_result = ("greenhouse", "acme", "careers_page", careers_url)
 

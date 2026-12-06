@@ -42,7 +42,7 @@ class _StubConn:
 
 
 @pytest.fixture
-def stub(monkeypatch):
+def stub(monkeypatch, handoff_ready):
     monkeypatch.setattr(db, "get_scores", lambda c, r: [SCORE_ROW])
     monkeypatch.setattr(db, "latest_scores_per_domain", lambda c: [SCORE_ROW])
     monkeypatch.setattr(db, "contacts_by_domain", lambda c, d: {
@@ -184,7 +184,7 @@ def test_to_bytes_roundtrips_through_openpyxl(stub):
     assert ws["A2"].value == "Acme Data"
 
 
-def test_large_run_performance_and_correctness(monkeypatch):
+def test_large_run_performance_and_correctness(monkeypatch, handoff_ready):
     """A 100-company run must complete quickly and produce exactly the
     right number of rows -- no dropped or duplicated companies."""
     import time

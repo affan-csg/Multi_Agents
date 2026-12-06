@@ -486,7 +486,7 @@ def upsert_postings(conn: SupabaseConn, postings: Iterable[JobPosting]) -> int:
     existing = {
         (r["domain"], r["ats_provider"], r["external_id"]): r
         for r in conn.select("job_postings", domain=f"eq.{domain}",
-                              select="domain,ats_provider,external_id,first_seen,posted_at")
+                              select="domain,ats_provider,external_id,first_seen,posted_at,raw_json")
     }
 
     rows = []
@@ -508,7 +508,7 @@ def upsert_postings(conn: SupabaseConn, postings: Iterable[JobPosting]) -> int:
             # practice_areas rides inside raw_json (no schema change); the
             # single practice_area column stays the primary label.
             "raw_json": {
-                **(p.raw or {}),
+                **_with_run_history(p.raw or {}, (prior or {}).get("raw_json")),
                 "practice_areas": (
                     p.practice_areas
                     or list((p.raw or {}).get("practice_areas") or [])
@@ -520,6 +520,30 @@ def upsert_postings(conn: SupabaseConn, postings: Iterable[JobPosting]) -> int:
 
     conn.upsert("job_postings", rows, on_conflict="domain,ats_provider,external_id")
     return len(rows)
+
+
+def _with_run_history(raw: dict[str, Any], stored: Any) -> dict[str, Any]:
+    """Keep every research run a stored posting was seen by. The row holds the
+    latest reading; earlier runs' association with it is never overwritten."""
+    new = dict(raw.get("_csg_validation") or {})
+    old = (stored or {}).get("_csg_validation") if isinstance(stored, dict) else None
+    if not isinstance(old, dict):
+        return raw
+    history = [h for h in old.get("run_history") or [] if isinstance(h, dict)]
+    previous = old.get("run_id")
+    if previous and previous != new.get("run_id") and previous not in {h.get("run_id") for h in history}:
+        history.append({"run_id": previous, "current": old.get("current"),
+                        "active_source": old.get("active_source"),
+                        "observed_at": old.get("listing_fetched_at") or old.get("retrieved_at")})
+    if not history:
+        return raw
+    return {**raw, "_csg_validation": {**new, "run_history": history}}
+
+
+def seen_by_run(posting: JobPosting, run_id: str) -> bool:
+    validation = (posting.raw or {}).get("_csg_validation") or {}
+    return validation.get("run_id") == run_id or any(
+        h.get("run_id") == run_id for h in validation.get("run_history") or [])
 
 
 def _row_to_posting(r: dict[str, Any]) -> JobPosting:
@@ -542,6 +566,35 @@ def _row_to_posting(r: dict[str, Any]) -> JobPosting:
     )
 
 
+# Boards whose public API returns every open posting in one response, so a
+# posting missing from a successful, non-empty listing has been taken down.
+COMPLETE_LISTING_PROVIDERS = ("greenhouse", "ashby", "lever", "workable")
+
+
+def mark_delisted_postings(conn: SupabaseConn, domain: str, provider: str,
+                           listed_ids: Iterable[str]) -> int:
+    """Withdraw confirmation from stored postings the board no longer lists.
+
+    The rows are kept; only their validation stops saying they are current.
+    """
+    listed = {str(value) for value in listed_ids}
+    if provider not in COMPLETE_LISTING_PROVIDERS or not listed:
+        return 0
+    changed = []
+    for row in conn.select("job_postings", domain=f"eq.{domain}", ats_provider=f"eq.{provider}"):
+        posting = _row_to_posting(row)
+        validation = (posting.raw or {}).get("_csg_validation") or {}
+        if posting.external_id in listed or validation.get("current") != "verified":
+            continue
+        posting.raw = {**posting.raw, "_csg_validation": {
+            **validation, "current": "delisted", "delisted_at": _iso(utcnow()),
+            "reason": f"no longer listed on the {provider} board"}}
+        changed.append({**row, "raw_json": posting.raw})
+    if changed:
+        conn.upsert("job_postings", changed, on_conflict="domain,ats_provider,external_id")
+    return len(changed)
+
+
 def get_postings(conn: SupabaseConn, domain: str) -> list[JobPosting]:
     rows = conn.select("job_postings", domain=f"eq.{domain}")
     return [_row_to_posting(r) for r in rows]
@@ -558,10 +611,7 @@ def get_owned_postings(conn: SupabaseConn, domain: str, run_id: str | None = Non
         if (posting.raw.get("_csg_validation") or {}).get("ownership") == "verified"
     ]
     if run_id is not None:
-        postings = [
-            posting for posting in postings
-            if (posting.raw.get("_csg_validation") or {}).get("run_id") == run_id
-        ]
+        postings = [posting for posting in postings if seen_by_run(posting, run_id)]
     return postings
 
 
@@ -571,10 +621,7 @@ def get_validated_postings(
     """Current app-facing roles only; legacy rows remain stored for history."""
     postings = [posting for posting in get_postings(conn, domain) if is_validated_current_posting(posting)]
     if run_id is not None:
-        postings = [
-            posting for posting in postings
-            if (posting.raw.get("_csg_validation") or {}).get("run_id") == run_id
-        ]
+        postings = [posting for posting in postings if seen_by_run(posting, run_id)]
     unique: dict[tuple[str, str], JobPosting] = {}
     for posting in postings:
         canonical_url = (posting.url or "").split("?", 1)[0].rstrip("/").lower()
@@ -692,6 +739,20 @@ def latest_score_for_domain(conn: SupabaseConn, domain: str) -> Optional[dict[st
     return rows[0] if rows else None
 
 
+def score_row(conn: SupabaseConn, domain: str, run_id: str) -> Optional[dict[str, Any]]:
+    rows = conn.select("scores", domain=f"eq.{domain}", run_id=f"eq.{run_id}", limit=1)
+    return rows[0] if rows else None
+
+
+def latest_research_run(conn: SupabaseConn, domain: str, derived_prefix: str) -> Optional[str]:
+    """The newest run that actually researched the company: scores written by a
+    rescore (their ids start with ``derived_prefix``) are not research runs."""
+    rows = conn.select("scores", domain=f"eq.{domain}", order="scored_at.desc",
+                       select="run_id,scored_at", limit=1000)
+    return next((r["run_id"] for r in rows
+                 if r.get("run_id") and not r["run_id"].startswith(derived_prefix)), None)
+
+
 def stalled_companies(conn: SupabaseConn, run_id: str) -> list[str]:
     """Return domains whose latest enrichment checkpoint records a failure.
 
@@ -725,13 +786,14 @@ def stalled_companies(conn: SupabaseConn, run_id: str) -> list[str]:
 
     if found_checkpoints:
         failed = []
-        from .discovery.research import is_field_level_enrichment_reason
+        from .discovery.research import is_field_level_enrichment_reason, operational_stage_failures
 
         for domain, (checkpoint, job_status) in latest.items():
             status = checkpoint.get("status")
             payload = checkpoint.get("payload") or {}
             reason = payload.get("reason")
-            operational = bool(reason) and not is_field_level_enrichment_reason(reason)
+            operational = (bool(reason) and not is_field_level_enrichment_reason(reason)) or bool(
+                operational_stage_failures((payload.get("company") or {}).get("research_outcomes")))
             completeness = payload.get("completeness") or {}
             completeness_status = completeness.get("status", "")
             counts = completeness.get("counts") or {}

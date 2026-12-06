@@ -14,13 +14,17 @@ check rather than failing the whole suite) -- not just "it didn't crash".
 from __future__ import annotations
 
 import zipfile
-from datetime import datetime
+from datetime import datetime, timezone
 from io import BytesIO
 
 import pytest
 
 from csg import db, export_pdf
 from csg.models import Company, JobPosting
+
+# A reading of the employer's board made just now.
+READ_NOW = {"listing_fetched_at": datetime.now(timezone.utc).isoformat(),
+            "board_identity": "linked_from_company_site"}
 
 ACME_COMPANY = Company(
     domain="acme.com", name="Acme Data",
@@ -53,7 +57,7 @@ POSTING = JobPosting(
     title="Senior AI Engineer", location="Atlanta, GA", department="Engineering",
     posted_at=datetime(2026, 11, 1), description="", practice_area="ai_ml", delivery_fit="LATAM",
     raw={"_csg_validation": {"ownership": "verified", "current": "verified",
-                              "active_source": "live_ats_board", "run_id": "t1"}},
+                              "active_source": "live_ats_board", **READ_NOW, "run_id": "t1"}},
 )
 
 QUALIFICATION = {

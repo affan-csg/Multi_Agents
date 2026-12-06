@@ -21,6 +21,10 @@ import pytest
 from csg import db
 from csg.models import Company, JobPosting
 
+# A reading of the employer's board made just now.
+READ_NOW = {"listing_fetched_at": datetime.now(timezone.utc).isoformat(),
+            "board_identity": "linked_from_company_site"}
+
 
 class FakeConn:
     """Minimal stand-in for SupabaseConn: dict tables, PostgREST-ish filters."""
@@ -269,13 +273,13 @@ def test_posting_validation_survives_round_trip_and_scopes_current_run(conn):
             domain="acme.com", ats_provider="lever", external_id="verified",
             title="Engineer", url="https://jobs.lever.co/acme/verified",
             raw={"_csg_validation": {"ownership": "verified", "current": "verified",
-                                      "active_source": "live_ats_board", "run_id": "run-2"}},
+                                      "active_source": "live_ats_board", **READ_NOW, "run_id": "run-2"}},
         ),
         JobPosting(
             domain="acme.com", ats_provider="lever", external_id="stale",
             title="Old Engineer", url="https://jobs.lever.co/acme/stale",
             raw={"_csg_validation": {"ownership": "verified", "current": "verified",
-                                      "active_source": "live_ats_board", "run_id": "run-1"}},
+                                      "active_source": "live_ats_board", **READ_NOW, "run_id": "run-1"}},
         ),
         JobPosting(
             domain="acme.com", ats_provider="lever", external_id="mismatch",
@@ -340,7 +344,7 @@ def test_every_prospect_field_is_exported():
 
     computed_via_helper = {"outreach_ready", "has_linkedin_contact"}
     src = _source(export.to_jsonl)
-    assert "compute_outreach_flags" in src, \
+    assert "_ready_flags" in src and "compute_outreach_flags" in _source(export._ready_flags), \
         "outreach readiness flags are no longer wired into the export"
 
     missing = [f for f in Prospect.model_fields

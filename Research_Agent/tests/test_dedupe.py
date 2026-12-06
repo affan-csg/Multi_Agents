@@ -23,6 +23,8 @@ from csg.discovery.base import CompanyCandidate
 from csg.discovery.resolver import deduplicate_and_resolve
 from csg.models import Company, ProvenanceValue
 
+pytestmark = pytest.mark.usefixtures("lineage_ok")
+
 KEYS = {
     "companies": ("domain",),
     "scores": ("domain", "run_id"),
@@ -341,7 +343,7 @@ def test_site_checkpoint_restores_missing_facts_without_overwriting_stronger_val
     )
 
     restored = discover._restore_site_checkpoint(live, {
-        "profile": {"status": "ok", "extractor": "test"},
+        "profile": {"status": "ok", "extractor": discover.site_profile.EXTRACTOR_VERSION},
         "company": saved.model_dump(mode="json"),
     })
 

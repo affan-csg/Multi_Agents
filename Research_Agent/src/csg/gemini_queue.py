@@ -242,10 +242,11 @@ def generate_content(
         try:
             state = _record(True, total_tokens=tokens)
         except GeminiQueueUnavailable as exc:
+            # The reply is already paid for; the next reservation still fails closed.
             log_event("gemini_queue_unavailable", call_kind=call_kind, run_id=run_id,
                       domain=domain, stage="record_success", error=str(exc),
                       queue_backend="shared_supabase")
-            raise
+            state = {}
         log_event("gemini_request_succeeded", call_kind=call_kind, run_id=run_id, domain=domain,
                   latency_ms=int((time.monotonic() - started) * 1000), current_rpm=state.get("current_rpm"),
                   queue_depth=state.get("queue_depth", 0), total_tokens=tokens)
@@ -419,12 +420,13 @@ async def _generate_content_async_impl(
         tokens = getattr(meta, "total_token_count", None) if meta is not None else None
         try:
             queue_state = await asyncio.to_thread(_record, True, None, None, tokens)
+            state["recorded"] = True
         except GeminiQueueUnavailable as exc:
+            # The reply is already paid for; the next reservation still fails closed.
             log_event("gemini_queue_unavailable", call_kind=call_kind, run_id=run_id,
                       domain=domain, stage="record_success", error=str(exc),
                       queue_backend="shared_supabase")
-            raise
-        state["recorded"] = True
+            queue_state = {}
         log_event("gemini_request_succeeded", call_kind=call_kind, run_id=run_id,
                   domain=domain, latency_ms=int((time.monotonic() - started) * 1000),
                   late_ms=late_ms, current_rpm=queue_state.get("current_rpm"),

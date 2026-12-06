@@ -124,7 +124,7 @@ practice_areas:
     enabled: true
     weight: 1.0
     patterns: [cloud engineer, cloud architect, "\\baws\\b engineer", "\\bazure\\b engineer",
-               "\\bgcp\\b engineer, solutions architect", infrastructure architect,
+               "\\bgcp\\b engineer", solutions architect, infrastructure architect,
                cloud infrastructure]
   software_dev:
     enabled: true

@@ -301,6 +301,7 @@ def execute(
     enrich: Optional[Callable[[Company], Any]] = None,
     load: Optional[Callable[[str], Optional[Company]]] = None,
     rescore: Optional[Callable[[Company], dict[str, Any]]] = None,
+    snapshot: Optional[Callable[[Company, str], Any]] = None,
     timeout_seconds: float = 180.0,
 ) -> dict[str, Any]:
     """Run the plan, or explain why it did not run.
@@ -317,6 +318,11 @@ def execute(
     already saved: the enrich/save outcome for that company stays
     "enriched"/"enriched_with_failure" either way, so a rescoring problem
     never reads as a research problem.
+
+    ``snapshot(company, reason)``, when given, records lineage: before research
+    (``pre_overwrite``; if it raises, no provider call is made and nothing is
+    overwritten) and after ``save`` (``research``; if it raises, the outcome is
+    ``enriched_lineage_missing`` and no rescore runs).
     """
     report: dict[str, Any] = {
         "plan": built.as_dict(),
@@ -343,6 +349,15 @@ def execute(
         if company is None:
             results.append(Result(candidate.domain, "missing_company"))
             continue
+        if snapshot is not None:
+            try:
+                snapshot(company, "pre_overwrite")
+            except Exception as exc:
+                results.append(Result(
+                    candidate.domain, "lineage_unavailable",
+                    failure_reason=f"{type(exc).__name__}: {exc}"[:300],
+                ))
+                continue
         try:
             failure = enrich(company)
         except Exception as exc:  # one company never aborts the batch
@@ -365,7 +380,16 @@ def execute(
                 continue
 
         rescore_report: Optional[dict[str, Any]] = None
-        if rescore is not None:
+        lineage_error: Optional[str] = None
+        if snapshot is not None and save is not None:
+            try:
+                snapshot(load(candidate.domain) or company, "research")
+            except Exception as exc:
+                lineage_error = f"{type(exc).__name__}: {exc}"[:300]
+        if lineage_error is not None:
+            if rescore is not None:
+                rescore_report = {"outcome": "skipped_lineage_unavailable"}
+        elif rescore is not None:
             try:
                 rescore_report = rescore(company)
             except Exception as exc:  # research is already saved -- never lost over this
@@ -374,9 +398,11 @@ def execute(
                     "error": f"{type(exc).__name__}: {exc}"[:300],
                 }
 
+        outcome = "enriched" if failure is None else "enriched_with_failure"
+        if lineage_error is not None:
+            outcome, failure = "enriched_lineage_missing", lineage_error
         results.append(Result(
-            candidate.domain,
-            "enriched" if failure is None else "enriched_with_failure",
+            candidate.domain, outcome,
             failure_reason=failure, summary_status=status, calls=calls,
             rescore=rescore_report,
         ))

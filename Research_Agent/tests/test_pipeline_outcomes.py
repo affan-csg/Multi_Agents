@@ -9,6 +9,8 @@ import pytest
 from csg import pipeline
 from csg.models import Company, JobPosting, ScoreResult
 
+pytestmark = pytest.mark.usefixtures("lineage_ok")
+
 
 class _Fetcher:
     stats = {"hits": 0, "misses": 0}
@@ -274,3 +276,18 @@ def test_finish_run_notes_include_outcome_with_gaps(monkeypatch):
     assert len(finished) == 1
     assert "outcome=completed_with_gaps" in finished[0]["notes"]
     assert "research_incomplete=1" in finished[0]["notes"]
+
+
+@pytest.mark.parametrize("failure", [None, RuntimeError("page reader broke")])
+def test_cited_pages_are_checked_before_scoring_and_never_fail_a_company(monkeypatch, failure):
+    seen = []
+
+    async def confirm(company, reader, *, postings):
+        seen.append((company.domain, reader is not None, len(postings)))
+        if failure:
+            raise failure
+
+    monkeypatch.setattr(pipeline.page_confirmation, "confirm_company", confirm)
+    stats = _run_pipeline(monkeypatch, hiring_signal="unknown", postings=[])
+    assert seen == [("acme.example", True, 0)]
+    assert stats.scored == 1 and stats.failed == 0

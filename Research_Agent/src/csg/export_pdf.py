@@ -39,9 +39,9 @@ from reportlab.platypus import (
     TableStyle,
 )
 
-from . import db
+from . import db, handoff
 from .db import SupabaseConn
-from .models import ProvenanceValue
+from .models import ProvenanceValue, size_text
 
 _STYLES = getSampleStyleSheet()
 _TITLE = ParagraphStyle("ReportTitle", parent=_STYLES["Title"], fontSize=20, spaceAfter=4)
@@ -81,7 +81,9 @@ def _fmt_provenance(pv: Optional[dict[str, Any]] | ProvenanceValue) -> str:
     confidence = pv.get("confidence") or "unknown"
     source = pv.get("source") or "unknown"
     fetched = pv.get("fetched_at")
-    bits = [f"{_esc(value)} ({method}, {confidence} confidence, source: {_esc(source)}"]
+    shown = size_text(pv) if pv.get("range") else value
+    note = ", stated band, not a counted headcount" if pv.get("range") else ""
+    bits = [f"{_esc(shown)} ({method}{note}, {confidence} confidence, source: {_esc(source)}"]
     if fetched:
         bits[0] += f", fetched {_esc(str(fetched)[:10])}"
     bits[0] += ")"
@@ -119,7 +121,14 @@ def _company_detail(conn: SupabaseConn, run_id: str, domain: str) -> Optional[di
     postings = db.get_validated_postings(conn, domain, run_id=run_id)
     qual = db.get_qualification(conn, domain, effective_run_id) if effective_run_id else None
     people = db.get_contacts(conn, domain)
+    held = None
+    if people:
+        decision = handoff.decide(
+            conn, run_id=effective_run_id, company=company, score_row=scores[0] if scores else None,
+            qualification=qual, contacts=people)
+        held = None if decision.ready else decision.reasons
     return {
+        "held": held,
         "company": company,
         "score": scores[0] if scores else None,
         "postings": postings,
@@ -225,6 +234,12 @@ def _build_story(detail: dict[str, Any], run_id: str) -> list:
 
     # --- Contacts ---------------------------------------------------------
     story.append(Paragraph(f"Contacts ({len(contacts)})", _H2))
+    if contacts and detail.get("held"):
+        story.append(Paragraph(
+            "<b>HELD FOR REVIEW -- NOT CLEARED FOR OUTREACH.</b> Listed so a person can look at them; "
+            "do not import, mail or campaign these contacts. Why: "
+            + _esc("; ".join(f"{r['code']}: {r['detail']}" for r in detail["held"])), _MUTED))
+        story.append(Spacer(1, 4))
     if not contacts:
         story.append(Paragraph("No contacts discovered yet for this company.", _MUTED))
     else:

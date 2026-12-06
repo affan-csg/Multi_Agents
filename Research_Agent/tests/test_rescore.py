@@ -21,6 +21,8 @@ from csg import rescore
 from csg.config import load_config
 from csg.models import Company, JobPosting
 
+pytestmark = pytest.mark.usefixtures("lineage_ok")
+
 
 NOW = datetime(2026, 9, 8, tzinfo=timezone.utc)
 
@@ -56,6 +58,11 @@ class _ScoreStore:
             return None
         return max(matches, key=lambda r: r["scored_at"])
 
+    def latest_research_run(self, conn, domain, prefix):
+        rows = sorted((r for (d, rid), r in self.rows.items()
+                       if d == domain and not rid.startswith(prefix)), key=lambda r: r["scored_at"])
+        return rows[-1]["run_id"] if rows else None
+
     def get_scores(self, conn, run_id):
         return [r for (_d, rid), r in self.rows.items() if rid == run_id]
 
@@ -70,6 +77,9 @@ def store(monkeypatch):
     monkeypatch.setattr(rescore.db, "save_score", s.save_score)
     monkeypatch.setattr(rescore.db, "latest_score_for_domain", s.latest_score_for_domain)
     monkeypatch.setattr(rescore.db, "get_validated_postings", lambda conn, domain, run_id=None: [])
+    monkeypatch.setattr(rescore.db, "get_owned_postings", lambda conn, domain, run_id=None: [])
+    monkeypatch.setattr(rescore.db, "score_row", lambda conn, domain, run_id: s.rows.get((domain, run_id)))
+    monkeypatch.setattr(rescore.db, "latest_research_run", s.latest_research_run)
     return s
 
 
@@ -154,6 +164,20 @@ def test_passed_run_id_is_reused_not_replaced(monkeypatch, cfg, store):
     assert again["run_id"] == first["run_id"]
     # still exactly 2 rows: the original baseline + the one rescore row (reused, not duplicated)
     assert len(store.rows) == 2
+
+
+def test_rescore_scores_dated_postings_with_an_aware_now(monkeypatch, cfg, store):
+    """Regression: an aware `now` against naive posting dates raised TypeError."""
+    domain = "acme.com"
+    _seed_baseline(store, domain)
+    monkeypatch.setattr(rescore.db, "get_company", lambda conn, d: _company(d))
+    monkeypatch.setattr(rescore.db, "get_validated_postings", lambda conn, d, run_id=None: [
+        JobPosting(domain=d, external_id="1", title="Senior Machine Learning Engineer",
+                   posted_at=datetime(2026, 9, 1))])
+
+    for now in (NOW, None):
+        result = asyncio.run(rescore.rescore_domain(_FakeConn(), cfg, domain, now=now))
+        assert result["outcome"] == "scored", result
 
 
 # --- score_failed isolation --------------------------------------------------

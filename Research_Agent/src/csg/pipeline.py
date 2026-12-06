@@ -45,10 +45,11 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Callable, Optional
 
-from . import ats, db, delivery
+from . import ats, db, delivery, page_confirmation, snapshots
 from .config import Config
 from .db import SupabaseConn
 from .http import Fetcher
+from . import job_intelligence
 from .jobs_discovery import discover_jobs
 from .models import Company, ScoreResult
 from .research_assessment_generation import refresh_company_assessment_safely
@@ -78,12 +79,16 @@ class Stats:
     # silently indistinguishable from one where ATS coverage was strong.
     job_discovery_methods: dict[str, int] = field(default_factory=dict)
     hiring_signal_unknown: int = 0
+    # Scores saved although their snapshot lineage could not be recorded. They
+    # are never qualified or handed to Outreach (see snapshots.lineage_missing).
+    lineage_missing: int = 0
 
 
 async def _process_one(
     fetcher: Fetcher, conn: SupabaseConn, cfg: Config, company: Company,
     stats: Stats, now: datetime, run_id: str, force: bool,
     ensure_owned: Optional[Callable[[], None]] = None,
+    reader: Optional[page_confirmation.PageReader] = None,
 ) -> None:
     # --- stage 1: detect ATS (unchanged -- cheap, cached, highest precision) ---
     # Stored tokens are hints only: the source page and owner token are
@@ -125,11 +130,9 @@ async def _process_one(
 
     if postings:
         for p in postings:
-            # Department/description give a vague title a second chance, and
-            # every match is kept so practice overlap is not thrown away.
-            keys = cfg.classify(
-                p.title, f"{p.department or ''} {p.description or ''}",
-            )
+            # The department gives a vague title a second chance, and every
+            # match is kept so practice overlap is not thrown away.
+            keys = cfg.classify(p.title, p.department or "")
             p.practice_area = keys[0] if keys else None
             p.practice_areas = keys
             p.raw = {**(p.raw or {}), "practice_areas": keys}
@@ -141,8 +144,19 @@ async def _process_one(
         if ensure_owned:
             ensure_owned()
         db.upsert_postings(conn, postings)
+        if job_result.method == "ats" and job_result.ats_provider:
+            db.mark_delisted_postings(conn, company.domain, job_result.ats_provider,
+                                      [p.external_id for p in postings])
         stats.reqs_fetched += len(postings)
     scoring_postings = [p for p in postings if db.is_validated_current_posting(p)]
+    # What the employer's own current postings state, without a provider call.
+    outcomes = dict(company.research_outcomes or {})
+    intelligence = job_intelligence.build(scoring_postings, db.utcnow())
+    if intelligence:
+        outcomes["_job_intelligence"] = intelligence
+    else:
+        outcomes.pop("_job_intelligence", None)
+    company.research_outcomes = outcomes
     job_data_reason = None
     if not scoring_postings:
         if job_result.hiring_signal == "unknown":
@@ -159,6 +173,11 @@ async def _process_one(
         stats.no_reqs += 1
     else:
         company.status = "ats_found"
+
+    # What the pages cited by high-value claims actually say, recorded before
+    # the research is saved and snapshotted. It annotates; scoring is unchanged.
+    if reader is not None:
+        await page_confirmation.confirm_safely(company, reader, postings=scoring_postings)
 
     if ensure_owned:
         ensure_owned()
@@ -181,12 +200,27 @@ async def _process_one(
         research_status in {"research_incomplete", "needs_review", "partial"}
         and research_verified == 0
     )
+    # Snapshot exactly what scoring is about to receive.
+    snapshot, lineage_error = None, None
+    try:
+        snapshot = snapshots.capture(
+            conn, company, postings, reason="scoring", run_id=run_id, as_of=now,
+        )
+    except snapshots.LineageError as exc:
+        lineage_error = str(exc)
     result: ScoreResult = evaluate(cfg, company, scoring_postings, now)
     if research_is_incomplete:
         result.metrics["research_incomplete"] = True
     if ensure_owned:
         ensure_owned()
-    db.save_score(conn, run_id, result)
+    lineage = snapshots.save_pipeline_score(
+        conn, run_id, result, snapshot, scoring_postings, cfg,
+        as_of=now, capture_error=lineage_error,
+    )
+    unrecorded: dict[str, object] = {}
+    if lineage == snapshots.MISSING:
+        stats.lineage_missing += 1
+        unrecorded["lineage"] = snapshots.MISSING
 
     if result.disqualified:
         company.status = "disqualified"
@@ -204,6 +238,7 @@ async def _process_one(
             "job_discovery_method": job_result.method,
             "hiring_signal": job_result.hiring_signal,
             "posting_count": len(scoring_postings),
+            **unrecorded,
         })
     else:
         company.status = "scored"
@@ -222,6 +257,7 @@ async def _process_one(
         }
         if research_is_incomplete:
             scored_outcome["research_incomplete"] = True
+        scored_outcome.update(unrecorded)
         stats.company_outcomes.append(scored_outcome)
 
     # Contact discovery deliberately does NOT run here. Hunter's free tier is a
@@ -292,7 +328,8 @@ async def run(
         ensure_owned()
     conn.commit()
 
-    async with Fetcher(
+    confirming = (cfg.raw.get("page_confirmation") or {}).get("enabled", True)
+    async with page_confirmation.PageReader() as pages, Fetcher(
         user_agent=h["user_agent"],
         per_host_delay=float(h["per_host_delay_seconds"]),
         timeout=float(h["timeout_seconds"]),
@@ -309,8 +346,20 @@ async def run(
                 try:
                     await _process_one(
                         fetcher, conn, cfg, c, stats, now, run_id, force,
-                        ensure_owned=ensure_owned,
+                        ensure_owned=ensure_owned, reader=pages if confirming else None,
                     )
+                except snapshots.LineageError as exc:
+                    # The earlier score and company status are left in place.
+                    if ensure_owned:
+                        ensure_owned()
+                    stats.failed += 1
+                    stats.company_outcomes.append({
+                        "domain": c.domain,
+                        "outcome": "failed",
+                        "reason": "lineage_unavailable",
+                        "error": str(exc)[:1000],
+                    })
+                    conn.commit()
                 except Exception as exc:  # keep one bad domain from killing the run
                     if ensure_owned:
                         ensure_owned()
@@ -337,7 +386,7 @@ async def run(
     )
     if stats.failed and stats.failed == len(work):
         outcome = "failed"
-    elif stats.failed or incomplete:
+    elif stats.failed or incomplete or stats.lineage_missing:
         outcome = "completed_with_gaps"
     else:
         outcome = "completed"
@@ -346,6 +395,7 @@ async def run(
         f"scored={stats.scored}",
         f"failed={stats.failed}",
         f"research_incomplete={incomplete}",
+        f"lineage_missing={stats.lineage_missing}",
         f"cache hits={fetcher.stats['hits']} misses={fetcher.stats['misses']}",
     ]
     db.finish_run(conn, run_id, notes="; ".join(notes_parts))
