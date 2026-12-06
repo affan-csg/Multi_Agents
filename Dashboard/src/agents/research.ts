@@ -16,7 +16,11 @@ export interface ProvenanceValue<T> {
   fetched_at?: string | null;
   method?: "reported" | "estimated" | "unknown";
   confidence?: "high" | "medium" | "low";
+  /** A headcount source states a band; `value` is then only its lower bound. */
+  range?: { min: number; max: number | null; text?: string } | null;
 }
+
+export { sizeText } from "./size";
 
 export interface EnrichmentCompanySummary {
   status: "complete" | "complete_with_gaps" | "partial" | "needs_review" | "research_incomplete" | "failed";
@@ -78,12 +82,21 @@ export interface RunResult {
   contacts?: { found: number; skipped: number; errors: number; contacts_saved: number; error_details: Record<string, string> } | { error: string } | null;
   auto_qualify_top_n?: number;
   auto_qualify_skipped_tier?: number;
+  /** Tier A/B companies not auto-qualified, with the reasons. */
+  held_for_review?: Record<string, HandoffReason[]>;
+  /** Scores saved without a recorded input snapshot. */
+  lineage_missing?: number;
   qualification_failure_count?: number;
   qualification_failure_reasons?: Record<string, number>;
   duplicates_existing?: number;
   existing_matches?: Array<{ domain: string; matched_by: "domain" | "name" }>;
   company_outcomes?: CompanyRunOutcome[];
   scoring_failures?: number;
+}
+
+export interface HandoffReason {
+  code: string;
+  detail: string;
 }
 
 export interface Region {
@@ -279,7 +292,45 @@ export interface ResearchDossierSource {
   count?: number;
 }
 
+/** One source behind a fact. A page passage was read from the cited page; a
+ *  grounding statement is the search provider's own sentence and is not a quotation. */
+export interface FactReference {
+  publisher: string | null;
+  publisher_kind: string;
+  publisher_kind_label: string;
+  tier: number | null;
+  url: string | null;
+  page_passage: string | null;
+  grounding_statement: string | null;
+  published?: string | null;
+  updated?: string | null;
+  read_at?: string | null;
+  reported_by?: "company_reported" | "independently_reported";
+  page_read: boolean;
+  check_result?: string | null;
+  currency?: string | null;
+  reason?: string | null;
+}
+
+export interface HiringSignals {
+  postings: { active: number; uncertain: number; closed: number };
+  open_roles: number;
+  functions: { function: string; open_roles: number; roles: { title: string; location?: string | null; url?: string | null; read_at?: string | null }[] }[];
+  seniority: Record<string, number>;
+  contract_or_temporary_roles: number;
+  potential_practice_areas: { area: string; open_roles: number }[];
+  external_staffing_stated: { title: string; url?: string | null; sentence: string }[];
+  staffing_need: string;
+  note: string;
+}
+
 export interface ResearchDossierEntry {
+  grade?: "supported" | "corroborated" | "partial" | "weak" | "historical" | "contradicted";
+  grade_label?: string;
+  attribution?: "corroborated" | "independently_reported" | "company_reported" | "none";
+  attribution_label?: string;
+  evidence_class?: string;
+  references?: FactReference[];
   field: string;
   label: string;
   section: string;
@@ -349,6 +400,7 @@ export interface ResearchDossier {
     site_status?: string | null;
   };
   sources: ResearchDossierSource[];
+  hiring_signals?: HiringSignals;
   conflicts: ResearchDossierConflict[];
   limitations: string[];
   counts: { sections: number; facts: number; verified: number; conflicting: number; sources: number };
@@ -491,8 +543,22 @@ export interface CompanyDetail {
   }>;
   outreach_ready?: boolean;
   has_linkedin_contact?: boolean;
+  /** Why the company is or is not ready for Outreach in this run. */
+  handoff?: { ready: boolean; reasons: HandoffReason[] };
+  /** Present when stored contacts are withheld from the response. */
+  handoff_blocked?: { reason: string; reasons?: string[]; contacts_withheld: number };
   research_assessment?: CompanyResearchAssessment | null;
   research_dossier?: ResearchDossierSummary | null;
+}
+
+/** Stored contacts shown to a person for review. Not a hand-off: seeing one
+ *  here says nothing about whether it may be emailed. */
+export interface ReviewContacts {
+  domain: string;
+  review_only: true;
+  outreach_eligible: boolean;
+  reasons: HandoffReason[];
+  review_contacts: CompanyDetail["contacts"];
 }
 
 export interface CompanyFilter {
@@ -687,6 +753,9 @@ export const researchApi = {
 
   companyDetail: (runId: string, domain: string) =>
     req<CompanyDetail>(`/runs/${runId}/companies/${domain}`),
+
+  reviewContacts: (runId: string, domain: string) =>
+    req<ReviewContacts>(`/runs/${runId}/companies/${domain}/review-contacts`),
 
   companyDossier: (runId: string, domain: string) =>
     req<ResearchDossier>(`/runs/${runId}/companies/${domain}/dossier`),

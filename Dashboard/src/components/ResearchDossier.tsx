@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { researchApi, type ResearchDossier, type ResearchDossierEntry, type ResearchDossierSection } from "../agents/research";
+import { researchApi, type FactReference, type ResearchDossier, type ResearchDossierEntry, type ResearchDossierSection } from "../agents/research";
 import { EmptyState, Icon } from "./ui";
 
 function statusTone(entry: ResearchDossierEntry): string {
@@ -27,10 +27,40 @@ function valueText(value: unknown): string {
   }
 }
 
+function dateText(value?: string | null): string | null {
+  if (!value) return null;
+  const d = new Date(value);
+  return Number.isNaN(d.getTime()) ? value : d.toLocaleDateString();
+}
+
+function Reference({ ref_ }: { ref_: FactReference }) {
+  const when = dateText(ref_.updated) ?? dateText(ref_.published);
+  return (
+    <div className="dossier-detail-row">
+      <span className="dossier-detail-key">{ref_.publisher ?? "Source"}</span>
+      <div>
+        <div>
+          {ref_.url ? <a href={ref_.url} target="_blank" rel="noreferrer">{ref_.url}</a> : null}
+          {" "}<span className="meta-chip">{ref_.publisher_kind_label}</span>
+          {when && <span className="meta-chip">{ref_.updated ? "updated" : "published"} {when}</span>}
+        </div>
+        {ref_.page_passage ? (
+          <blockquote className="dossier-excerpt" title="Text read from the cited page">{ref_.page_passage}</blockquote>
+        ) : ref_.grounding_statement ? (
+          <div className="dossier-entry-reason" title="The search provider's own wording; the page was not read">
+            Search provider's statement (not a quotation, page not read): {ref_.grounding_statement}
+          </div>
+        ) : null}
+        {ref_.reason && <div className="dossier-entry-reason">{ref_.reason}</div>}
+      </div>
+    </div>
+  );
+}
+
 function Entry({ entry }: { entry: ResearchDossierEntry }) {
   const [open, setOpen] = useState(false);
   const hasDetails =
-    Boolean(entry.source_url || entry.excerpt || entry.reason || (entry.conflicts && entry.conflicts.length) ||
+    Boolean(entry.references?.length || entry.source_url || entry.excerpt || entry.reason || (entry.conflicts && entry.conflicts.length) ||
       (entry.superseded && entry.superseded.length) || (entry.people && entry.people.length));
   return (
     <div className={`dossier-entry ${statusTone(entry)}`}>
@@ -39,6 +69,11 @@ function Entry({ entry }: { entry: ResearchDossierEntry }) {
         <span className="dossier-status-chip" title={entry.reason || undefined}>
           {entry.status_label || entry.status}
         </span>
+        {entry.grade && (
+          <span className={`dossier-status-chip dossier-grade-${entry.grade}`} title={entry.grade_label}>
+            {entry.grade}
+          </span>
+        )}
       </div>
       {entry.display && <div className="dossier-entry-display">{entry.display}</div>}
       {entry.value !== undefined && entry.value !== null && entry.value !== "" && (
@@ -54,13 +89,26 @@ function Entry({ entry }: { entry: ResearchDossierEntry }) {
       )}
       {open && (
         <div className="dossier-entry-details">
-          {entry.source_url && (
+          {entry.grade_label && (
+            <div className="dossier-detail-row">
+              <span className="dossier-detail-key">Evidence</span>
+              <span>{entry.grade_label}</span>
+            </div>
+          )}
+          {entry.attribution_label && entry.attribution !== "none" && (
+            <div className="dossier-detail-row">
+              <span className="dossier-detail-key">Reported by</span>
+              <span>{entry.attribution_label}</span>
+            </div>
+          )}
+          {(entry.references ?? []).map((r, i) => <Reference key={i} ref_={r} />)}
+          {!entry.references?.length && entry.source_url && (
             <div className="dossier-detail-row">
               <span className="dossier-detail-key">Source</span>
               <a href={entry.source_url} target="_blank" rel="noreferrer">{entry.source_url}</a>
             </div>
           )}
-          {entry.excerpt && (
+          {!entry.references?.length && entry.excerpt && (
             <div className="dossier-detail-row">
               <span className="dossier-detail-key">Excerpt</span>
               <blockquote className="dossier-excerpt">{entry.excerpt}</blockquote>
@@ -185,6 +233,19 @@ export function ResearchDossierPanel({
           {dossier.counts.verified} verified of {dossier.counts.facts} facts · {dossier.counts.sources} sources
           {dossier.counts.conflicting ? ` · ${dossier.counts.conflicting} conflicting` : ""}
         </p>
+        {dossier.hiring_signals && dossier.hiring_signals.open_roles > 0 && (
+          <div className="dossier-hiring">
+            <h4>Current hiring ({dossier.hiring_signals.open_roles} verified open roles)</h4>
+            <ul>
+              {dossier.hiring_signals.functions.map((f) => (
+                <li key={f.function}>
+                  {f.function}: {f.open_roles} ({f.roles.slice(0, 3).map((r) => r.title).join("; ")})
+                </li>
+              ))}
+            </ul>
+            <p className="meta">{dossier.hiring_signals.note} {dossier.hiring_signals.staffing_need}.</p>
+          </div>
+        )}
         {dossier.limitations.length > 0 && (
           <ul className="dossier-limitations">
             {dossier.limitations.map((item, idx) => (

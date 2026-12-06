@@ -181,6 +181,15 @@ export function describeDiscoverResult(
     parts.push(`${contacts.contacts_saved} contact(s) found`);
   }
 
+  const held = Object.keys((run.held_for_review as Record<string, unknown> | undefined) ?? {});
+  if (held.length) {
+    const named = held.slice(0, 5).join(", ") + (held.length > 5 ? ", …" : "");
+    parts.push(`${held.length} held for review before qualification: ${named} (reasons on each company page)`);
+  }
+  if (run.lineage_missing) {
+    parts.push(`${run.lineage_missing} score(s) saved without a recorded input snapshot; not qualified or handed off`);
+  }
+
   const summary = parts.length ? parts.join(" · ") : "Run completed.";
   return problems.length
     ? { tone: "error", message: `${summary}\n${problems.join("\n")}` }

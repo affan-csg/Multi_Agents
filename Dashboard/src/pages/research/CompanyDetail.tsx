@@ -1,8 +1,10 @@
-import { researchApi, type CompanyDetail as Detail, type ProvenanceValue } from "../../agents/research";
+import { researchApi, sizeText, type CompanyDetail as Detail, type ProvenanceValue } from "../../agents/research";
 import { useCachedFetch } from "../../hooks/useCachedFetch";
 import { AtsBadge, Avatar, CompanyDetailSkeleton, EmptyState, Icon, relativeTime } from "../../components/ui";
 import { ResearchAssessmentPanel } from "../../components/ResearchAssessment";
 import { ResearchDossierPanel } from "../../components/ResearchDossier";
+import { HandoffStatus, withheldContactsMessage } from "../../components/HandoffStatus";
+import { HeldContacts } from "../../components/HeldContacts";
 import { companyTypeLabel } from "./companyType";
 
 function provenanceTitle(p: ProvenanceValue<unknown>): string {
@@ -69,6 +71,7 @@ export function CompanyDetail({ runId, domain, busy, onBack, onQualify, onContac
 
   const { company, score, qualification, qualification_attempt: qualAttempt, contacts, postings } = detail;
   const qualificationFailed = !qualification && qualAttempt?.status === "failed";
+  const withheld = withheldContactsMessage(detail);
   const dims = score ? Object.entries(score.dimensions) : [];
   const maxDim = dims.reduce((m, [, v]) => Math.max(m, v), 0) || 1;
 
@@ -113,7 +116,7 @@ export function CompanyDetail({ runId, domain, busy, onBack, onQualify, onContac
               <AtsBadge provider={company.ats_provider} />
             )}
             {detail.outreach_ready && (
-              <span className="meta-chip" title="Has a verified contact email — ready for Outreach">
+              <span className="meta-chip" title="Scored and qualified in this run, adequately evidenced, with a contact email">
                 <Icon name="send" size={14} />
                 Outreach ready
               </span>
@@ -131,7 +134,8 @@ export function CompanyDetail({ runId, domain, busy, onBack, onQualify, onContac
               ? provenanceTitle(company.employee_count)
               : unavailableTitle("Employee count", company.research_outcomes?.employee_range?.reason, company.research_outcomes?.employee_range?.status === "found_but_rejected")}>
               <Icon name="users" size={14} />
-              Employees: {company.employee_count ? company.employee_count.value.toLocaleString() : gapLabel(company.research_outcomes?.employee_range?.status)}
+              Employees: {company.employee_count ? sizeText(company.employee_count) : gapLabel(company.research_outcomes?.employee_range?.status)}
+              {company.employee_count?.range && <span className="hint"> (stated band)</span>}
               {company.employee_count && estimateMark(company.employee_count)}
             </span>
             <span className="meta-chip" title={company.revenue
@@ -198,6 +202,8 @@ export function CompanyDetail({ runId, domain, busy, onBack, onQualify, onContac
           Suppress
         </button>
       </div>
+
+      <HandoffStatus detail={detail} />
 
       <ResearchAssessmentPanel
         assessment={detail.research_assessment}
@@ -325,7 +331,9 @@ export function CompanyDetail({ runId, domain, busy, onBack, onQualify, onContac
           </h3>
           <p className="card-sub">Senior HR & talent contacts discovered for this domain.</p>
 
-          {contacts.length === 0 ? (
+          {withheld ? (
+            <HeldContacts runId={runId} domain={domain} message={withheld} />
+          ) : contacts.length === 0 ? (
             <>
               <EmptyState icon="users" message="No contacts found yet." />
               <button
