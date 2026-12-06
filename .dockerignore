@@ -18,3 +18,5 @@ htmlcov
 build
 dist
 *.egg-info
+# Local-only data (includes production research snapshots); never ship it.
+Research_Agent/data
