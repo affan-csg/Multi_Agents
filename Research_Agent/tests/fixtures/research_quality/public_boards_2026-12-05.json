@@ -1,0 +1,3262 @@
+{
+ "boards": [
+  {
+   "domain": "scale.com",
+   "final_url": "https://apply.workable.com/api/v1/widget/accounts/scale",
+   "job_count": 0,
+   "jobs": [],
+   "kind": "workable",
+   "redirect_chain": [],
+   "status": 200,
+   "token": "scale",
+   "url": "https://apply.workable.com/api/v1/widget/accounts/scale"
+  },
+  {
+   "domain": "scale.com",
+   "final_url": "https://boards-api.greenhouse.io/v1/boards/scaleai/jobs",
+   "job_count": 160,
+   "jobs": [
+    {
+     "first_published": "2026-11-13T12:36:34-05:00",
+     "id": 4753839005,
+     "location": "Colorado Springs, CO; Dayton, OH; Tampa, FL; Washington, DC",
+     "title": "Account Executive, Air Force",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4753839005"
+    },
+    {
+     "first_published": "2026-11-13T12:36:49-05:00",
+     "id": 4753822005,
+     "location": "Detroit, MI; Huntsville, AL",
+     "title": "Account Executive, Army",
+     "updated_at": "2026-12-04T12:54:48-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4753822005"
+    },
+    {
+     "first_published": "2026-11-19T13:45:00-05:00",
+     "id": 4756303005,
+     "location": "Washington, DC",
+     "title": "Account Executive, Defense Intelligence Agency (DIA)",
+     "updated_at": "2026-11-19T13:45:42-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4756303005"
+    },
+    {
+     "first_published": "2026-11-12T17:26:32-05:00",
+     "id": 4753798005,
+     "location": "San Diego, CA; Washington, DC",
+     "title": "Account Executive, Navy",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4753798005"
+    },
+    {
+     "first_published": "2026-07-09T12:47:20-04:00",
+     "id": 4713532005,
+     "location": "Colorado Springs, CO; Los Angeles, CA; Washington, DC",
+     "title": "Account Executive, Space Force",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4713532005"
+    },
+    {
+     "first_published": "2026-11-09T14:34:29-05:00",
+     "id": 4752554005,
+     "location": "New York, NY; San Francisco, CA; Washington, DC",
+     "title": "AI Policy Lead",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4752554005"
+    },
+    {
+     "first_published": "2026-10-16T14:44:43-04:00",
+     "id": 4744402005,
+     "location": "United States",
+     "title": "AI Safety Residency \u2014 Scale Labs Preparedness & Policy (SLPreP)",
+     "updated_at": "2026-11-24T01:59:56-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4744402005"
+    },
+    {
+     "first_published": "2026-11-06T09:23:21-05:00",
+     "id": 4751059005,
+     "location": "Kuwait City, Kuwait",
+     "title": "Applied AI Engineer",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4751059005"
+    },
+    {
+     "first_published": "2026-10-23T16:20:11-04:00",
+     "id": 4747295005,
+     "location": "United States",
+     "title": "Creative Advisor - Human Frontier Collective",
+     "updated_at": "2026-11-21T16:12:17-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4747295005"
+    },
+    {
+     "first_published": "2026-08-21T15:04:22-04:00",
+     "id": 4725509005,
+     "location": "San Francisco, CA; New York, NY",
+     "title": "Data Acquisition Lead, Frontier Environments",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4725509005"
+    },
+    {
+     "first_published": "2026-11-04T13:16:27-05:00",
+     "id": 4750929005,
+     "location": "San Francisco, CA; New York, NY",
+     "title": "Data Quality & Operations Lead, Gen AI",
+     "updated_at": "2026-11-23T15:35:47-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4750929005"
+    },
+    {
+     "first_published": "2026-03-18T17:34:04-04:00",
+     "id": 4674863005,
+     "location": "Washington, DC",
+     "title": "DevOps Engineer, Infrastructure & Security",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4674863005"
+    },
+    {
+     "first_published": "2026-11-20T18:58:03-05:00",
+     "id": 4757137005,
+     "location": "Washington, DC",
+     "title": "Director & AGC, U.S. Public Sector",
+     "updated_at": "2026-11-20T19:04:58-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4757137005"
+    },
+    {
+     "first_published": "2026-11-20T14:45:37-05:00",
+     "id": 4757344005,
+     "location": "San Francisco, CA; New York, NY",
+     "title": "Director, Business Finance",
+     "updated_at": "2026-11-20T14:45:37-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4757344005"
+    },
+    {
+     "first_published": "2026-10-28T15:34:13-04:00",
+     "id": 4748330005,
+     "location": "San Francisco, CA; New York, NY",
+     "title": "Director of Partner Marketing",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4748330005"
+    },
+    {
+     "first_published": "2026-11-06T09:39:07-05:00",
+     "id": 4751057005,
+     "location": "Kuwait City, Kuwait",
+     "title": "Engagement Manager",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4751057005"
+    },
+    {
+     "first_published": "2026-04-21T16:13:07-04:00",
+     "id": 4687384005,
+     "location": "Honolulu, HI",
+     "title": "Engagement Manager (Hawaii), Public Sector",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4687384005"
+    },
+    {
+     "first_published": "2026-08-24T13:02:05-04:00",
+     "id": 4726264005,
+     "location": "Washington, DC",
+     "title": "Engagement Manager (Homeland Layered Defense), Public Sector",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4726264005"
+    },
+    {
+     "first_published": "2026-05-04T18:29:31-04:00",
+     "id": 4692188005,
+     "location": "Washington, DC",
+     "title": "Engagement Manager, Public Sector",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4692188005"
+    },
+    {
+     "first_published": "2026-08-05T18:54:18-04:00",
+     "id": 4721010005,
+     "location": "Colorado Springs, CO",
+     "title": "Engagement Manager, Public Sector (CO Springs)",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4721010005"
+    },
+    {
+     "first_published": "2026-10-12T18:35:43-04:00",
+     "id": 4742967005,
+     "location": "Miami, FL",
+     "title": "Engagement Manager, Public Sector (Miami, FL)",
+     "updated_at": "2026-12-02T17:23:50-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4742967005"
+    },
+    {
+     "first_published": "2026-08-21T11:30:18-04:00",
+     "id": 4725926005,
+     "location": "Omaha, NE",
+     "title": "Engagement Manager, Public Sector (Midwest)",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4725926005"
+    },
+    {
+     "first_published": "2026-09-15T10:08:35-04:00",
+     "id": 4733702005,
+     "location": "New York, NY",
+     "title": "Engineering Manager, Customer Platform (GenAI)",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4733702005"
+    },
+    {
+     "first_published": "2026-09-09T14:44:54-04:00",
+     "id": 4732365005,
+     "location": "Washington, DC",
+     "title": "Engineering Manager, Frontier AI Infrastructure - Public Sector ",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4732365005"
+    },
+    {
+     "first_published": "2026-06-25T17:17:25-04:00",
+     "id": 4709132005,
+     "location": "Riyadh, Saudi Arabia",
+     "title": "Engineering Manager, Saudi Arabia",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4709132005"
+    },
+    {
+     "first_published": "2026-10-01T19:38:55-04:00",
+     "id": 4739727005,
+     "location": "San Francisco, CA; New York, NY",
+     "title": "Enterprise Account Based Marketing Lead",
+     "updated_at": "2026-11-30T13:50:12-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4739727005"
+    },
+    {
+     "first_published": "2026-01-07T14:39:46-05:00",
+     "id": 4646946005,
+     "location": "San Francisco, CA",
+     "title": "Enterprise Account Executive",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4646946005"
+    },
+    {
+     "first_published": "2026-04-28T17:17:58-04:00",
+     "id": 4689917005,
+     "location": "New York, NY; San Francisco, CA",
+     "title": "Enterprise Account Executive (Financial Services)",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4689917005"
+    },
+    {
+     "first_published": "2026-04-28T17:20:12-04:00",
+     "id": 4689919005,
+     "location": "New York, NY; San Francisco, CA",
+     "title": "Enterprise Account Executive (Healthcare & Life Sciences)",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4689919005"
+    },
+    {
+     "first_published": "2026-10-07T12:44:04-04:00",
+     "id": 4741087005,
+     "location": "New York, NY; San Francisco, CA",
+     "title": "Enterprise AI Development Strategist",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4741087005"
+    },
+    {
+     "first_published": "2026-08-19T17:29:57-04:00",
+     "id": 4725451005,
+     "location": "San Francisco, CA; New York, NY",
+     "title": "Enterprise Pricing Manager",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4725451005"
+    },
+    {
+     "first_published": "2026-12-02T16:14:43-05:00",
+     "id": 4760224005,
+     "location": "San Francisco, CA",
+     "title": "Executive Assistant, Enterprise GTM",
+     "updated_at": "2026-12-02T16:17:07-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4760224005"
+    },
+    {
+     "first_published": "2026-07-22T15:12:01-04:00",
+     "id": 4717648005,
+     "location": "Honolulu, HI; Omaha, NE; St. Louis, MO; Washington, DC",
+     "title": "Field Engineer, Public Sector",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4717648005"
+    },
+    {
+     "first_published": "2026-10-12T12:57:07-04:00",
+     "id": 4741462005,
+     "location": "San Francisco, CA; New York, NY",
+     "title": "Field Marketing & Events Manager",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4741462005"
+    },
+    {
+     "first_published": "2025-05-17T01:22:04-04:00",
+     "id": 4565836005,
+     "location": "Canada; United Kingdom; United States",
+     "title": "Finance Fellow - Human Frontier Collective",
+     "updated_at": "2026-11-24T00:53:19-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4565836005"
+    },
+    {
+     "first_published": "2026-05-12T18:57:16-04:00",
+     "id": 4688021005,
+     "location": "San Francisco, CA",
+     "title": "Finance Systems Integration Lead",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4688021005"
+    },
+    {
+     "first_published": "2026-03-13T13:46:38-04:00",
+     "id": 4673051005,
+     "location": "New York, NY",
+     "title": "Forward Deployed Product Manager, Enterprise",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4673051005"
+    },
+    {
+     "first_published": "2026-01-19T06:07:50-05:00",
+     "id": 4644742005,
+     "location": "London, UK",
+     "title": "Forward Deployed Product Manager, Enterprise",
+     "updated_at": "2026-12-02T10:42:47-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4644742005"
+    },
+    {
+     "first_published": "2026-07-14T15:15:47-04:00",
+     "id": 4713648005,
+     "location": "New York, NY; Washington, DC",
+     "title": "Forward Deployed Product Manager, Public Sector",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4713648005"
+    },
+    {
+     "first_published": "2024-10-09T16:46:02-04:00",
+     "id": 4481921005,
+     "location": "Austin, TX; Colorado Springs, CO; Honolulu, HI; Omaha, NE; St. Louis, MO; Washington, DC",
+     "title": "Forward Deployed Software Engineer, Public Sector",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4481921005"
+    },
+    {
+     "first_published": "2026-10-16T09:16:59-04:00",
+     "id": 4743438005,
+     "location": "London, UK",
+     "title": "Frontier Agent Engineering Manager, Enterprise",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4743438005"
+    },
+    {
+     "first_published": "2026-01-27T06:48:33-05:00",
+     "id": 4602177005,
+     "location": "San Francisco, CA",
+     "title": "Frontier Agent Engineering Manager, Enterprise",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4602177005"
+    },
+    {
+     "first_published": "2026-10-27T09:08:16-04:00",
+     "id": 4747506005,
+     "location": "New York, NY",
+     "title": "Frontier Agent Engineering Manager, Enterprise",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4747506005"
+    },
+    {
+     "first_published": "2026-07-31T19:25:12-04:00",
+     "id": 4720573005,
+     "location": "San Francisco, CA",
+     "title": "Frontier Agents Engineer (Applied AI)",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4720573005"
+    },
+    {
+     "first_published": "2026-05-15T19:50:50-04:00",
+     "id": 4694861005,
+     "location": "San Francisco, CA",
+     "title": "Frontier Agents Engineer (Forward Deployed Engineering)",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4694861005"
+    },
+    {
+     "first_published": "2026-04-20T19:36:57-04:00",
+     "id": 4687052005,
+     "location": "San Francisco, CA; New York, NY",
+     "title": "Frontier Data Strategist",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4687052005"
+    },
+    {
+     "first_published": "2026-11-06T03:05:29-05:00",
+     "id": 4751645005,
+     "location": "Kuwait City, Kuwait",
+     "title": "Full-Stack Software Engineer, (Forward Deployed), GPS",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4751645005"
+    },
+    {
+     "first_published": "2026-09-03T17:16:27-04:00",
+     "id": 4730306005,
+     "location": "Mexico City, MX",
+     "title": "GenAI Compliance Operations & Programs Associate ",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4730306005"
+    },
+    {
+     "first_published": "2026-09-30T14:49:53-04:00",
+     "id": 4738221005,
+     "location": "San Francisco, CA",
+     "title": "Global Head of Workplace",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4738221005"
+    },
+    {
+     "first_published": "2026-11-03T14:42:58-05:00",
+     "id": 4749989005,
+     "location": "San Francisco, CA; New York, NY",
+     "title": "Growth Program Manager ",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4749989005"
+    },
+    {
+     "first_published": "2026-08-03T18:30:58-04:00",
+     "id": 4720975005,
+     "location": "San Francisco, CA; New York, NY",
+     "title": "Growth Recruiter, High Volume - Contract",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4720975005"
+    },
+    {
+     "first_published": "2026-06-01T18:25:45-04:00",
+     "id": 4701543005,
+     "location": "San Francisco, CA; New York, NY",
+     "title": "Growth Strategy & Operations Lead",
+     "updated_at": "2026-11-20T15:11:24-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4701543005"
+    },
+    {
+     "first_published": "2026-07-24T13:24:17-04:00",
+     "id": 4717574005,
+     "location": "London, UK",
+     "title": "GTM Business Operations Associate",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4717574005"
+    },
+    {
+     "first_published": "2026-10-30T18:32:28-04:00",
+     "id": 4748981005,
+     "location": "San Francisco, CA",
+     "title": "Head of Corporate Accounting",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4748981005"
+    },
+    {
+     "first_published": "2026-11-18T13:03:19-05:00",
+     "id": 4755784005,
+     "location": "London, UK",
+     "title": "Head of EMEA Policy",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4755784005"
+    },
+    {
+     "first_published": "2026-10-14T14:29:40-04:00",
+     "id": 4743368005,
+     "location": "San Francisco, CA",
+     "title": "Head of Strategic Partnerships, Global Systems Integrators",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4743368005"
+    },
+    {
+     "first_published": "2026-10-13T14:44:43-04:00",
+     "id": 4743370005,
+     "location": "San Francisco, CA",
+     "title": "Head of Strategic Partnerships, Labs",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4743370005"
+    },
+    {
+     "first_published": "2026-12-01T05:40:10-05:00",
+     "id": 4758824005,
+     "location": "Dubai, UAE",
+     "title": "HR Generalist ",
+     "updated_at": "2026-12-03T08:15:22-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4758824005"
+    },
+    {
+     "first_published": "2026-12-01T05:48:41-05:00",
+     "id": 4759479005,
+     "location": "Dubai, UAE",
+     "title": "HR Ops Generalist",
+     "updated_at": "2026-12-03T08:15:46-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4759479005"
+    },
+    {
+     "first_published": "2026-10-20T06:20:20-04:00",
+     "id": 4745021005,
+     "location": "London, UK",
+     "title": "Infrastructure Software Engineer, Apps Platform",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4745021005"
+    },
+    {
+     "first_published": "2026-02-23T19:15:38-05:00",
+     "id": 4665557005,
+     "location": "San Francisco, CA; New York, NY",
+     "title": "Infrastructure Software Engineer, Enterprise GenAI",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4665557005"
+    },
+    {
+     "first_published": "2026-06-10T14:42:38-04:00",
+     "id": 4704551005,
+     "location": "Washington, DC",
+     "title": "IT Systems Engineer",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4704551005"
+    },
+    {
+     "first_published": "2025-10-09T01:26:53-04:00",
+     "id": 4565834005,
+     "location": "Canada; United Kingdom; United States",
+     "title": "Legal Fellow - Human Frontier Collective",
+     "updated_at": "2026-11-24T00:53:48-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4565834005"
+    },
+    {
+     "first_published": "2025-11-18T17:39:10-05:00",
+     "id": 4631848005,
+     "location": "Denver, CO; Honolulu, HI; Washington, DC",
+     "title": "Machine Learning Engineer, Public Sector",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4631848005"
+    },
+    {
+     "first_published": "2026-02-12T18:42:31-05:00",
+     "id": 4660340005,
+     "location": "Canada; United Kingdom; United States",
+     "title": "Machine Learning Fellow - Human Frontier Collective",
+     "updated_at": "2026-11-23T19:05:09-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4660340005"
+    },
+    {
+     "first_published": "2026-10-19T14:23:09-04:00",
+     "id": 4735665005,
+     "location": "New York, NY; San Francisco, CA",
+     "title": "Machine Learning Research Intern (Summer 2027)",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4735665005"
+    },
+    {
+     "first_published": "2026-08-26T14:51:42-04:00",
+     "id": 4728014005,
+     "location": "San Francisco, CA; Seattle, WA; New York, NY",
+     "title": "Machine Learning Research Scientist, Evaluations",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4728014005"
+    },
+    {
+     "first_published": "2025-02-11T00:40:13-05:00",
+     "id": 4528009005,
+     "location": "San Francisco, CA; Seattle, WA; New York, NY",
+     "title": "Machine Learning Research Scientist, Post-Training",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4528009005"
+    },
+    {
+     "first_published": "2025-07-30T15:15:34-04:00",
+     "id": 4591782005,
+     "location": "Canada; United Kingdom; United States",
+     "title": "Medical Fellow - Human Frontier Collective",
+     "updated_at": "2026-11-24T00:53:02-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4591782005"
+    },
+    {
+     "first_published": "2025-03-10T14:15:35-04:00",
+     "id": 4534631005,
+     "location": "San Francisco, CA; Seattle, WA; New York, NY",
+     "title": "ML Research Engineer, ML Systems",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4534631005"
+    },
+    {
+     "first_published": "2026-12-03T14:09:12-05:00",
+     "id": 4760481005,
+     "location": "San Francisco, CA; Seattle, WA; New York, NY",
+     "title": "NeurIPS 2026 - Job Application",
+     "updated_at": "2026-12-03T14:09:12-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4760481005"
+    },
+    {
+     "first_published": "2025-08-22T09:24:20-04:00",
+     "id": 4599202005,
+     "location": "Washington, DC",
+     "title": "Principal Architect",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4599202005"
+    },
+    {
+     "first_published": "2026-11-05T06:32:33-05:00",
+     "id": 4751159005,
+     "location": "London, UK",
+     "title": "Principal Software Engineer, GPS",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4751159005"
+    },
+    {
+     "first_published": "2026-11-06T08:40:26-05:00",
+     "id": 4751108005,
+     "location": "Kuwait City, Kuwait",
+     "title": "Product Manager, AI Applications",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4751108005"
+    },
+    {
+     "first_published": "2026-05-27T12:58:04-04:00",
+     "id": 4699779005,
+     "location": "New York, NY; San Francisco, CA",
+     "title": "Product Manager, Core Platform",
+     "updated_at": "2026-12-01T15:14:51-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4699779005"
+    },
+    {
+     "first_published": "2025-09-03T21:39:24-04:00",
+     "id": 4589749005,
+     "location": "Doha, Qatar ; Dubai, UAE",
+     "title": "Product Manager of AI Applications, Global Public Sector",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4589749005"
+    },
+    {
+     "first_published": "2026-01-16T05:19:19-05:00",
+     "id": 4650514005,
+     "location": "Riyadh, Saudi Arabia",
+     "title": "Product Manager of AI Applications, Global Public Sector",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4650514005"
+    },
+    {
+     "first_published": "2026-10-28T12:57:01-04:00",
+     "id": 4748328005,
+     "location": "San Francisco, CA; New York, NY",
+     "title": "Product Marketing Lead, Enterprise",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4748328005"
+    },
+    {
+     "first_published": "2026-08-03T18:24:28-04:00",
+     "id": 4720969005,
+     "location": "San Francisco, CA; New York, NY",
+     "title": "Program Manager - Growth Operations, Contract",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4720969005"
+    },
+    {
+     "first_published": "2026-10-06T16:38:07-04:00",
+     "id": 4740975005,
+     "location": "London, UK",
+     "title": "Public Sector Lead, Central & Local Government ",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4740975005"
+    },
+    {
+     "first_published": "2026-05-08T14:39:18-04:00",
+     "id": 4693078005,
+     "location": "United States",
+     "title": "Research Advisor - Human Frontier Collective",
+     "updated_at": "2026-11-25T02:03:57-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4693078005"
+    },
+    {
+     "first_published": "2026-03-20T14:48:59-04:00",
+     "id": 4675684005,
+     "location": "San Francisco, CA",
+     "title": "Research Scientist, AI Safety and Alignment",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4675684005"
+    },
+    {
+     "first_published": "2026-10-02T12:59:34-04:00",
+     "id": 4740043005,
+     "location": "San Francisco, CA",
+     "title": "Revenue Operations Manager",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4740043005"
+    },
+    {
+     "first_published": "2026-01-12T12:35:59-05:00",
+     "id": 4646888005,
+     "location": "New York, NY; San Francisco, CA; Seattle, WA; Washington, DC",
+     "title": "Security Engineer, Infrastructure",
+     "updated_at": "2026-12-01T16:42:43-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4646888005"
+    },
+    {
+     "first_published": "2025-12-22T16:11:59-05:00",
+     "id": 4643029005,
+     "location": "New York, NY; San Francisco, CA; Seattle, WA; Washington, DC",
+     "title": "Security Engineer, Product Security",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4643029005"
+    },
+    {
+     "first_published": "2026-11-04T12:46:00-05:00",
+     "id": 4751081005,
+     "location": "London, UK",
+     "title": "Senior Applied AI Engineer",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4751081005"
+    },
+    {
+     "first_published": "2026-11-10T09:48:49-05:00",
+     "id": 4751149005,
+     "location": "Kuwait City, Kuwait",
+     "title": "Senior Applied AI Engineer",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4751149005"
+    },
+    {
+     "first_published": "2026-09-02T14:44:20-04:00",
+     "id": 4729899005,
+     "location": "Washington, DC",
+     "title": "Senior Data Analyst, Public Sector",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4729899005"
+    },
+    {
+     "first_published": "2026-07-10T22:29:10-04:00",
+     "id": 4713597005,
+     "location": "Washington, DC",
+     "title": "Senior Data Engineer, Public Sector",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4713597005"
+    },
+    {
+     "first_published": "2026-11-25T16:39:28-05:00",
+     "id": 4758383005,
+     "location": "San Francisco, CA; New York, NY",
+     "title": "Senior Director, Solutions Architecture & Advisory, Enterprise GTM",
+     "updated_at": "2026-11-25T16:39:28-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4758383005"
+    },
+    {
+     "first_published": "2026-11-12T13:07:34-05:00",
+     "id": 4753437005,
+     "location": "Kuwait City, Kuwait",
+     "title": "Senior Engineering Manager, Kuwait",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4753437005"
+    },
+    {
+     "first_published": "2026-07-31T19:28:08-04:00",
+     "id": 4720478005,
+     "location": "San Francisco, CA",
+     "title": "Senior Frontier Agents Engineer (Applied AI)",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4720478005"
+    },
+    {
+     "first_published": "2026-05-15T19:52:00-04:00",
+     "id": 4694863005,
+     "location": "San Francisco, CA",
+     "title": "Senior Frontier Agents Engineer (Forward Deployed Engineering)",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4694863005"
+    },
+    {
+     "first_published": "2026-11-06T03:05:16-05:00",
+     "id": 4751635005,
+     "location": "Kuwait City, Kuwait",
+     "title": "Senior Full-Stack Software Engineer, (Forward deployed), GPS",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4751635005"
+    },
+    {
+     "first_published": "2026-03-24T12:50:34-04:00",
+     "id": 4673310005,
+     "location": "London, UK",
+     "title": "Senior Full-Stack Software Engineer, (Forward Deployed), GPS",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4673310005"
+    },
+    {
+     "first_published": "2026-09-02T14:15:03-04:00",
+     "id": 4729979005,
+     "location": "London, UK",
+     "title": "Senior Infrastructure Software Engineer, Apps Platform",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4729979005"
+    },
+    {
+     "first_published": "2025-08-20T19:23:26-04:00",
+     "id": 4599700005,
+     "location": "New York, NY; San Francisco, CA",
+     "title": "Senior Infrastructure Software Engineer, Enterprise AI",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4599700005"
+    },
+    {
+     "first_published": "2026-09-10T13:36:42-04:00",
+     "id": 4732798005,
+     "location": "Denver, CO; Honolulu, HI; Washington, DC",
+     "title": "Senior Machine Learning Engineer, Public Sector",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4732798005"
+    },
+    {
+     "first_published": "2026-07-24T12:44:59-04:00",
+     "id": 4718431005,
+     "location": "San Francisco, CA; New York, NY",
+     "title": "Senior Manager, Research Scientist",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4718431005"
+    },
+    {
+     "first_published": "2026-07-31T13:51:03-04:00",
+     "id": 4720422005,
+     "location": "Austin, TX; Colorado Springs, CO; Honolulu, HI; Omaha, NE; St. Louis, MO; Washington, DC",
+     "title": "Senior Mission Software Engineer, Public Sector",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4720422005"
+    },
+    {
+     "first_published": "2026-09-03T17:25:15-04:00",
+     "id": 4729620005,
+     "location": "London, UK",
+     "title": "Senior Product Design Manager, Enterprise",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4729620005"
+    },
+    {
+     "first_published": "2026-08-06T13:54:57-04:00",
+     "id": 4721008005,
+     "location": "New York, NY",
+     "title": "Senior Product Design Manager, Enterprise",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4721008005"
+    },
+    {
+     "first_published": "2026-12-01T11:32:31-05:00",
+     "id": 4758377005,
+     "location": "San Francisco, CA",
+     "title": "Senior Quality Software Engineer, Agentic Applications ",
+     "updated_at": "2026-12-01T11:32:31-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4758377005"
+    },
+    {
+     "first_published": "2026-07-14T16:12:46-04:00",
+     "id": 4714509005,
+     "location": "San Francisco, CA; New York, NY",
+     "title": "Senior Software Engineer, Agent Oversight",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4714509005"
+    },
+    {
+     "first_published": "2026-08-20T14:17:48-04:00",
+     "id": 4725133005,
+     "location": "Doha, Qatar ",
+     "title": "Senior Software Engineer, AI Operations, GPS",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4725133005"
+    },
+    {
+     "first_published": "2026-10-01T18:18:20-04:00",
+     "id": 4739920005,
+     "location": "San Francisco, CA; New York, NY",
+     "title": "Senior Software Engineer, Orchestration Platform",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4739920005"
+    },
+    {
+     "first_published": "2026-09-03T14:53:30-04:00",
+     "id": 4730512005,
+     "location": "San Francisco, CA; New York, NY",
+     "title": "Senior Software Engineer, Platform",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4730512005"
+    },
+    {
+     "first_published": "2026-05-15T19:55:32-04:00",
+     "id": 4694869005,
+     "location": "San Francisco, CA; New York, NY",
+     "title": "Senior Staff Frontier Agents Engineer",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4694869005"
+    },
+    {
+     "first_published": "2026-02-10T12:09:09-05:00",
+     "id": 4658162005,
+     "location": "San Francisco, CA; New York, NY",
+     "title": "Senior/Staff Machine Learning Research Engineer, General Agents, Enterprise GenAI",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4658162005"
+    },
+    {
+     "first_published": "2024-10-25T17:38:01-04:00",
+     "id": 4488520005,
+     "location": "San Francisco, CA; Seattle, WA; New York, NY",
+     "title": "Senior / Staff Machine Learning Research Scientist, Agents",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4488520005"
+    },
+    {
+     "first_published": "2026-03-16T18:49:50-04:00",
+     "id": 4673771005,
+     "location": "San Francisco, CA; St. Louis, MO; New York, NY; Washington, DC",
+     "title": "Software Engineer, ARC Team",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4673771005"
+    },
+    {
+     "first_published": "2025-01-07T14:37:44-05:00",
+     "id": 4513943005,
+     "location": "New York, NY; San Francisco, CA",
+     "title": "Software Engineer, Enterprise AI",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4513943005"
+    },
+    {
+     "first_published": "2024-02-15T11:18:14-05:00",
+     "id": 4363623005,
+     "location": "San Francisco, CA; St. Louis, MO; New York, NY; Washington, DC",
+     "title": "Software Engineer, Frontier AI Infrastructure",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4363623005"
+    },
+    {
+     "first_published": "2026-09-14T09:13:08-04:00",
+     "id": 4730834005,
+     "location": "Doha, Qatar ",
+     "title": "Software Engineering Intern (Summer 2027) ",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4730834005"
+    },
+    {
+     "first_published": "2026-09-04T12:00:19-04:00",
+     "id": 4730845005,
+     "location": "San Francisco, CA",
+     "title": "Software Engineering Intern (Summer 2027) ",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4730845005"
+    },
+    {
+     "first_published": "2026-09-14T09:11:20-04:00",
+     "id": 4730862005,
+     "location": "London, UK",
+     "title": "Software Engineer - New Grad",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4730862005"
+    },
+    {
+     "first_published": "2026-09-04T11:59:59-04:00",
+     "id": 4730836005,
+     "location": "San Francisco, CA",
+     "title": "Software Engineer - New Grad",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4730836005"
+    },
+    {
+     "first_published": "2026-09-14T09:09:35-04:00",
+     "id": 4730851005,
+     "location": "Doha, Qatar ",
+     "title": "Software Engineer - New Grad",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4730851005"
+    },
+    {
+     "first_published": "2026-09-23T13:55:35-04:00",
+     "id": 4736426005,
+     "location": "San Francisco, CA",
+     "title": "Software Engineer, Public Sector - New Grad",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4736426005"
+    },
+    {
+     "first_published": "2025-04-22T16:27:54-04:00",
+     "id": 4554440005,
+     "location": "San Francisco, CA; New York, NY",
+     "title": "Solutions Architect, Enterprise",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4554440005"
+    },
+    {
+     "first_published": "2026-02-17T15:22:53-05:00",
+     "id": 4663481005,
+     "location": "Washington, DC",
+     "title": "Solutions Engineer (Clearance Required)",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4663481005"
+    },
+    {
+     "first_published": "2026-07-30T17:32:20-04:00",
+     "id": 4720050005,
+     "location": "London, UK",
+     "title": "Staff Applied AI Engineer",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4720050005"
+    },
+    {
+     "first_published": "2026-07-31T19:28:42-04:00",
+     "id": 4720487005,
+     "location": "San Francisco, CA",
+     "title": "Staff Frontier Agents Engineer (Applied AI)",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4720487005"
+    },
+    {
+     "first_published": "2026-05-15T19:54:36-04:00",
+     "id": 4694865005,
+     "location": "San Francisco, CA",
+     "title": "Staff Frontier Agents Engineer (Forward Deployed Engineering)",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4694865005"
+    },
+    {
+     "first_published": "2026-01-30T17:10:50-05:00",
+     "id": 4654382005,
+     "location": "Denver, CO; Washington, DC",
+     "title": "Staff Machine Learning Engineer, Public Sector",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4654382005"
+    },
+    {
+     "first_published": "2026-08-14T12:31:30-04:00",
+     "id": 4724276005,
+     "location": "New York, NY; Washington, DC",
+     "title": "Staff Product Designer",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4724276005"
+    },
+    {
+     "first_published": "2026-09-24T15:27:21-04:00",
+     "id": 4735360005,
+     "location": "London, UK",
+     "title": "Staff Product Designer, Enterprise",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4735360005"
+    },
+    {
+     "first_published": "2026-07-29T14:10:45-04:00",
+     "id": 4718917005,
+     "location": "New York, NY",
+     "title": "Staff Product Designer, Enterprise",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4718917005"
+    },
+    {
+     "first_published": "2025-08-06T16:00:52-04:00",
+     "id": 4565769005,
+     "location": "London, UK",
+     "title": " Staff Product Designer, Global Public Sector",
+     "updated_at": "2026-12-03T06:30:03-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4565769005"
+    },
+    {
+     "first_published": "2025-08-06T16:00:51-04:00",
+     "id": 4565768005,
+     "location": "Doha, Qatar ; Dubai, UAE; London, UK",
+     "title": "Staff Product Designer, Global Public Sector",
+     "updated_at": "2026-11-25T12:30:56-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4565768005"
+    },
+    {
+     "first_published": "2025-10-14T15:48:32-04:00",
+     "id": 4612403005,
+     "location": "New York, NY; San Francisco, CA; Washington, DC",
+     "title": "Staff Product Manager, Agentic Platform",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4612403005"
+    },
+    {
+     "first_published": "2026-07-14T16:14:32-04:00",
+     "id": 4714527005,
+     "location": "San Francisco, CA; New York, NY",
+     "title": "Staff/Senior Machine Learning Research Engineer, Intelligent Systems",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4714527005"
+    },
+    {
+     "first_published": "2026-11-05T17:26:46-05:00",
+     "id": 4750028005,
+     "location": "San Francisco, CA; New York, NY",
+     "title": "Staff Software Engineer, AI Developer Tooling",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4750028005"
+    },
+    {
+     "first_published": "2026-01-15T14:03:32-05:00",
+     "id": 4649903005,
+     "location": "San Francisco, CA; New York, NY",
+     "title": "Staff Software Engineer, Data Platform",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4649903005"
+    },
+    {
+     "first_published": "2025-05-27T16:25:29-04:00",
+     "id": 4569678005,
+     "location": "San Francisco, CA; New York, NY",
+     "title": "Staff Software Engineer, Enterprise GenAI",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4569678005"
+    },
+    {
+     "first_published": "2026-07-09T14:54:54-04:00",
+     "id": 4713608005,
+     "location": "New York, NY; San Francisco, CA; Seattle, WA; New York, NY",
+     "title": "Staff Software Engineer, Full Stack - Gen AI ",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4713608005"
+    },
+    {
+     "first_published": "2026-03-31T14:17:09-04:00",
+     "id": 4674913005,
+     "location": "San Francisco, CA; St. Louis, MO; New York, NY; Washington, DC",
+     "title": "Staff Software Engineer, Public Sector",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4674913005"
+    },
+    {
+     "first_published": "2026-09-02T11:06:21-04:00",
+     "id": 4729820005,
+     "location": "San Francisco, CA; New York, NY",
+     "title": "Staff Software Engineer, RL Environments  ",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4729820005"
+    },
+    {
+     "first_published": "2026-04-28T17:14:05-04:00",
+     "id": 4689909005,
+     "location": "New York, NY; San Francisco, CA",
+     "title": "Staff Solutions Architect, Enterprise",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4689909005"
+    },
+    {
+     "first_published": "2025-06-06T19:02:38-04:00",
+     "id": 4574113005,
+     "location": "Canada; United Kingdom; United States",
+     "title": "STEM Fellow - Human Frontier Collective",
+     "updated_at": "2026-11-24T00:52:50-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4574113005"
+    },
+    {
+     "first_published": "2026-11-04T13:53:59-05:00",
+     "id": 4748953005,
+     "location": "San Francisco, CA",
+     "title": "Strategic Finance Manager, BU Partnership",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4748953005"
+    },
+    {
+     "first_published": "2026-11-23T16:22:18-05:00",
+     "id": 4757966005,
+     "location": "San Francisco, CA; New York, NY",
+     "title": "Strategic Projects Lead, Cyber",
+     "updated_at": "2026-11-23T16:22:18-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4757966005"
+    },
+    {
+     "first_published": "2023-06-13T18:12:59-04:00",
+     "id": 4282118005,
+     "location": "San Francisco, CA; New York, NY",
+     "title": "Strategic Projects Lead, Generative AI",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4282118005"
+    },
+    {
+     "first_published": "2026-11-06T04:20:51-05:00",
+     "id": 4751098005,
+     "location": "Kuwait City, Kuwait",
+     "title": "Strategist",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4751098005"
+    },
+    {
+     "first_published": "2025-09-16T11:40:57-04:00",
+     "id": 4607930005,
+     "location": "Doha, Qatar ",
+     "title": "Strategist, Qatar",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4607930005"
+    },
+    {
+     "first_published": "2026-08-24T19:00:41-04:00",
+     "id": 4727162005,
+     "location": "Washington, DC",
+     "title": "Subcontracts Manager, Public Sector",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4727162005"
+    },
+    {
+     "first_published": "2026-05-01T08:34:15-04:00",
+     "id": 4684808005,
+     "location": "India",
+     "title": "Support Systems Specialist (Zendesk, Routing & Analytics)",
+     "updated_at": "2026-11-27T07:48:15-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4684808005"
+    },
+    {
+     "first_published": "2026-04-29T14:02:21-04:00",
+     "id": 4689947005,
+     "location": "Canada; United Kingdom; United States",
+     "title": "SWE Fellow - Human Frontier Collective",
+     "updated_at": "2026-11-24T00:55:25-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4689947005"
+    },
+    {
+     "first_published": "2026-10-09T12:10:45-04:00",
+     "id": 4742042005,
+     "location": "Washington, DC",
+     "title": "Systems Engineering Integration & Test Lead, Public Sector",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4742042005"
+    },
+    {
+     "first_published": "2026-07-24T12:40:41-04:00",
+     "id": 4717701005,
+     "location": "Washington, DC",
+     "title": "Team Lead, ARC Software Engineering Team",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4717701005"
+    },
+    {
+     "first_published": "2025-10-10T14:00:40-04:00",
+     "id": 4618046005,
+     "location": "San Francisco, CA; New York, NY",
+     "title": "Tech Lead Manager- MLRE, ML Systems",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4618046005"
+    },
+    {
+     "first_published": "2026-09-17T16:31:15-04:00",
+     "id": 4735208005,
+     "location": "Washington, DC",
+     "title": "Technical Program Lead, Public Sector",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4735208005"
+    },
+    {
+     "first_published": "2026-08-24T13:02:07-04:00",
+     "id": 4726268005,
+     "location": "Washington, DC",
+     "title": "Technical Program Manager (Homeland Layered Defense), Public Sector ",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4726268005"
+    },
+    {
+     "first_published": "2025-11-21T21:09:54-05:00",
+     "id": 4633072005,
+     "location": "Washington, DC",
+     "title": "Technical Program Manager, Public Sector",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4633072005"
+    },
+    {
+     "first_published": "2026-11-06T14:16:25-05:00",
+     "id": 4751693005,
+     "location": "San Francisco, CA",
+     "title": "Technical Revenue Accounting Manager",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4751693005"
+    },
+    {
+     "first_published": "2026-09-18T15:00:20-04:00",
+     "id": 4734728005,
+     "location": "New York, NY; San Francisco, CA; St. Louis, MO",
+     "title": "US Payroll Senior Specialist",
+     "updated_at": "2026-11-30T14:44:57-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4734728005"
+    },
+    {
+     "first_published": "2026-11-09T14:35:49-05:00",
+     "id": 4752556005,
+     "location": "Washington, DC",
+     "title": "US Policy and International Engagement Lead",
+     "updated_at": "2026-11-23T10:37:10-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4752556005"
+    },
+    {
+     "first_published": "2026-12-01T16:40:36-05:00",
+     "id": 4759798005,
+     "location": "San Francisco, CA",
+     "title": "Vice President, Chief of Staff to the CEO",
+     "updated_at": "2026-12-01T16:40:36-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4759798005"
+    },
+    {
+     "first_published": "2026-08-01T16:25:00-04:00",
+     "id": 4611448005,
+     "location": "San Francisco, CA; New York, NY",
+     "title": "VP, Research",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4611448005"
+    },
+    {
+     "first_published": "2026-10-16T14:32:47-04:00",
+     "id": 4743989005,
+     "location": "New York, NY; San Francisco, CA",
+     "title": "Web Designer, Brand Web Experience",
+     "updated_at": "2026-11-18T19:40:55-05:00",
+     "url": "https://job-boards.greenhouse.io/scaleai/jobs/4743989005"
+    }
+   ],
+   "kind": "greenhouse",
+   "redirect_chain": [],
+   "status": 200,
+   "token": "scaleai",
+   "url": "https://boards-api.greenhouse.io/v1/boards/scaleai/jobs"
+  },
+  {
+   "domain": "anyscale.com",
+   "final_url": "https://api.ashbyhq.com/posting-api/job-board/anyscale",
+   "job_count": 24,
+   "jobs": [
+    {
+     "department": "Engineering",
+     "employment_type": "FullTime",
+     "id": "8b29c5e5-d56f-4c52-8887-a6a1827cf042",
+     "is_listed": true,
+     "location": "Bengaluru, Karnataka",
+     "published_at": "2026-07-28T21:38:22.880+00:00",
+     "team": "Engineering",
+     "title": "Software Engineer, Ray Core",
+     "url": "https://jobs.ashbyhq.com/anyscale/8b29c5e5-d56f-4c52-8887-a6a1827cf042"
+    },
+    {
+     "department": "Engineering",
+     "employment_type": "FullTime",
+     "id": "1cf38233-8aa0-47f8-9d85-65ce27bc3047",
+     "is_listed": true,
+     "location": "San Francisco",
+     "published_at": "2026-05-27T23:45:11.194+00:00",
+     "team": "Engineering",
+     "title": "Distributed LLM Inference Engineer",
+     "url": "https://jobs.ashbyhq.com/anyscale/1cf38233-8aa0-47f8-9d85-65ce27bc3047"
+    },
+    {
+     "department": "Product",
+     "employment_type": "FullTime",
+     "id": "71f0d335-6b29-437e-a7ae-ec1f3fc0b143",
+     "is_listed": true,
+     "location": "San Francisco",
+     "published_at": "2025-07-10T20:37:54.246+00:00",
+     "team": "340 Product Management",
+     "title": "Senior / Staff Product Manager - Ray Data",
+     "url": "https://jobs.ashbyhq.com/anyscale/71f0d335-6b29-437e-a7ae-ec1f3fc0b143"
+    },
+    {
+     "department": "Engineering",
+     "employment_type": "FullTime",
+     "id": "316cf655-f3f1-40c2-823f-34f1fce54fdc",
+     "is_listed": true,
+     "location": "Bengaluru, Karnataka",
+     "published_at": "2026-07-31T12:36:19.542+00:00",
+     "team": "322 Infra",
+     "title": "Software Engineer, Platform Infrastructure (Foundations)",
+     "url": "https://jobs.ashbyhq.com/anyscale/316cf655-f3f1-40c2-823f-34f1fce54fdc"
+    },
+    {
+     "department": "Engineering",
+     "employment_type": "FullTime",
+     "id": "2d76cfa2-f857-42b2-9c74-c07beca01458",
+     "is_listed": true,
+     "location": "Bengaluru, Karnataka",
+     "published_at": "2026-07-28T21:38:41.969+00:00",
+     "team": "Engineering",
+     "title": "Software Engineer, Ray Data",
+     "url": "https://jobs.ashbyhq.com/anyscale/2d76cfa2-f857-42b2-9c74-c07beca01458"
+    },
+    {
+     "department": "Marketing",
+     "employment_type": "FullTime",
+     "id": "ce67f093-1415-439e-9bff-cb64024a5323",
+     "is_listed": true,
+     "location": "San Francisco",
+     "published_at": "2026-12-04T20:40:36.310+00:00",
+     "team": "610 Corporate Marketing",
+     "title": "Events Marketing Manager",
+     "url": "https://jobs.ashbyhq.com/anyscale/ce67f093-1415-439e-9bff-cb64024a5323"
+    },
+    {
+     "department": "Engineering",
+     "employment_type": "FullTime",
+     "id": "02ed9406-2b43-4009-a80f-2dd94e2f6e96",
+     "is_listed": true,
+     "location": "San Francisco",
+     "published_at": "2026-09-21T15:48:30.903+00:00",
+     "team": "322 Infra",
+     "title": " Staff Software Engineer, Platform Infrastructure (Foundations)",
+     "url": "https://jobs.ashbyhq.com/anyscale/02ed9406-2b43-4009-a80f-2dd94e2f6e96"
+    },
+    {
+     "department": "Customer Solutions Group",
+     "employment_type": "FullTime",
+     "id": "1466478e-9797-4318-bdca-bb1ae5798d52",
+     "is_listed": true,
+     "location": "San Francisco",
+     "published_at": "2026-06-24T16:56:53.190+00:00",
+     "team": "530 Customer Success",
+     "title": "Customer Engineer, Infrastructure",
+     "url": "https://jobs.ashbyhq.com/anyscale/1466478e-9797-4318-bdca-bb1ae5798d52"
+    },
+    {
+     "department": "Engineering",
+     "employment_type": "FullTime",
+     "id": "23733eb9-f839-4209-b191-36cb0ff5b973",
+     "is_listed": true,
+     "location": "San Francisco",
+     "published_at": "2026-08-26T14:31:25.197+00:00",
+     "team": "322 Infra",
+     "title": "Site Reliability Engineer, Platform Infrastructure (Foundations)",
+     "url": "https://jobs.ashbyhq.com/anyscale/23733eb9-f839-4209-b191-36cb0ff5b973"
+    },
+    {
+     "department": "Customer Solutions Group",
+     "employment_type": "FullTime",
+     "id": "503a08c2-80b1-4968-8dcf-06380453bcdb",
+     "is_listed": true,
+     "location": "San Francisco",
+     "published_at": "2026-11-04T20:05:15.293+00:00",
+     "team": "530 Customer Success",
+     "title": "Forward Deployed Engineer - AI/ML Platforms",
+     "url": "https://jobs.ashbyhq.com/anyscale/503a08c2-80b1-4968-8dcf-06380453bcdb"
+    },
+    {
+     "department": "Customer Solutions Group",
+     "employment_type": "FullTime",
+     "id": "469054d6-da2d-4945-8ea1-63ff5bc8007e",
+     "is_listed": true,
+     "location": "San Francisco",
+     "published_at": "2026-07-03T00:09:02.669+00:00",
+     "team": "Customer Solutions Group",
+     "title": "Head of Customer Engineering ",
+     "url": "https://jobs.ashbyhq.com/anyscale/469054d6-da2d-4945-8ea1-63ff5bc8007e"
+    },
+    {
+     "department": "Engineering",
+     "employment_type": "FullTime",
+     "id": "8458b260-6129-4565-86a9-47224c0cbca8",
+     "is_listed": true,
+     "location": "San Francisco",
+     "published_at": "2026-10-05T14:35:14.335+00:00",
+     "team": "323 Security",
+     "title": "Compliance Manager",
+     "url": "https://jobs.ashbyhq.com/anyscale/8458b260-6129-4565-86a9-47224c0cbca8"
+    },
+    {
+     "department": "Engineering",
+     "employment_type": "FullTime",
+     "id": "01aef589-e268-4b22-b513-d1f9f076210f",
+     "is_listed": true,
+     "location": "San Francisco",
+     "published_at": "2026-08-28T17:01:06.395+00:00",
+     "team": "Engineering",
+     "title": "Software Engineer (Ray Data)",
+     "url": "https://jobs.ashbyhq.com/anyscale/01aef589-e268-4b22-b513-d1f9f076210f"
+    },
+    {
+     "department": "Engineering",
+     "employment_type": "FullTime",
+     "id": "81c3c26a-71e3-4c4c-a88e-88c538a169be",
+     "is_listed": true,
+     "location": "San Francisco",
+     "published_at": "2026-08-26T22:16:41.798+00:00",
+     "team": "Engineering",
+     "title": "Software Engineer, ML Developer Experience",
+     "url": "https://jobs.ashbyhq.com/anyscale/81c3c26a-71e3-4c4c-a88e-88c538a169be"
+    },
+    {
+     "department": "Engineering",
+     "employment_type": "FullTime",
+     "id": "81809616-ef2f-44f8-bcee-d1e17749f45d",
+     "is_listed": true,
+     "location": "San Francisco",
+     "published_at": "2026-09-03T21:14:22.858+00:00",
+     "team": "Engineering",
+     "title": "Software Engineer (Ray Core)",
+     "url": "https://jobs.ashbyhq.com/anyscale/81809616-ef2f-44f8-bcee-d1e17749f45d"
+    },
+    {
+     "department": "Engineering",
+     "employment_type": "FullTime",
+     "id": "5104d34f-d58a-4165-bb30-9a96c8ff311c",
+     "is_listed": true,
+     "location": "San Francisco",
+     "published_at": "2026-09-09T17:47:51.774+00:00",
+     "team": "331 Data",
+     "title": "Staff Software Engineer, Ray Data",
+     "url": "https://jobs.ashbyhq.com/anyscale/5104d34f-d58a-4165-bb30-9a96c8ff311c"
+    },
+    {
+     "department": "Engineering",
+     "employment_type": "FullTime",
+     "id": "5f4d4f60-e8b8-4e03-a709-0117b3e7d48e",
+     "is_listed": true,
+     "location": "San Francisco",
+     "published_at": "2026-09-17T00:44:58.989+00:00",
+     "team": "Engineering",
+     "title": "Staff Software Engineer, Ray Core",
+     "url": "https://jobs.ashbyhq.com/anyscale/5f4d4f60-e8b8-4e03-a709-0117b3e7d48e"
+    },
+    {
+     "department": "Engineering",
+     "employment_type": "FullTime",
+     "id": "e386718f-62f0-47d5-b2bb-da92178ae379",
+     "is_listed": true,
+     "location": "Bengaluru, Karnataka",
+     "published_at": "2026-10-06T14:49:52.657+00:00",
+     "team": "323 Security",
+     "title": "Senior Detection and Response Engineer",
+     "url": "https://jobs.ashbyhq.com/anyscale/e386718f-62f0-47d5-b2bb-da92178ae379"
+    },
+    {
+     "department": "Sales",
+     "employment_type": "FullTime",
+     "id": "236b71c1-b5b0-4d5e-b17a-3e1bc4966a6a",
+     "is_listed": true,
+     "location": "Remote",
+     "published_at": "2026-11-05T23:42:36.268+00:00",
+     "team": "Sales",
+     "title": "AWS & Neo Cloud Alliances Senior Manager",
+     "url": "https://jobs.ashbyhq.com/anyscale/236b71c1-b5b0-4d5e-b17a-3e1bc4966a6a"
+    },
+    {
+     "department": "Engineering",
+     "employment_type": "FullTime",
+     "id": "f6845640-e1d7-42f6-82a1-ebfa8967e00d",
+     "is_listed": true,
+     "location": "San Francisco",
+     "published_at": "2026-10-27T16:25:02.883+00:00",
+     "team": "Engineering",
+     "title": "Engineering Manager, Ray Data",
+     "url": "https://jobs.ashbyhq.com/anyscale/f6845640-e1d7-42f6-82a1-ebfa8967e00d"
+    },
+    {
+     "department": "Engineering",
+     "employment_type": "FullTime",
+     "id": "c1eaa6cb-86ef-416d-a452-8031b8ba9e15",
+     "is_listed": true,
+     "location": "Bengaluru, Karnataka",
+     "published_at": "2026-10-26T23:43:13.369+00:00",
+     "team": "323 Security",
+     "title": "Senior Product Security Engineer",
+     "url": "https://jobs.ashbyhq.com/anyscale/c1eaa6cb-86ef-416d-a452-8031b8ba9e15"
+    },
+    {
+     "department": "Engineering",
+     "employment_type": "FullTime",
+     "id": "cdc7becf-6d38-4e1d-8ff8-ba4f84d5accc",
+     "is_listed": true,
+     "location": "San Francisco",
+     "published_at": "2026-11-26T00:21:05.916+00:00",
+     "team": "323 Security",
+     "title": "Senior Cloud Security Engineer",
+     "url": "https://jobs.ashbyhq.com/anyscale/cdc7becf-6d38-4e1d-8ff8-ba4f84d5accc"
+    },
+    {
+     "department": "Sales",
+     "employment_type": "FullTime",
+     "id": "77ed4124-b738-4bbb-b5ce-ceeb3ecd62b7",
+     "is_listed": true,
+     "location": "San Francisco",
+     "published_at": "2026-12-01T19:37:07.762+00:00",
+     "team": "Sales",
+     "title": "Enterprise Account Executive",
+     "url": "https://jobs.ashbyhq.com/anyscale/77ed4124-b738-4bbb-b5ce-ceeb3ecd62b7"
+    },
+    {
+     "department": "Sales",
+     "employment_type": "FullTime",
+     "id": "8d05bac8-e6e1-4cf3-b503-35fe081e2809",
+     "is_listed": true,
+     "location": "New York",
+     "published_at": "2026-12-01T19:37:44.256+00:00",
+     "team": "Sales",
+     "title": "Enterprise Account Executive",
+     "url": "https://jobs.ashbyhq.com/anyscale/8d05bac8-e6e1-4cf3-b503-35fe081e2809"
+    }
+   ],
+   "kind": "ashby",
+   "redirect_chain": [],
+   "status": 200,
+   "token": "anyscale",
+   "url": "https://api.ashbyhq.com/posting-api/job-board/anyscale"
+  },
+  {
+   "domain": "vanta.com",
+   "final_url": "https://api.ashbyhq.com/posting-api/job-board/vanta",
+   "job_count": 56,
+   "jobs": [
+    {
+     "department": "Revenue",
+     "employment_type": "FullTime",
+     "id": "7e8b02ec-cf23-41de-87c7-3910459f34a2",
+     "is_listed": true,
+     "location": "Dublin, Ireland",
+     "published_at": "2026-06-25T09:59:57.840+00:00",
+     "team": "Account Executives",
+     "title": "Account Executive, Early Stage - UK&I",
+     "url": "https://jobs.ashbyhq.com/vanta/7e8b02ec-cf23-41de-87c7-3910459f34a2"
+    },
+    {
+     "department": "Software Engineering",
+     "employment_type": "FullTime",
+     "id": "1513e1ac-5dca-4acb-a99d-8b5461115651",
+     "is_listed": true,
+     "location": "Remote U.S.",
+     "published_at": "2025-03-13T22:25:56.507+00:00",
+     "team": "Software Engineering",
+     "title": "Senior Software Engineer, Frameworks Experience",
+     "url": "https://jobs.ashbyhq.com/vanta/1513e1ac-5dca-4acb-a99d-8b5461115651"
+    },
+    {
+     "department": "Software Engineering",
+     "employment_type": "FullTime",
+     "id": "470689af-bbce-4c96-818e-408bf4a6c8e5",
+     "is_listed": true,
+     "location": "Remote U.S.",
+     "published_at": "2026-05-07T17:26:02.787+00:00",
+     "team": "Software Engineering",
+     "title": "Senior Software Engineer, Identity",
+     "url": "https://jobs.ashbyhq.com/vanta/470689af-bbce-4c96-818e-408bf4a6c8e5"
+    },
+    {
+     "department": "Marketing",
+     "employment_type": "FullTime",
+     "id": "f838a661-b40f-4830-b063-5b54c7a1061b",
+     "is_listed": true,
+     "location": "Remote U.S.",
+     "published_at": "2026-12-02T15:28:25.564+00:00",
+     "team": "Product Marketing",
+     "title": "Group Product Marketing Manager, Enterprise",
+     "url": "https://jobs.ashbyhq.com/vanta/f838a661-b40f-4830-b063-5b54c7a1061b"
+    },
+    {
+     "department": "Revenue",
+     "employment_type": "FullTime",
+     "id": "1df5ae9f-4bd2-4f9c-a4e3-55c2970a6383",
+     "is_listed": true,
+     "location": "London, UK",
+     "published_at": "2026-10-08T13:54:02.991+00:00",
+     "team": "Account Executives",
+     "title": "Account Executive, Early Stage - UK&I",
+     "url": "https://jobs.ashbyhq.com/vanta/1df5ae9f-4bd2-4f9c-a4e3-55c2970a6383"
+    },
+    {
+     "department": "Revenue",
+     "employment_type": "FullTime",
+     "id": "c4652ceb-a50d-4dad-ab08-a386617a53f5",
+     "is_listed": true,
+     "location": "San Francisco, CA",
+     "published_at": "2026-10-15T20:35:14.027+00:00",
+     "team": "Sales Development",
+     "title": "Sales Development Representative, Enterprise",
+     "url": "https://jobs.ashbyhq.com/vanta/c4652ceb-a50d-4dad-ab08-a386617a53f5"
+    },
+    {
+     "department": "Revenue",
+     "employment_type": "FullTime",
+     "id": "7bdf410b-882e-4795-844b-44bc751a3ab2",
+     "is_listed": true,
+     "location": "Dublin, Ireland",
+     "published_at": "2026-12-04T14:40:40.836+00:00",
+     "team": "Account Executives",
+     "title": "Account Executive, Early Stage - DACH",
+     "url": "https://jobs.ashbyhq.com/vanta/7bdf410b-882e-4795-844b-44bc751a3ab2"
+    },
+    {
+     "department": "Software Engineering",
+     "employment_type": "FullTime",
+     "id": "06fbe631-946a-4628-a3f8-9d5d523b9fb2",
+     "is_listed": true,
+     "location": "London, UK",
+     "published_at": "2026-01-26T15:48:28.571+00:00",
+     "team": "Software Engineering",
+     "title": "Staff Software Engineer, AI and Data Risk",
+     "url": "https://jobs.ashbyhq.com/vanta/06fbe631-946a-4628-a3f8-9d5d523b9fb2"
+    },
+    {
+     "department": "Revenue",
+     "employment_type": "FullTime",
+     "id": "cb338edc-a332-4f01-ab3f-b3e45ade44ba",
+     "is_listed": true,
+     "location": "Dublin, Ireland",
+     "published_at": "2026-04-29T08:51:35.217+00:00",
+     "team": "Sales Development",
+     "title": "Business Development Representative [German Fluency]",
+     "url": "https://jobs.ashbyhq.com/vanta/cb338edc-a332-4f01-ab3f-b3e45ade44ba"
+    },
+    {
+     "department": "Revenue",
+     "employment_type": "FullTime",
+     "id": "10098ac6-b0c1-4ba6-9903-6c5ebe85fe1e",
+     "is_listed": true,
+     "location": "Dublin, Ireland",
+     "published_at": "2026-11-17T11:53:27.581+00:00",
+     "team": "Sales Development",
+     "title": "Business Development Representative [French Fluency]",
+     "url": "https://jobs.ashbyhq.com/vanta/10098ac6-b0c1-4ba6-9903-6c5ebe85fe1e"
+    },
+    {
+     "department": "Revenue",
+     "employment_type": "FullTime",
+     "id": "91c73485-5d0c-4272-9643-401ebcfff9d1",
+     "is_listed": true,
+     "location": "Remote U.S.",
+     "published_at": "2026-07-10T15:10:18.843+00:00",
+     "team": "GTM Strategy & Operations",
+     "title": "Sr. AI Engineer",
+     "url": "https://jobs.ashbyhq.com/vanta/91c73485-5d0c-4272-9643-401ebcfff9d1"
+    },
+    {
+     "department": "Product Design",
+     "employment_type": "FullTime",
+     "id": "19837d21-971e-4b9d-b078-320895fae28a",
+     "is_listed": true,
+     "location": "Remote U.S.",
+     "published_at": "2026-07-06T21:11:35.974+00:00",
+     "team": "Product Design",
+     "title": "Head of Design",
+     "url": "https://jobs.ashbyhq.com/vanta/19837d21-971e-4b9d-b078-320895fae28a"
+    },
+    {
+     "department": "Product Management",
+     "employment_type": "FullTime",
+     "id": "0eb769bf-5444-491b-8721-2fc579ca4932",
+     "is_listed": true,
+     "location": "Remote U.S.",
+     "published_at": "2026-10-29T17:48:23.295+00:00",
+     "team": "Product Management",
+     "title": "Senior Product Manager, Commitments",
+     "url": "https://jobs.ashbyhq.com/vanta/0eb769bf-5444-491b-8721-2fc579ca4932"
+    },
+    {
+     "department": "Revenue",
+     "employment_type": "FullTime",
+     "id": "7d5ac715-c4ba-45d5-a390-665a93f618cd",
+     "is_listed": true,
+     "location": "London, UK",
+     "published_at": "2026-06-12T14:43:51.066+00:00",
+     "team": "Sales Development",
+     "title": "Business Development Representative, DACH",
+     "url": "https://jobs.ashbyhq.com/vanta/7d5ac715-c4ba-45d5-a390-665a93f618cd"
+    },
+    {
+     "department": "Revenue",
+     "employment_type": "FullTime",
+     "id": "c3b74285-982c-4648-bb79-d62c5b0adaf4",
+     "is_listed": true,
+     "location": "Washington, D.C.",
+     "published_at": "2026-09-18T19:49:16.926+00:00",
+     "team": "Public Sector",
+     "title": "Account Executive, SLED Government - East",
+     "url": "https://jobs.ashbyhq.com/vanta/c3b74285-982c-4648-bb79-d62c5b0adaf4"
+    },
+    {
+     "department": "Product Management",
+     "employment_type": "FullTime",
+     "id": "7816b5fe-e916-43b8-9200-d0d45298ba9f",
+     "is_listed": true,
+     "location": "Remote U.S.",
+     "published_at": "2026-11-05T00:08:34.860+00:00",
+     "team": "Product Management",
+     "title": "Senior Product Manager, GRC Platform",
+     "url": "https://jobs.ashbyhq.com/vanta/7816b5fe-e916-43b8-9200-d0d45298ba9f"
+    },
+    {
+     "department": "Revenue",
+     "employment_type": "FullTime",
+     "id": "362c9919-80c9-4c54-8f38-205b48000840",
+     "is_listed": true,
+     "location": "London, UK",
+     "published_at": "2026-07-07T15:55:34.460+00:00",
+     "team": "Account Executives",
+     "title": "Senior Account Executive, Upmarket - UK&I",
+     "url": "https://jobs.ashbyhq.com/vanta/362c9919-80c9-4c54-8f38-205b48000840"
+    },
+    {
+     "department": "Revenue",
+     "employment_type": "FullTime",
+     "id": "a2371f65-5777-47b7-9f4e-bcb260ce70a4",
+     "is_listed": true,
+     "location": "London, UK",
+     "published_at": "2026-10-01T13:28:23.936+00:00",
+     "team": "Solutions Engineering",
+     "title": "Solutions Engineer (Upmarket, Pre-Sales) - EMEA",
+     "url": "https://jobs.ashbyhq.com/vanta/a2371f65-5777-47b7-9f4e-bcb260ce70a4"
+    },
+    {
+     "department": "Revenue",
+     "employment_type": "FullTime",
+     "id": "157384dc-0060-445c-8bee-ba11a3077e9a",
+     "is_listed": true,
+     "location": "Dublin, Ireland",
+     "published_at": "2026-10-01T13:28:30.236+00:00",
+     "team": "Solutions Engineering",
+     "title": "Solutions Engineer (Upmarket, Pre-Sales) - EMEA",
+     "url": "https://jobs.ashbyhq.com/vanta/157384dc-0060-445c-8bee-ba11a3077e9a"
+    },
+    {
+     "department": "Revenue",
+     "employment_type": "FullTime",
+     "id": "d38e7474-2b44-415c-824a-3debb757c9af",
+     "is_listed": true,
+     "location": "London, UK",
+     "published_at": "2026-08-20T14:34:32.163+00:00",
+     "team": "Solutions Engineering",
+     "title": "GRC Pre-Sales Consultant / Solutions Engineer \u2013 EMEA",
+     "url": "https://jobs.ashbyhq.com/vanta/d38e7474-2b44-415c-824a-3debb757c9af"
+    },
+    {
+     "department": "Revenue",
+     "employment_type": "FullTime",
+     "id": "70a8c96d-ab5d-4e3e-9ff3-7f45a3147be4",
+     "is_listed": true,
+     "location": "Dublin, Ireland",
+     "published_at": "2026-08-20T14:34:27.578+00:00",
+     "team": "Solutions Engineering",
+     "title": "GRC Pre-Sales Consultant / Solutions Engineer \u2013 EMEA",
+     "url": "https://jobs.ashbyhq.com/vanta/70a8c96d-ab5d-4e3e-9ff3-7f45a3147be4"
+    },
+    {
+     "department": "Revenue",
+     "employment_type": "FullTime",
+     "id": "ffc75064-fbdc-4cd1-bf0e-a4ace20dce81",
+     "is_listed": true,
+     "location": "Remote U.S.",
+     "published_at": "2026-11-16T18:36:05.211+00:00",
+     "team": "Account Executives",
+     "title": "Account Executive, Early Stage",
+     "url": "https://jobs.ashbyhq.com/vanta/ffc75064-fbdc-4cd1-bf0e-a4ace20dce81"
+    },
+    {
+     "department": "Revenue",
+     "employment_type": "FullTime",
+     "id": "ef741fff-829e-4a9b-bca3-932f414db957",
+     "is_listed": true,
+     "location": "Remote U.S.",
+     "published_at": "2026-09-21T14:01:58.632+00:00",
+     "team": "Account Executives",
+     "title": "Account Executive, Enterprise",
+     "url": "https://jobs.ashbyhq.com/vanta/ef741fff-829e-4a9b-bca3-932f414db957"
+    },
+    {
+     "department": "Revenue",
+     "employment_type": "FullTime",
+     "id": "ec34a1ac-787a-4799-84ee-c22d8e239ba5",
+     "is_listed": true,
+     "location": "Remote U.S.",
+     "published_at": "2026-11-12T15:35:13.962+00:00",
+     "team": "Account Executives",
+     "title": "Account Executive, LatAm (Brazil)",
+     "url": "https://jobs.ashbyhq.com/vanta/ec34a1ac-787a-4799-84ee-c22d8e239ba5"
+    },
+    {
+     "department": "People",
+     "employment_type": "FullTime",
+     "id": "4ecbf29d-7566-471a-96de-d604489ae5d0",
+     "is_listed": true,
+     "location": "Remote U.S.",
+     "published_at": "2026-08-10T15:21:32.987+00:00",
+     "team": "People Business Partners",
+     "title": "Head of Internal Communications",
+     "url": "https://jobs.ashbyhq.com/vanta/4ecbf29d-7566-471a-96de-d604489ae5d0"
+    },
+    {
+     "department": "Product Design",
+     "employment_type": "FullTime",
+     "id": "b604e8b8-a311-4848-9940-9ba77a67410c",
+     "is_listed": true,
+     "location": "Remote U.S.",
+     "published_at": "2026-11-06T23:39:49.894+00:00",
+     "team": "Product Design",
+     "title": "Senior Director of Design",
+     "url": "https://jobs.ashbyhq.com/vanta/b604e8b8-a311-4848-9940-9ba77a67410c"
+    },
+    {
+     "department": "Software Engineering",
+     "employment_type": "FullTime",
+     "id": "b01ad813-3dd3-4603-ab81-75b14772b43b",
+     "is_listed": true,
+     "location": "Remote U.S.",
+     "published_at": "2026-11-23T17:51:56.337+00:00",
+     "team": "Software Engineering",
+     "title": "Senior Software Engineer, Vanta for Government",
+     "url": "https://jobs.ashbyhq.com/vanta/b01ad813-3dd3-4603-ab81-75b14772b43b"
+    },
+    {
+     "department": "Revenue",
+     "employment_type": "FullTime",
+     "id": "c6090572-cbca-4b11-810e-127bf0183abf",
+     "is_listed": true,
+     "location": "Remote U.S.",
+     "published_at": "2026-11-03T17:03:03.309+00:00",
+     "team": "GTM Strategy & Operations",
+     "title": "Senior GTM Strategy & Operations Manager, Mid-Late Sales Funnel",
+     "url": "https://jobs.ashbyhq.com/vanta/c6090572-cbca-4b11-810e-127bf0183abf"
+    },
+    {
+     "department": "Software Engineering",
+     "employment_type": "FullTime",
+     "id": "0ccbb65f-f675-410a-ae54-1d34575f228a",
+     "is_listed": true,
+     "location": "Remote U.S.",
+     "published_at": "2026-08-26T19:04:45.475+00:00",
+     "team": "Software Engineering",
+     "title": "Software Engineer, Integrations Platform, Vanta For Government (V4G)",
+     "url": "https://jobs.ashbyhq.com/vanta/0ccbb65f-f675-410a-ae54-1d34575f228a"
+    },
+    {
+     "department": "Software Engineering",
+     "employment_type": "FullTime",
+     "id": "529a6e77-c965-4b32-be80-1837fbb3d1ce",
+     "is_listed": true,
+     "location": "Remote U.S.",
+     "published_at": "2026-09-03T15:01:45.349+00:00",
+     "team": "Software Engineering",
+     "title": "Engineering Manager, App Primitives",
+     "url": "https://jobs.ashbyhq.com/vanta/529a6e77-c965-4b32-be80-1837fbb3d1ce"
+    },
+    {
+     "department": "Software Engineering",
+     "employment_type": "FullTime",
+     "id": "38123211-8982-45af-a733-7c81eab67e84",
+     "is_listed": true,
+     "location": "Remote - Canada",
+     "published_at": "2026-09-03T15:01:48.828+00:00",
+     "team": "Software Engineering",
+     "title": "Engineering Manager, App Primitives - CAN",
+     "url": "https://jobs.ashbyhq.com/vanta/38123211-8982-45af-a733-7c81eab67e84"
+    },
+    {
+     "department": "Revenue",
+     "employment_type": "FullTime",
+     "id": "53e5e530-687a-4734-90d0-3a60ae407c19",
+     "is_listed": true,
+     "location": "Tokyo, Japan",
+     "published_at": "2026-09-08T19:46:17.388+00:00",
+     "team": "Account Executives",
+     "title": "Account Executive - Japan",
+     "url": "https://jobs.ashbyhq.com/vanta/53e5e530-687a-4734-90d0-3a60ae407c19"
+    },
+    {
+     "department": "Revenue",
+     "employment_type": "FullTime",
+     "id": "b6122b6f-1f9f-45d0-8665-b1a7e89637ef",
+     "is_listed": true,
+     "location": "London, UK",
+     "published_at": "2026-09-18T15:57:40.682+00:00",
+     "team": "GTM Strategy & Operations",
+     "title": "Senior Revenue Enablement Manager, EMEA",
+     "url": "https://jobs.ashbyhq.com/vanta/b6122b6f-1f9f-45d0-8665-b1a7e89637ef"
+    },
+    {
+     "department": "Software Engineering",
+     "employment_type": "FullTime",
+     "id": "c752a8a1-5832-4d2a-a8c5-8b8308d6a7e2",
+     "is_listed": true,
+     "location": "Remote U.S.",
+     "published_at": "2026-11-02T21:35:14.400+00:00",
+     "team": "Software Engineering",
+     "title": "Staff Software Engineer, Vanta for Government",
+     "url": "https://jobs.ashbyhq.com/vanta/c752a8a1-5832-4d2a-a8c5-8b8308d6a7e2"
+    },
+    {
+     "department": "Software Engineering",
+     "employment_type": "FullTime",
+     "id": "9962b3c8-f1c4-4ad1-9308-7c8df6a28b28",
+     "is_listed": true,
+     "location": "Remote U.S.",
+     "published_at": "2026-10-02T20:55:36.759+00:00",
+     "team": "Software Engineering",
+     "title": "Staff Software Engineer, Program Structure & Trust",
+     "url": "https://jobs.ashbyhq.com/vanta/9962b3c8-f1c4-4ad1-9308-7c8df6a28b28"
+    },
+    {
+     "department": "Revenue",
+     "employment_type": "FullTime",
+     "id": "99412127-8d8d-4d25-9393-73e4c17deef4",
+     "is_listed": true,
+     "location": "London, UK",
+     "published_at": "2026-09-28T19:40:13.865+00:00",
+     "team": "Account Executives",
+     "title": "Head of Enterprise Sales, EMEA",
+     "url": "https://jobs.ashbyhq.com/vanta/99412127-8d8d-4d25-9393-73e4c17deef4"
+    },
+    {
+     "department": "Revenue",
+     "employment_type": "FullTime",
+     "id": "a44edb8b-d519-497d-81b9-451fad4753af",
+     "is_listed": true,
+     "location": "London, UK",
+     "published_at": "2026-10-01T09:39:42.873+00:00",
+     "team": "Account Executives",
+     "title": " Account Executive, Growth - UK&I",
+     "url": "https://jobs.ashbyhq.com/vanta/a44edb8b-d519-497d-81b9-451fad4753af"
+    },
+    {
+     "department": "Software Engineering",
+     "employment_type": "FullTime",
+     "id": "e8ed04e4-28ab-4108-95da-6282e9d6bf86",
+     "is_listed": true,
+     "location": "Remote - Canada",
+     "published_at": "2026-10-05T14:39:03.511+00:00",
+     "team": "Software Engineering",
+     "title": "Staff Software Engineer, Program Structure & Trust",
+     "url": "https://jobs.ashbyhq.com/vanta/e8ed04e4-28ab-4108-95da-6282e9d6bf86"
+    },
+    {
+     "department": "Revenue",
+     "employment_type": "FullTime",
+     "id": "ecdf2c04-47a5-4360-a664-4341b9b355ce",
+     "is_listed": true,
+     "location": "Dublin, Ireland",
+     "published_at": "2026-10-13T14:33:21.651+00:00",
+     "team": "Account Executives",
+     "title": "Head of Enterprise Sales, EMEA",
+     "url": "https://jobs.ashbyhq.com/vanta/ecdf2c04-47a5-4360-a664-4341b9b355ce"
+    },
+    {
+     "department": "Revenue",
+     "employment_type": "FullTime",
+     "id": "f4be1821-a392-47e3-8bfa-385712892f9c",
+     "is_listed": true,
+     "location": "London, UK",
+     "published_at": "2026-10-22T15:15:21.372+00:00",
+     "team": "Account Executives",
+     "title": "Senior Account Executive, Upmarket [French]",
+     "url": "https://jobs.ashbyhq.com/vanta/f4be1821-a392-47e3-8bfa-385712892f9c"
+    },
+    {
+     "department": "Revenue",
+     "employment_type": "FullTime",
+     "id": "0ab177a8-3ea8-4b91-9a55-bfef435b0cfc",
+     "is_listed": true,
+     "location": "Remote U.S.",
+     "published_at": "2026-10-22T19:25:29.450+00:00",
+     "team": "Account Executives",
+     "title": "Senior Account Executive, Mid Market",
+     "url": "https://jobs.ashbyhq.com/vanta/0ab177a8-3ea8-4b91-9a55-bfef435b0cfc"
+    },
+    {
+     "department": "Software Engineering",
+     "employment_type": "FullTime",
+     "id": "112c82ea-5825-4121-a43f-5e1902bec35c",
+     "is_listed": true,
+     "location": "Remote U.S.",
+     "published_at": "2026-10-26T17:34:12.712+00:00",
+     "team": "Software Engineering",
+     "title": "Senior Software Engineer, AI Developer Experience",
+     "url": "https://jobs.ashbyhq.com/vanta/112c82ea-5825-4121-a43f-5e1902bec35c"
+    },
+    {
+     "department": "Software Engineering",
+     "employment_type": "FullTime",
+     "id": "bcdcc8fc-a277-43c3-98f5-2b0e536f28b2",
+     "is_listed": true,
+     "location": "Remote - Canada",
+     "published_at": "2026-10-26T17:34:17.910+00:00",
+     "team": "Software Engineering",
+     "title": "Senior Software Engineer, AI Developer Experience",
+     "url": "https://jobs.ashbyhq.com/vanta/bcdcc8fc-a277-43c3-98f5-2b0e536f28b2"
+    },
+    {
+     "department": "Revenue",
+     "employment_type": "FullTime",
+     "id": "cecaa30a-37a2-42aa-980e-ca44db8fdb34",
+     "is_listed": true,
+     "location": "Remote U.S.",
+     "published_at": "2026-10-26T17:33:16.720+00:00",
+     "team": "Public Sector",
+     "title": "Account Executive, Federal",
+     "url": "https://jobs.ashbyhq.com/vanta/cecaa30a-37a2-42aa-980e-ca44db8fdb34"
+    },
+    {
+     "department": "Revenue",
+     "employment_type": "FullTime",
+     "id": "29e92503-fecf-4ac4-9de7-683390fb74c6",
+     "is_listed": true,
+     "location": "Remote U.S.",
+     "published_at": "2026-11-03T18:25:26.804+00:00",
+     "team": "Customer Success",
+     "title": "Program Manager, Digital Customer Success",
+     "url": "https://jobs.ashbyhq.com/vanta/29e92503-fecf-4ac4-9de7-683390fb74c6"
+    },
+    {
+     "department": "Revenue",
+     "employment_type": "FullTime",
+     "id": "55f57c1b-7a4b-4fb3-80c7-75f296085de2",
+     "is_listed": true,
+     "location": "Tokyo, Japan",
+     "published_at": "2026-11-03T02:47:24.181+00:00",
+     "team": "Customer Success",
+     "title": "Customer Success Manager - Japan",
+     "url": "https://jobs.ashbyhq.com/vanta/55f57c1b-7a4b-4fb3-80c7-75f296085de2"
+    },
+    {
+     "department": "Software Engineering",
+     "employment_type": "FullTime",
+     "id": "e4e1f472-5113-4cd0-b8f9-dd10af087f5d",
+     "is_listed": true,
+     "location": "Remote U.S.",
+     "published_at": "2026-11-03T16:43:15.695+00:00",
+     "team": "Software Engineering",
+     "title": "Staff Software Engineer, Growth (Self Serve)",
+     "url": "https://jobs.ashbyhq.com/vanta/e4e1f472-5113-4cd0-b8f9-dd10af087f5d"
+    },
+    {
+     "department": "Revenue",
+     "employment_type": "FullTime",
+     "id": "52664829-5308-4f7f-8a2c-f999d871b8b7",
+     "is_listed": true,
+     "location": "Sydney, Australia",
+     "published_at": "2026-11-06T01:56:06.313+00:00",
+     "team": "Customer Success",
+     "title": "Senior Customer Success Manager, Commercial +",
+     "url": "https://jobs.ashbyhq.com/vanta/52664829-5308-4f7f-8a2c-f999d871b8b7"
+    },
+    {
+     "department": "Revenue",
+     "employment_type": "FullTime",
+     "id": "94ffa2d9-5d03-4b5d-8952-d421e080cbd2",
+     "is_listed": true,
+     "location": "Dublin, Ireland",
+     "published_at": "2026-11-19T17:27:56.848+00:00",
+     "team": "GTM Strategy & Operations",
+     "title": "Senior Revenue Enablement Manager, EMEA",
+     "url": "https://jobs.ashbyhq.com/vanta/94ffa2d9-5d03-4b5d-8952-d421e080cbd2"
+    },
+    {
+     "department": "Product Management",
+     "employment_type": "FullTime",
+     "id": "82dd0fed-120e-4983-a1ae-676ae355cea8",
+     "is_listed": true,
+     "location": "Remote U.S.",
+     "published_at": "2026-11-05T18:42:13.290+00:00",
+     "team": "Product Management",
+     "title": "Senior Product Manager, Organizational Units",
+     "url": "https://jobs.ashbyhq.com/vanta/82dd0fed-120e-4983-a1ae-676ae355cea8"
+    },
+    {
+     "department": "People",
+     "employment_type": "FullTime",
+     "id": "3680f3ab-b470-46dd-b192-86ae69d54a31",
+     "is_listed": true,
+     "location": "Remote U.S.",
+     "published_at": "2026-11-05T23:56:09.161+00:00",
+     "team": "Talent Acquisition",
+     "title": "Director, GTM & G&A Recruiting",
+     "url": "https://jobs.ashbyhq.com/vanta/3680f3ab-b470-46dd-b192-86ae69d54a31"
+    },
+    {
+     "department": "Revenue",
+     "employment_type": "FullTime",
+     "id": "383e20b0-b2c5-4c4f-9406-46f0a671a7bc",
+     "is_listed": true,
+     "location": "Remote U.S.",
+     "published_at": "2026-11-10T20:07:58.310+00:00",
+     "team": "Solutions Engineering",
+     "title": "Solutions Engineer, Mid-Market",
+     "url": "https://jobs.ashbyhq.com/vanta/383e20b0-b2c5-4c4f-9406-46f0a671a7bc"
+    },
+    {
+     "department": "Revenue",
+     "employment_type": "FullTime",
+     "id": "9bafb795-a5bb-4a68-97c6-d914b64b2e7b",
+     "is_listed": true,
+     "location": "Remote U.S.",
+     "published_at": "2026-11-03T17:29:22.539+00:00",
+     "team": "Solutions Engineering",
+     "title": "Senior Solutions Engineer, Enterprise",
+     "url": "https://jobs.ashbyhq.com/vanta/9bafb795-a5bb-4a68-97c6-d914b64b2e7b"
+    },
+    {
+     "department": "Revenue",
+     "employment_type": "FullTime",
+     "id": "541b3b0c-1c83-4a93-9f9a-b1e8c0ab9fe2",
+     "is_listed": true,
+     "location": "Dublin, Ireland",
+     "published_at": "2026-11-13T15:17:11.647+00:00",
+     "team": "Account Executives",
+     "title": "Manager, Sales - EMEA",
+     "url": "https://jobs.ashbyhq.com/vanta/541b3b0c-1c83-4a93-9f9a-b1e8c0ab9fe2"
+    },
+    {
+     "department": "Revenue",
+     "employment_type": "FullTime",
+     "id": "00e1dec2-f1a9-40ca-88d2-ff175a63b54d",
+     "is_listed": true,
+     "location": "London, UK",
+     "published_at": "2026-11-25T16:52:47.227+00:00",
+     "team": "Customer Success",
+     "title": "Customer Success Manager, Upmarket - EMEA",
+     "url": "https://jobs.ashbyhq.com/vanta/00e1dec2-f1a9-40ca-88d2-ff175a63b54d"
+    },
+    {
+     "department": "Marketing",
+     "employment_type": "FullTime",
+     "id": "034d22e8-523e-4bc8-b6b4-13df39e2ea54",
+     "is_listed": true,
+     "location": "Remote U.S.",
+     "published_at": "2026-12-04T16:10:45.471+00:00",
+     "team": "Product Marketing",
+     "title": "Product Marketing Manager, Technical",
+     "url": "https://jobs.ashbyhq.com/vanta/034d22e8-523e-4bc8-b6b4-13df39e2ea54"
+    }
+   ],
+   "kind": "ashby",
+   "redirect_chain": [],
+   "status": 200,
+   "token": "vanta",
+   "url": "https://api.ashbyhq.com/posting-api/job-board/vanta"
+  },
+  {
+   "domain": "abnormalsecurity.com",
+   "final_url": "https://abnormal.ai/careers",
+   "kind": "careers_page",
+   "redirect_chain": [
+    "https://abnormalsecurity.com/careers"
+   ],
+   "same_site_link_count": 94,
+   "same_site_links": [
+    {
+     "text": "Careers",
+     "url": "https://abnormal.ai/careers"
+    },
+    {
+     "text": "",
+     "url": "https://abnormal.ai/"
+    },
+    {
+     "text": "Why Abnormal",
+     "url": "https://abnormal.ai/why-abnormal"
+    },
+    {
+     "text": "Platform Overview",
+     "url": "https://abnormal.ai/platform/overview"
+    },
+    {
+     "text": "Demo Videos",
+     "url": "https://abnormal.ai/platform/product-demos"
+    },
+    {
+     "text": "What's New",
+     "url": "https://abnormal.ai/platform/whats-new"
+    },
+    {
+     "text": "Email Security",
+     "url": "https://abnormal.ai/platform/email-security"
+    },
+    {
+     "text": "Inbound Email Security",
+     "url": "https://abnormal.ai/platform/inbound-email-security"
+    },
+    {
+     "text": "AI Security Mailbox",
+     "url": "https://abnormal.ai/platform/ai-security-mailbox"
+    },
+    {
+     "text": "AI Phishing Coach",
+     "url": "https://abnormal.ai/platform/ai-phishing-coach"
+    },
+    {
+     "text": "Email Productivity",
+     "url": "https://abnormal.ai/platform/email-productivity"
+    },
+    {
+     "text": "Misdirected Email",
+     "url": "https://abnormal.ai/platform/misdirected-email"
+    },
+    {
+     "text": "Email DLP Rules",
+     "url": "https://abnormal.ai/platform/email-dlp-rules"
+    },
+    {
+     "text": "Identity Security",
+     "url": "https://abnormal.ai/platform/identity-security"
+    },
+    {
+     "text": "Account Takeover Protection",
+     "url": "https://abnormal.ai/platform/account-takeover-protection"
+    },
+    {
+     "text": "Identity Threat Protection",
+     "url": "https://abnormal.ai/platform/identity-threat-protection"
+    },
+    {
+     "text": "Infiltration Prevention",
+     "url": "https://abnormal.ai/platform/infiltration-prevention"
+    },
+    {
+     "text": "Posture Management",
+     "url": "https://abnormal.ai/platform/security-posture-management"
+    },
+    {
+     "text": "AI Security",
+     "url": "https://abnormal.ai/platform/ai-security"
+    },
+    {
+     "text": "AI Governance",
+     "url": "https://abnormal.ai/platform/ai-governance"
+    },
+    {
+     "text": "AI Cloud Security",
+     "url": "https://abnormal.ai/platform/ai-cloud-security"
+    },
+    {
+     "text": "AI Employee Guardrails",
+     "url": "https://abnormal.ai/platform/ai-employee-guardrails"
+    },
+    {
+     "text": "AI Agent Security",
+     "url": "https://abnormal.ai/platform/ai-agent-security"
+    },
+    {
+     "text": "AI Security Workbench",
+     "url": "https://abnormal.ai/platform/ai-security-workbench"
+    },
+    {
+     "text": "Attune",
+     "url": "https://abnormal.ai/platform/attune"
+    },
+    {
+     "text": "Integrations",
+     "url": "https://abnormal.ai/platform/technology-integrations"
+    },
+    {
+     "text": "AI Data Analyst",
+     "url": "https://abnormal.ai/platform/ai-data-analyst"
+    },
+    {
+     "text": "Solutions",
+     "url": "https://abnormal.ai/solutions/overview"
+    },
+    {
+     "text": "Solutions by Industry",
+     "url": "https://abnormal.ai/solutions/industry"
+    },
+    {
+     "text": "Financial ServicesPrevent fraud & protect customers",
+     "url": "https://abnormal.ai/solutions/industry/financial-services"
+    },
+    {
+     "text": "HealthcareSecure patient data & care delivery",
+     "url": "https://abnormal.ai/solutions/industry/healthcare"
+    },
+    {
+     "text": "ManufacturingProtect production from cyber threats",
+     "url": "https://abnormal.ai/solutions/industry/manufacturing"
+    },
+    {
+     "text": "Retail / HospitalityStop fraud across every transaction",
+     "url": "https://abnormal.ai/solutions/industry/retail"
+    },
+    {
+     "text": "Technology / ITProtect users & critical systems",
+     "url": "https://abnormal.ai/solutions/industry/technology"
+    },
+    {
+     "text": "Public SectorDefend agencies from modern threats",
+     "url": "https://abnormal.ai/solutions/industry/public-sector"
+    },
+    {
+     "text": "EducationSecure campuses, students, & staff",
+     "url": "https://abnormal.ai/solutions/industry/education"
+    },
+    {
+     "text": "Solutions by Use Case",
+     "url": "https://abnormal.ai/solutions/use-case"
+    },
+    {
+     "text": "Prevent BEC & ImpersonationStop executive fraud",
+     "url": "https://abnormal.ai/solutions/prevent-bec"
+    },
+    {
+     "text": "Detect QR Code AttacksBlock quishing threats",
+     "url": "https://abnormal.ai/solutions/detect-qr-code-attacks"
+    },
+    {
+     "text": "Stop Generative AI AttacksDefeat AI-crafted threats",
+     "url": "https://abnormal.ai/solutions/stop-generative-ai-attacks"
+    },
+    {
+     "text": "Prevent Account TakeoverProtect cloud apps",
+     "url": "https://abnormal.ai/solutions/prevent-account-takeover"
+    },
+    {
+     "text": "Displace Your SEGModern email security",
+     "url": "https://abnormal.ai/solutions/displace-your-seg"
+    },
+    {
+     "text": "Automate SOC OperationsReduce analyst workload",
+     "url": "https://abnormal.ai/solutions/automate-soc-operations"
+    },
+    {
+     "text": "Mitigate Cybercrime LossesProtect the bottom line",
+     "url": "https://abnormal.ai/solutions/mitigate-cybercrime-losses"
+    },
+    {
+     "text": "Customer Stories",
+     "url": "https://abnormal.ai/customers/stories"
+    },
+    {
+     "text": "Customer Love",
+     "url": "https://abnormal.ai/customers/love"
+    },
+    {
+     "text": "CUSTOMER STORYValvoline Replaces SEG with Autonomous AI to Stop Evolving Threats",
+     "url": "https://abnormal.ai/customers/stories/valvoline"
+    },
+    {
+     "text": "Resources",
+     "url": "https://abnormal.ai/resources"
+    },
+    {
+     "text": "Analyst Reports",
+     "url": "https://abnormal.ai/resources?category=analyst-research"
+    },
+    {
+     "text": "White Papers",
+     "url": "https://abnormal.ai/resources?category=white-papers"
+    },
+    {
+     "text": "Data Sheets",
+     "url": "https://abnormal.ai/resources?category=data-sheets"
+    },
+    {
+     "text": "On-Demand Webinars",
+     "url": "https://abnormal.ai/resources?category=webinars"
+    },
+    {
+     "text": "Industry Briefs",
+     "url": "https://abnormal.ai/resources?category=industry-briefs"
+    },
+    {
+     "text": "Blog",
+     "url": "https://abnormal.ai/blog"
+    },
+    {
+     "text": "Learning Center",
+     "url": "https://abnormal.ai/learning"
+    },
+    {
+     "text": "Glossary",
+     "url": "https://abnormal.ai/glossary"
+    },
+    {
+     "text": "SOC Unlocked PodcastWeekly SOC practitioner interviews",
+     "url": "https://abnormal.ai/soc-unlocked"
+    },
+    {
+     "text": "Abnormal Intelligence",
+     "url": "https://abnormal.ai/threat-intelligence"
+    },
+    {
+     "text": "Threat Intelligence DigestExplore original research, threat insights, & expert analysis.",
+     "url": "https://abnormal.ai/threat-intelligence/digest"
+    },
+    {
+     "text": "Abnormal AI Named a Gartner\u00ae Magic Quadrant\u2122 LeaderDownload the report here.",
+     "url": "https://abnormal.ai/blog/leader-2026-gartner-magic-quadrant-for-email-security"
+    },
+    {
+     "text": "About Us",
+     "url": "https://abnormal.ai/about"
+    },
+    {
+     "text": "Leadership Team",
+     "url": "https://abnormal.ai/about/team"
+    },
+    {
+     "text": "AI TransformationTransforming the future with AI",
+     "url": "https://abnormal.ai/transform"
+    },
+    {
+     "text": "Contact UsGet in touch",
+     "url": "https://abnormal.ai/contact"
+    },
+    {
+     "text": "News & Press",
+     "url": "https://abnormal.ai/newsroom"
+    },
+    {
+     "text": "Upcoming EventsConferences & webinars",
+     "url": "https://abnormal.ai/events"
+    },
+    {
+     "text": "Partner Programs",
+     "url": "https://abnormal.ai/partners"
+    },
+    {
+     "text": "Channel PartnersReseller program",
+     "url": "https://abnormal.ai/partners/channel-referral-program"
+    },
+    {
+     "text": "Abnormal + CrowdStrikeUnified endpoint security",
+     "url": "https://abnormal.ai/partners/crowdstrike"
+    },
+    {
+     "text": "Microsoft PartnershipStrategic alliance",
+     "url": "https://abnormal.ai/partners/microsoft"
+    },
+    {
+     "text": "Abnormal AI + OpenAIEnterprise AI security",
+     "url": "https://abnormal.ai/partners/openai"
+    },
+    {
+     "text": "VIDEOPreparing for the Next Generation of AI-Powered Cyber Threats",
+     "url": "https://abnormal.ai/resources/videos/preparing-for-the-next-generation"
+    },
+    {
+     "text": "Request a Demo",
+     "url": "https://abnormal.ai/demo"
+    },
+    {
+     "text": "All Roles",
+     "url": "https://abnormal.ai/careers/open-roles"
+    },
+    {
+     "text": "See Employee Stories",
+     "url": "https://abnormal.ai/careers/stories"
+    },
+    {
+     "text": "Read More",
+     "url": "https://abnormal.ai/transform/sales/outbound-workbench"
+    },
+    {
+     "text": "Read More",
+     "url": "https://abnormal.ai/transform/product-development/product-knowledge-base"
+    },
+    {
+     "text": "Read More",
+     "url": "https://abnormal.ai/transform/product-development/agent-driven-portal-language-expansion"
+    },
+    {
+     "text": "Read More",
+     "url": "https://abnormal.ai/transform/customer-success/csm-workbench"
+    },
+    {
+     "text": "Read More",
+     "url": "https://abnormal.ai/transform/sales/stage-iq-opportunity-analysis"
+    },
+    {
+     "text": "Read More",
+     "url": "https://abnormal.ai/transform/sales/qbr-deck-prep"
+    },
+    {
+     "text": "Read More",
+     "url": "https://abnormal.ai/transform/sales/salesforce-enrichment-platform-partone"
+    },
+    {
+     "text": "Read More",
+     "url": "https://abnormal.ai/transform/sales/salesforce-enrichment-platform-parttwo"
+    },
+    {
+     "text": "Read More",
+     "url": "https://abnormal.ai/transform/sales/map-the-room"
+    },
+    {
+     "text": "Read More",
+     "url": "https://abnormal.ai/transform/customer-success/csm-meeting-digest"
+    },
+    {
+     "text": "Read More",
+     "url": "https://abnormal.ai/transform/sales/deal-intelligence-layer"
+    },
+    {
+     "text": "Read More",
+     "url": "https://abnormal.ai/transform/sales/csm-account-handover"
+    },
+    {
+     "text": "Engineering",
+     "url": "https://abnormal.ai/careers/open-roles?category=Engineering"
+    },
+    {
+     "text": "Sales",
+     "url": "https://abnormal.ai/careers/open-roles?category=Sales"
+    },
+    {
+     "text": "Product & Design",
+     "url": "https://abnormal.ai/careers/open-roles?category=Product%20%26%20Design"
+    },
+    {
+     "text": "Privacy",
+     "url": "https://abnormal.ai/legal/privacy"
+    },
+    {
+     "text": "Terms",
+     "url": "https://abnormal.ai/legal/terms-of-use"
+    },
+    {
+     "text": "Trust Center",
+     "url": "https://abnormal.ai/trust-center"
+    },
+    {
+     "text": "Legal",
+     "url": "https://abnormal.ai/legal"
+    }
+   ],
+   "status": 200,
+   "token": "abnormalsecurity.com/careers",
+   "url": "https://abnormalsecurity.com/careers"
+  },
+  {
+   "domain": "abnormalsecurity.com",
+   "final_url": "https://abnormal.ai/careers/open-roles",
+   "kind": "careers_page",
+   "redirect_chain": [],
+   "same_site_link_count": 162,
+   "same_site_links": [
+    {
+     "text": "Skip to main content",
+     "url": "https://abnormal.ai/careers/open-roles"
+    },
+    {
+     "text": "",
+     "url": "https://abnormal.ai/"
+    },
+    {
+     "text": "Why Abnormal",
+     "url": "https://abnormal.ai/why-abnormal"
+    },
+    {
+     "text": "Platform Overview",
+     "url": "https://abnormal.ai/platform/overview"
+    },
+    {
+     "text": "Demo Videos",
+     "url": "https://abnormal.ai/platform/product-demos"
+    },
+    {
+     "text": "What's New",
+     "url": "https://abnormal.ai/platform/whats-new"
+    },
+    {
+     "text": "Email Security",
+     "url": "https://abnormal.ai/platform/email-security"
+    },
+    {
+     "text": "Inbound Email Security",
+     "url": "https://abnormal.ai/platform/inbound-email-security"
+    },
+    {
+     "text": "AI Security Mailbox",
+     "url": "https://abnormal.ai/platform/ai-security-mailbox"
+    },
+    {
+     "text": "AI Phishing Coach",
+     "url": "https://abnormal.ai/platform/ai-phishing-coach"
+    },
+    {
+     "text": "Email Productivity",
+     "url": "https://abnormal.ai/platform/email-productivity"
+    },
+    {
+     "text": "Misdirected Email",
+     "url": "https://abnormal.ai/platform/misdirected-email"
+    },
+    {
+     "text": "Email DLP Rules",
+     "url": "https://abnormal.ai/platform/email-dlp-rules"
+    },
+    {
+     "text": "Identity Security",
+     "url": "https://abnormal.ai/platform/identity-security"
+    },
+    {
+     "text": "Account Takeover Protection",
+     "url": "https://abnormal.ai/platform/account-takeover-protection"
+    },
+    {
+     "text": "Identity Threat Protection",
+     "url": "https://abnormal.ai/platform/identity-threat-protection"
+    },
+    {
+     "text": "Infiltration Prevention",
+     "url": "https://abnormal.ai/platform/infiltration-prevention"
+    },
+    {
+     "text": "Posture Management",
+     "url": "https://abnormal.ai/platform/security-posture-management"
+    },
+    {
+     "text": "AI Security",
+     "url": "https://abnormal.ai/platform/ai-security"
+    },
+    {
+     "text": "AI Governance",
+     "url": "https://abnormal.ai/platform/ai-governance"
+    },
+    {
+     "text": "AI Cloud Security",
+     "url": "https://abnormal.ai/platform/ai-cloud-security"
+    },
+    {
+     "text": "AI Employee Guardrails",
+     "url": "https://abnormal.ai/platform/ai-employee-guardrails"
+    },
+    {
+     "text": "AI Agent Security",
+     "url": "https://abnormal.ai/platform/ai-agent-security"
+    },
+    {
+     "text": "AI Security Workbench",
+     "url": "https://abnormal.ai/platform/ai-security-workbench"
+    },
+    {
+     "text": "Attune",
+     "url": "https://abnormal.ai/platform/attune"
+    },
+    {
+     "text": "Integrations",
+     "url": "https://abnormal.ai/platform/technology-integrations"
+    },
+    {
+     "text": "AI Data Analyst",
+     "url": "https://abnormal.ai/platform/ai-data-analyst"
+    },
+    {
+     "text": "Solutions",
+     "url": "https://abnormal.ai/solutions/overview"
+    },
+    {
+     "text": "Solutions by Industry",
+     "url": "https://abnormal.ai/solutions/industry"
+    },
+    {
+     "text": "Financial ServicesPrevent fraud & protect customers",
+     "url": "https://abnormal.ai/solutions/industry/financial-services"
+    },
+    {
+     "text": "HealthcareSecure patient data & care delivery",
+     "url": "https://abnormal.ai/solutions/industry/healthcare"
+    },
+    {
+     "text": "ManufacturingProtect production from cyber threats",
+     "url": "https://abnormal.ai/solutions/industry/manufacturing"
+    },
+    {
+     "text": "Retail / HospitalityStop fraud across every transaction",
+     "url": "https://abnormal.ai/solutions/industry/retail"
+    },
+    {
+     "text": "Technology / ITProtect users & critical systems",
+     "url": "https://abnormal.ai/solutions/industry/technology"
+    },
+    {
+     "text": "Public SectorDefend agencies from modern threats",
+     "url": "https://abnormal.ai/solutions/industry/public-sector"
+    },
+    {
+     "text": "EducationSecure campuses, students, & staff",
+     "url": "https://abnormal.ai/solutions/industry/education"
+    },
+    {
+     "text": "Solutions by Use Case",
+     "url": "https://abnormal.ai/solutions/use-case"
+    },
+    {
+     "text": "Prevent BEC & ImpersonationStop executive fraud",
+     "url": "https://abnormal.ai/solutions/prevent-bec"
+    },
+    {
+     "text": "Detect QR Code AttacksBlock quishing threats",
+     "url": "https://abnormal.ai/solutions/detect-qr-code-attacks"
+    },
+    {
+     "text": "Stop Generative AI AttacksDefeat AI-crafted threats",
+     "url": "https://abnormal.ai/solutions/stop-generative-ai-attacks"
+    },
+    {
+     "text": "Prevent Account TakeoverProtect cloud apps",
+     "url": "https://abnormal.ai/solutions/prevent-account-takeover"
+    },
+    {
+     "text": "Displace Your SEGModern email security",
+     "url": "https://abnormal.ai/solutions/displace-your-seg"
+    },
+    {
+     "text": "Automate SOC OperationsReduce analyst workload",
+     "url": "https://abnormal.ai/solutions/automate-soc-operations"
+    },
+    {
+     "text": "Mitigate Cybercrime LossesProtect the bottom line",
+     "url": "https://abnormal.ai/solutions/mitigate-cybercrime-losses"
+    },
+    {
+     "text": "Customer Stories",
+     "url": "https://abnormal.ai/customers/stories"
+    },
+    {
+     "text": "Customer Love",
+     "url": "https://abnormal.ai/customers/love"
+    },
+    {
+     "text": "CUSTOMER STORYValvoline Replaces SEG with Autonomous AI to Stop Evolving Threats",
+     "url": "https://abnormal.ai/customers/stories/valvoline"
+    },
+    {
+     "text": "Resources",
+     "url": "https://abnormal.ai/resources"
+    },
+    {
+     "text": "Analyst Reports",
+     "url": "https://abnormal.ai/resources?category=analyst-research"
+    },
+    {
+     "text": "White Papers",
+     "url": "https://abnormal.ai/resources?category=white-papers"
+    },
+    {
+     "text": "Data Sheets",
+     "url": "https://abnormal.ai/resources?category=data-sheets"
+    },
+    {
+     "text": "On-Demand Webinars",
+     "url": "https://abnormal.ai/resources?category=webinars"
+    },
+    {
+     "text": "Industry Briefs",
+     "url": "https://abnormal.ai/resources?category=industry-briefs"
+    },
+    {
+     "text": "Blog",
+     "url": "https://abnormal.ai/blog"
+    },
+    {
+     "text": "Learning Center",
+     "url": "https://abnormal.ai/learning"
+    },
+    {
+     "text": "Glossary",
+     "url": "https://abnormal.ai/glossary"
+    },
+    {
+     "text": "SOC Unlocked PodcastWeekly SOC practitioner interviews",
+     "url": "https://abnormal.ai/soc-unlocked"
+    },
+    {
+     "text": "Abnormal Intelligence",
+     "url": "https://abnormal.ai/threat-intelligence"
+    },
+    {
+     "text": "Threat Intelligence DigestExplore original research, threat insights, & expert analysis.",
+     "url": "https://abnormal.ai/threat-intelligence/digest"
+    },
+    {
+     "text": "Abnormal AI Named a Gartner\u00ae Magic Quadrant\u2122 LeaderDownload the report here.",
+     "url": "https://abnormal.ai/blog/leader-2026-gartner-magic-quadrant-for-email-security"
+    },
+    {
+     "text": "About Us",
+     "url": "https://abnormal.ai/about"
+    },
+    {
+     "text": "Careers",
+     "url": "https://abnormal.ai/careers"
+    },
+    {
+     "text": "Leadership Team",
+     "url": "https://abnormal.ai/about/team"
+    },
+    {
+     "text": "AI TransformationTransforming the future with AI",
+     "url": "https://abnormal.ai/transform"
+    },
+    {
+     "text": "Contact UsGet in touch",
+     "url": "https://abnormal.ai/contact"
+    },
+    {
+     "text": "News & Press",
+     "url": "https://abnormal.ai/newsroom"
+    },
+    {
+     "text": "Upcoming EventsConferences & webinars",
+     "url": "https://abnormal.ai/events"
+    },
+    {
+     "text": "Partner Programs",
+     "url": "https://abnormal.ai/partners"
+    },
+    {
+     "text": "Channel PartnersReseller program",
+     "url": "https://abnormal.ai/partners/channel-referral-program"
+    },
+    {
+     "text": "Abnormal + CrowdStrikeUnified endpoint security",
+     "url": "https://abnormal.ai/partners/crowdstrike"
+    },
+    {
+     "text": "Microsoft PartnershipStrategic alliance",
+     "url": "https://abnormal.ai/partners/microsoft"
+    },
+    {
+     "text": "Abnormal AI + OpenAIEnterprise AI security",
+     "url": "https://abnormal.ai/partners/openai"
+    },
+    {
+     "text": "VIDEOPreparing for the Next Generation of AI-Powered Cyber Threats",
+     "url": "https://abnormal.ai/resources/videos/preparing-for-the-next-generation"
+    },
+    {
+     "text": "Request a Demo",
+     "url": "https://abnormal.ai/demo"
+    },
+    {
+     "text": "Privacy",
+     "url": "https://abnormal.ai/legal/privacy"
+    },
+    {
+     "text": "Terms",
+     "url": "https://abnormal.ai/legal/terms-of-use"
+    },
+    {
+     "text": "Trust Center",
+     "url": "https://abnormal.ai/trust-center"
+    },
+    {
+     "text": "Legal",
+     "url": "https://abnormal.ai/legal"
+    },
+    {
+     "text": "Customer Success Manager, Enterprise (Florida)Customer SuccessLas Vegas - Nevada\u2192",
+     "url": "https://abnormal.ai/careers/jobs/09ebf898-5ec4-4d22-9bff-1531b75ac481"
+    },
+    {
+     "text": "Customer Success Manager, Enterprise (Missouri Valley)Customer SuccessLas Vegas - Nevada\u2192",
+     "url": "https://abnormal.ai/careers/jobs/afa35a6c-1d6e-4dc2-87bc-432a7f89f475"
+    },
+    {
+     "text": "Director, Customer Success - Public SectorCustomer SuccessLas Vegas - Nevada\u2192",
+     "url": "https://abnormal.ai/careers/jobs/298ceda0-9cc4-4fd9-871e-0994e298f32b"
+    },
+    {
+     "text": "Senior Customer Success ManagerCustomer SuccessUnited Kingdom\u2192",
+     "url": "https://abnormal.ai/careers/jobs/49857e20-aba0-4874-9bdf-285d76be92cf"
+    },
+    {
+     "text": "Senior Customer Success ManagerCustomer SuccessUnited Kingdom\u2192",
+     "url": "https://abnormal.ai/careers/jobs/2b8ee25e-20bc-4405-8b05-83093bc29569"
+    },
+    {
+     "text": "L1 Technical Support Engineer (Spanish-Speaking)Customer SupportLas Vegas - Nevada\u2192",
+     "url": "https://abnormal.ai/careers/jobs/c72e7f54-f788-4ea6-a7db-cc1a5db7234c"
+    },
+    {
+     "text": "Technical Support EngineerCustomer SupportIndia\u2192",
+     "url": "https://abnormal.ai/careers/jobs/1aa7ebb3-61de-4709-b45f-3ba104e4c6c3"
+    },
+    {
+     "text": "Director, Enterprise SalesEngineeringSweden\u2192",
+     "url": "https://abnormal.ai/careers/jobs/c77ad66a-0dbb-4737-ace4-d858ad251bd6"
+    },
+    {
+     "text": "Machine Learning Engineer 1EngineeringSingapore\u2192",
+     "url": "https://abnormal.ai/careers/jobs/67928e29-b6f5-41f1-bd7b-d794b574292a"
+    },
+    {
+     "text": "Principal, Pricing & PackagingEngineeringLas Vegas - Nevada\u2192",
+     "url": "https://abnormal.ai/careers/jobs/be11aac4-15ea-49b9-8874-47fbb66a35e2"
+    },
+    {
+     "text": "Senior Software Engineer - Backend (ISPM)EngineeringIndia\u2192",
+     "url": "https://abnormal.ai/careers/jobs/7cde31c3-bd21-4cdb-82c3-d39fc8e8ef9a"
+    },
+    {
+     "text": "Senior Software Engineer - Behavioral Security ProductsEngineeringUnited Kingdom\u2192",
+     "url": "https://abnormal.ai/careers/jobs/a398abc9-0072-4080-812f-db9c2092ad32"
+    },
+    {
+     "text": "Senior Software Engineer - Full Stack - Portal PlatformEngineeringUnited Kingdom\u2192",
+     "url": "https://abnormal.ai/careers/jobs/90821c61-131f-4767-9345-11b7847953e1"
+    },
+    {
+     "text": "Senior Software Engineer - Insider RiskEngineeringLas Vegas - Nevada\u2192",
+     "url": "https://abnormal.ai/careers/jobs/002e4274-6e91-44bf-bc59-afe22a17b971"
+    },
+    {
+     "text": "Senior Software Engineer - Message Security DetectionEngineeringIndia\u2192",
+     "url": "https://abnormal.ai/careers/jobs/f12aa0c1-d02c-4c23-bac2-738f27562e28"
+    },
+    {
+     "text": "Senior Software Engineer - Multi-Product PlatformEngineeringBangalore - India\u2192",
+     "url": "https://abnormal.ai/careers/jobs/b7d4b024-df4b-4a9d-9e0b-d2ed458b8cbb"
+    },
+    {
+     "text": "Software Engineer - Backend - Behavioral Security ProductsEngineeringUnited Kingdom\u2192",
+     "url": "https://abnormal.ai/careers/jobs/a412844b-f0c5-4ef9-98bc-8e8414da99c2"
+    },
+    {
+     "text": "Software Engineer 1 - Cloud InfrastructureEngineeringLas Vegas - Nevada\u2192",
+     "url": "https://abnormal.ai/careers/jobs/69bec2b3-4b38-4669-9fd8-4b19053321a6"
+    },
+    {
+     "text": "Software Engineer 2 - ADEXEngineeringIndia\u2192",
+     "url": "https://abnormal.ai/careers/jobs/f64f7321-f6f2-4934-b1f2-1536c56a3e0f"
+    },
+    {
+     "text": "Software Engineer 2 - Development Infrastructure EngineeringLas Vegas - Nevada\u2192",
+     "url": "https://abnormal.ai/careers/jobs/3028f557-6064-4796-9964-c93be403d2d4"
+    },
+    {
+     "text": "Software Engineer I - BackendEngineeringSingapore\u2192",
+     "url": "https://abnormal.ai/careers/jobs/cc2d1216-dd9f-418b-83a7-1233b35c6d37"
+    },
+    {
+     "text": "Software Engineer II, Attack DetectionEngineeringNevada\u2192",
+     "url": "https://abnormal.ai/careers/jobs/8338ecba-e2ed-4929-bafd-a5b425960be0"
+    },
+    {
+     "text": "Staff Software Engineer - MPP GrowthEngineeringIndia\u2192",
+     "url": "https://abnormal.ai/careers/jobs/452ba815-57b6-4221-853a-f12909684075"
+    },
+    {
+     "text": "Tech Lead Manager - Product Engineering (Identity Security)EngineeringLas Vegas - Nevada\u2192",
+     "url": "https://abnormal.ai/careers/jobs/09b14914-cd3a-48f0-9ad5-1d82f381a2d6"
+    },
+    {
+     "text": "Channel Enablement ManagerGTM OperationsLas Vegas - Nevada\u2192",
+     "url": "https://abnormal.ai/careers/jobs/87d7b6cc-5bfb-4b8b-be92-08dc29be0d06"
+    },
+    {
+     "text": "Data Strategy Operations ManagerGTM OperationsLas Vegas - Nevada\u2192",
+     "url": "https://abnormal.ai/careers/jobs/22a40425-1eca-4c88-87b7-2916f2b1a906"
+    },
+    {
+     "text": "Senior Director, Field OperationsGTM OperationsLas Vegas - Nevada\u2192",
+     "url": "https://abnormal.ai/careers/jobs/f74cd520-13c3-453e-962c-1105a7f09ea9"
+    },
+    {
+     "text": "Senior Director, Global EnablementGTM OperationsLas Vegas - Nevada\u2192",
+     "url": "https://abnormal.ai/careers/jobs/36e75a18-1d73-495a-a2a6-0f8a33448bf6"
+    },
+    {
+     "text": "Art DirectorMarketingLas Vegas - Nevada\u2192",
+     "url": "https://abnormal.ai/careers/jobs/4d4c4f9e-0810-455b-946e-be79b301d686"
+    },
+    {
+     "text": "Integrated Marketing Manager, Global ProgramsMarketingLas Vegas - Nevada\u2192",
+     "url": "https://abnormal.ai/careers/jobs/424f64f9-62c4-4195-8c1a-cf8267062b3f"
+    },
+    {
+     "text": "Product Marketing ManagerMarketingLas Vegas - Nevada\u2192",
+     "url": "https://abnormal.ai/careers/jobs/a55c6f94-d339-4a15-844c-d5abe77c0b5e"
+    },
+    {
+     "text": "Revenue Marketing Manager - TOLA/Missouri Valley MarketingLas Vegas - Nevada\u2192",
+     "url": "https://abnormal.ai/careers/jobs/91ebf245-e4d1-450a-af73-0baf16920220"
+    },
+    {
+     "text": "Senior Manager, Revenue Marketing (PubSec) MarketingLas Vegas - Nevada\u2192",
+     "url": "https://abnormal.ai/careers/jobs/77f06ac4-823e-48b6-b03c-9fede995e05c"
+    },
+    {
+     "text": "Senior Product Marketing Manager - Core ProductsMarketingLas Vegas - Nevada\u2192",
+     "url": "https://abnormal.ai/careers/jobs/529b1673-92e1-43e7-ba8f-eb9d1a0a1cea"
+    },
+    {
+     "text": "Senior Strategic Events ManagerMarketingLas Vegas - Nevada\u2192",
+     "url": "https://abnormal.ai/careers/jobs/97a935d3-9766-48ac-8b48-1a578ce2cfa6"
+    },
+    {
+     "text": "Senior Technical Marketing ManagerMarketingLas Vegas - Nevada\u2192",
+     "url": "https://abnormal.ai/careers/jobs/b22001f0-1eb0-4851-a52c-c628cb5245eb"
+    },
+    {
+     "text": "Sr. Product Marketing Manager - AI Detection and ResponseMarketingLas Vegas - Nevada\u2192",
+     "url": "https://abnormal.ai/careers/jobs/026bc796-fad5-40e2-9986-b8ec43d8d2ed"
+    },
+    {
+     "text": "Strategic Events Specialist, EMEAMarketingUnited Kingdom\u2192",
+     "url": "https://abnormal.ai/careers/jobs/644f09d9-ef80-4d90-9249-87d280287d50"
+    },
+    {
+     "text": "Strategic Events Specialist, EMEAMarketingUnited Kingdom\u2192",
+     "url": "https://abnormal.ai/careers/jobs/19734480-c72a-472a-959a-83a002f3bfa6"
+    },
+    {
+     "text": "People Program ManagerPeopleLas Vegas - Nevada\u2192",
+     "url": "https://abnormal.ai/careers/jobs/ac5b9b01-431c-43d8-8b8d-16c8720a3261"
+    },
+    {
+     "text": "Senior Product Manager - Cloud Email SecurityProduct & DesignLas Vegas - Nevada\u2192",
+     "url": "https://abnormal.ai/careers/jobs/365e5443-80f1-4261-8dd5-eaab8f6a1370"
+    },
+    {
+     "text": "Director, Professional ServicesProfessional Services & DeploymentCalifornia\u2192",
+     "url": "https://abnormal.ai/careers/jobs/3a6581a1-a7e7-4851-8ed6-91e8d7997841"
+    },
+    {
+     "text": "Professional Services Consultant, Brazil (English & Spanish)Professional Services & DeploymentLas Vegas - Nevada\u2192",
+     "url": "https://abnormal.ai/careers/jobs/e8b7ff90-d33f-4d35-b281-e8ca80dfbf29"
+    },
+    {
+     "text": "AI Security Sales ExecutiveSalesAustralia\u2192",
+     "url": "https://abnormal.ai/careers/jobs/671947f0-4ce8-473a-b2fd-a5e63d9aed70"
+    },
+    {
+     "text": "AI Security Sales ExecutiveSalesUnited Kingdom\u2192",
+     "url": "https://abnormal.ai/careers/jobs/6e1b5ea5-2e14-4c3f-aa15-8f511965ff65"
+    },
+    {
+     "text": "AI Security Sales Executive, Bay AreaSalesLas Vegas - Nevada\u2192",
+     "url": "https://abnormal.ai/careers/jobs/c721dd99-5b53-4532-9687-e7683bca4a49"
+    },
+    {
+     "text": "AI Security Sales Executive, North CentralSalesLas Vegas - Nevada\u2192",
+     "url": "https://abnormal.ai/careers/jobs/4bece25f-3078-407b-b803-9a4db7a378e2"
+    },
+    {
+     "text": "AI Security Sales Executive, NortheastSalesLas Vegas - Nevada\u2192",
+     "url": "https://abnormal.ai/careers/jobs/1c06ebe3-6146-458e-95f8-56f54e4204f6"
+    },
+    {
+     "text": "AI Security Sales Executive, Public SectorSalesLas Vegas - Nevada\u2192",
+     "url": "https://abnormal.ai/careers/jobs/94723e93-aafa-48de-971e-cac04902acd4"
+    },
+    {
+     "text": "AI Security Sales Executive, SoutheastSalesLas Vegas - Nevada\u2192",
+     "url": "https://abnormal.ai/careers/jobs/bfd4c803-9e1d-480b-934d-691abe588fdf"
+    },
+    {
+     "text": "AI Security Sales Executive, TOLASalesLas Vegas - Nevada\u2192",
+     "url": "https://abnormal.ai/careers/jobs/4c5988a4-ecc5-46bb-85eb-5cf7a1d9682a"
+    },
+    {
+     "text": "Area Vice President, West/South CentralSalesLas Vegas - Nevada\u2192",
+     "url": "https://abnormal.ai/careers/jobs/70321294-dde1-401c-bd3f-c14648a70dae"
+    },
+    {
+     "text": "Enterprise Account ExecutiveSalesNetherlands\u2192",
+     "url": "https://abnormal.ai/careers/jobs/eb7cb52a-aa9d-46b4-a900-759f72223427"
+    },
+    {
+     "text": "Enterprise Account ExecutiveSalesSingapore\u2192",
+     "url": "https://abnormal.ai/careers/jobs/32d11b8d-a464-41da-af85-d0609fe48272"
+    },
+    {
+     "text": "Enterprise Account ExecutiveSalesSweden\u2192",
+     "url": "https://abnormal.ai/careers/jobs/c44f077d-d520-4d45-b4e9-355871ff94af"
+    },
+    {
+     "text": "Enterprise Account ExecutiveSalesUnited Kingdom\u2192",
+     "url": "https://abnormal.ai/careers/jobs/750e8514-df7d-4045-bab4-3a6f43930fb9"
+    },
+    {
+     "text": "Enterprise Account Executive - JapanSalesJapan\u2192",
+     "url": "https://abnormal.ai/careers/jobs/9e78304e-2f23-4f2e-a5b4-a20902127987"
+    },
+    {
+     "text": "Enterprise Account Executive - ChicagoSalesLas Vegas - Nevada\u2192",
+     "url": "https://abnormal.ai/careers/jobs/a5a063af-771c-4214-a87d-c9f99c34d477"
+    },
+    {
+     "text": "Enterprise Account Executive (Philadelphia)SalesCalifornia\u2192",
+     "url": "https://abnormal.ai/careers/jobs/9b834c63-fd04-4583-9f86-4ddf466d155b"
+    },
+    {
+     "text": "Enterprise Account Executive, New EnglandSalesLas Vegas - Nevada\u2192",
+     "url": "https://abnormal.ai/careers/jobs/34ac5fcf-3c4e-41b5-a01f-88cd0732843a"
+    },
+    {
+     "text": "Head of AI SecuritySalesLas Vegas - Nevada\u2192",
+     "url": "https://abnormal.ai/careers/jobs/0a886b54-455a-44bc-af44-a7ab8221fdfa"
+    },
+    {
+     "text": "Major Account Executive - NYC/New JerseySalesLas Vegas - Nevada\u2192",
+     "url": "https://abnormal.ai/careers/jobs/283817e4-7422-4b71-8182-0882d393b3e2"
+    },
+    {
+     "text": "Mid-Market Sales Manager, France & BeneluxSalesFrance\u2192",
+     "url": "https://abnormal.ai/careers/jobs/932d2366-0651-4d96-895a-e20cb0a771c5"
+    },
+    {
+     "text": "MidMarket Sales Engineer - Ohio ValleySalesLas Vegas - Nevada\u2192",
+     "url": "https://abnormal.ai/careers/jobs/da241193-980e-4622-a301-22c8185f6ed1"
+    },
+    {
+     "text": "Regional Sales Director (Northwest)SalesLas Vegas - Nevada\u2192",
+     "url": "https://abnormal.ai/careers/jobs/d3d3825b-25f0-4144-9d97-5de4d4ad92f8"
+    },
+    {
+     "text": "Sales Development Representative SalesNevada\u2192",
+     "url": "https://abnormal.ai/careers/jobs/777555df-8acb-4157-beae-5fe21991b21d"
+    },
+    {
+     "text": "Sales Development Representative, Dutch SpeakingSalesUnited Kingdom\u2192",
+     "url": "https://abnormal.ai/careers/jobs/a940f2e5-5b26-4050-aee2-54664101a593"
+    },
+    {
+     "text": "Sales Development Representative, Dutch SpeakingSalesUnited Kingdom\u2192",
+     "url": "https://abnormal.ai/careers/jobs/fa79e3fd-a38f-4ae1-a45a-4a5434f58ca1"
+    },
+    {
+     "text": "Sales Development Representative, German SpeakingSalesUnited Kingdom\u2192",
+     "url": "https://abnormal.ai/careers/jobs/21de7d44-e86b-49f2-aadd-3a4ffa9eb197"
+    },
+    {
+     "text": "Sales Development Representative, German SpeakingSalesUnited Kingdom\u2192",
+     "url": "https://abnormal.ai/careers/jobs/702a4ff0-6241-4e1a-a49a-3516917d9999"
+    },
+    {
+     "text": "Sales Development Representative, Middle East MarketSalesUnited Kingdom\u2192",
+     "url": "https://abnormal.ai/careers/jobs/4bdc8e85-359a-4bec-8643-b7e7789beca2"
+    },
+    {
+     "text": "Sales Development Representative, Middle East MarketSalesUnited Kingdom\u2192",
+     "url": "https://abnormal.ai/careers/jobs/b34de994-52eb-4a23-9163-34eb8633b697"
+    },
+    {
+     "text": "SDR Manager - APJSalesAustralia\u2192",
+     "url": "https://abnormal.ai/careers/jobs/3a69c0a8-a46c-44cd-bfeb-44b859776796"
+    },
+    {
+     "text": "SDR Manager - APJSalesAustralia\u2192",
+     "url": "https://abnormal.ai/careers/jobs/9592c05f-e6b5-4e03-9dfb-736ea0db48ed"
+    },
+    {
+     "text": "Solutions Architect, EMEASalesUnited Kingdom\u2192",
+     "url": "https://abnormal.ai/careers/jobs/4dffcce0-ca35-49d3-8eb8-a30906dec826"
+    },
+    {
+     "text": "Solutions Architect, EMEASalesUnited Kingdom\u2192",
+     "url": "https://abnormal.ai/careers/jobs/d60dea1a-a10e-4f9d-bc04-41180f65eba9"
+    },
+    {
+     "text": "Strategic Alliances ManagerSalesLas Vegas - Nevada\u2192",
+     "url": "https://abnormal.ai/careers/jobs/53f1fa22-5ad4-420c-bdaa-014da6caf6f4"
+    },
+    {
+     "text": "Vice President, Global Channel SalesSalesLas Vegas - Nevada\u2192",
+     "url": "https://abnormal.ai/careers/jobs/9f5c21fe-4281-44f2-9991-19b8176b2490"
+    },
+    {
+     "text": "Application Security Engineer IISecurity & ITLas Vegas - Nevada\u2192",
+     "url": "https://abnormal.ai/careers/jobs/50f17f12-6249-4282-b544-5ac9ee1461a6"
+    },
+    {
+     "text": "Compliance Trust AnalystSecurity & ITLas Vegas - Nevada\u2192",
+     "url": "https://abnormal.ai/careers/jobs/941188aa-5651-4ea3-8014-64cac757fdc6"
+    },
+    {
+     "text": "Director of Security EngineeringSecurity & ITLas Vegas - Nevada\u2192",
+     "url": "https://abnormal.ai/careers/jobs/15f55363-9e1f-46fd-b6f5-0ef07bee01ba"
+    },
+    {
+     "text": "Enterprise Platform Engineer, EMEASecurity & ITUnited Kingdom\u2192",
+     "url": "https://abnormal.ai/careers/jobs/f3e66c67-06bc-4e5f-96aa-61bd849f6935"
+    },
+    {
+     "text": "Senior Customer Trust Analyst, EMEASecurity & ITUnited Kingdom\u2192",
+     "url": "https://abnormal.ai/careers/jobs/ad78ced1-61e0-4f70-87fe-0d116427c4d5"
+    },
+    {
+     "text": "Threat ResearcherThreat IntelligenceLas Vegas - Nevada\u2192",
+     "url": "https://abnormal.ai/careers/jobs/d02e5029-32e6-4135-93f3-21df1860702d"
+    }
+   ],
+   "status": 200,
+   "token": "abnormal.ai/careers/open-roles",
+   "url": "https://abnormal.ai/careers/open-roles"
+  }
+ ],
+ "captured_at": "2026-12-05T11:33:11.871442+00:00"
+}

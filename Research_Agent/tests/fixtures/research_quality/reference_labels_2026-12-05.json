@@ -1,0 +1,47 @@
+{
+ "description": "Hand-checked reference facts for the Latest Test run (disc-78ff173b370e4ec092f7b85f41454b94). Each fact names how it was verified. 'expected_issues' are the defects the Phase 0 quality report must detect in the stored records; later phases change code so that a fresh run no longer produces them -- the stored baseline itself never changes.",
+ "run_id": "disc-78ff173b370e4ec092f7b85f41454b94",
+ "captured_on": "2026-12-05",
+ "companies": {
+  "scale.com": {
+   "facts": [
+    {"fact": "Workable account 'scale' is a different/empty board: 0 jobs", "method": "public_boards_2026-12-05.json (apply.workable.com widget API)"},
+    {"fact": "Scale's live board is Greenhouse 'scaleai' with 160 jobs", "method": "public_boards_2026-12-05.json (boards-api.greenhouse.io)"},
+    {"fact": "Stored services value is site navigation text 'Research; Resources; Log in'", "method": "production snapshot research_evidence"},
+    {"fact": "Site crawl stored 7 job links while hiring_signal was 'none'", "method": "production snapshot research_outcomes._site_profile.job_link_count"}
+   ],
+   "expected_issues": ["hiring_evidence_conflict", "empty_ats_board_accepted", "navigation_text_accepted", "grounding_rejection_overridden"]
+  },
+  "anyscale.com": {
+   "facts": [
+    {"fact": "Ashby board 'anyscale' lists 24 jobs; 8 were scored and 16 were excluded only by the 45-day age rule", "method": "public_boards_2026-12-05.json + stored postings"},
+    {"fact": "Description-text fallback labelled 6 reqs ai_ml; by title and department only 1 is ai_ml", "method": "Config.classify over stored postings"},
+    {"fact": "Parent company Nscale accepted by research", "method": "web search during the 2026-12-05 investigation"}
+   ],
+   "expected_issues": ["live_postings_excluded_by_age", "practice_relevance_inflated", "navigation_text_accepted", "parent_or_acquirer_present"]
+  },
+  "vanta.com": {
+   "facts": [
+    {"fact": "Ashby board 'vanta' lists 56 jobs; 28 were scored and 28 were excluded only by the 45-day age rule", "method": "public_boards_2026-12-05.json + stored postings"},
+    {"fact": "'Matching 401(k) contribution with immediate vesting' appears in 26 of the 56 stored descriptions; 19 urgency hits fall to 2 when benefits/EEO text is excluded", "method": "stored job_postings.description"},
+    {"fact": "Qualification claimed 'Cybersecurity/GRC (17 reqs)' and 'AI/ML (16 reqs)'; by title and department the counts are 1 and 0", "method": "stored qualification + Config.classify"},
+    {"fact": "2 of 5 Hunter contacts are Benefits Specialist and People Operations Specialist", "method": "stored contacts (positions only)"}
+   ],
+   "expected_issues": ["qualification_unsupported_claim", "urgency_from_boilerplate", "practice_relevance_inflated", "live_postings_excluded_by_age", "irrelevant_contacts", "qualified_without_verified_assessment"]
+  },
+  "abnormalsecurity.com": {
+   "facts": [
+    {"fact": "abnormalsecurity.com/careers redirects to abnormal.ai/careers (rebrand)", "method": "public_boards_2026-12-05.json redirect_chain"},
+    {"fact": "abnormal.ai/careers/open-roles carries 84 job links under /careers/jobs/<id>; the landing page carries none", "method": "public_boards_2026-12-05.json same_site_links"},
+    {"fact": "The 2 stored 'postings' were the navigation links 'Open Roles' and 'Stories'; the company was disqualified on them", "method": "stored job_postings + companies.dq_reason"}
+   ],
+   "expected_issues": ["suspect_postings_scored", "disqualified_on_suspect_postings", "hiring_evidence_conflict"]
+  },
+  "wandb.ai": {
+   "facts": [
+    {"fact": "Research accepted parent company CoreWeave, Inc.; job discovery found no board (hiring_signal unknown)", "method": "stored research_outcomes; parent not independently re-verified"}
+   ],
+   "expected_issues": ["hiring_data_missing", "parent_or_acquirer_present"]
+  }
+ }
+}
