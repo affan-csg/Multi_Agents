@@ -140,22 +140,36 @@ def disposable_cluster(
                 'db-schemas = "public"\ndb-anon-role = "anon"\n'
                 f'jwt-secret = "{secret}"\nserver-host = "127.0.0.1"\nserver-port = {rest_port}\n',
                 encoding="utf-8")
-            log = open(Path(base_dir) / "postgrest.log", "wb")
-            rest = subprocess.Popen(
-                [str(postgrest), str(config)], stdout=log, stderr=log,
-                env={**os.environ, "PATH": str(pg_bin) + os.pathsep + os.environ.get("PATH", "")})
+            log = open(Path(base_dir) / "postgrest.log", "ab")
             cluster.rest_url = f"http://127.0.0.1:{rest_port}"
             cluster.service_key = _jwt(secret, "service_role")
-            deadline = time.monotonic() + 30
-            while True:
-                try:
-                    if httpx.get(cluster.rest_url + "/", timeout=2).status_code < 500:
+            # The Windows PostgREST binary now and then exits within a second of
+            # printing "listening". That is the binary, not the database or the code
+            # under test, so a start that dies is retried (twice); one that does not
+            # come up in 30 seconds, or dies every time, still fails the run.
+            for attempt in range(1, 4):
+                rest = subprocess.Popen(
+                    [str(postgrest), str(config)], stdout=log, stderr=log,
+                    env={**os.environ, "PATH": str(pg_bin) + os.pathsep + os.environ.get("PATH", "")})
+                deadline = time.monotonic() + 30
+                up = False
+                while True:
+                    try:
+                        if httpx.get(cluster.rest_url + "/", timeout=2).status_code < 500:
+                            up = True
+                            break
+                    except httpx.HTTPError:
+                        pass
+                    if rest.poll() is not None or time.monotonic() > deadline:
                         break
-                except httpx.HTTPError:
-                    pass
-                if rest.poll() is not None or time.monotonic() > deadline:
-                    raise RuntimeError("PostgREST did not start; see postgrest.log")
-                time.sleep(0.3)
+                    time.sleep(0.3)
+                if up:
+                    break
+                code = rest.poll()
+                rest.kill()
+                rest.wait(timeout=10)
+                if code is None or attempt == 3:
+                    raise RuntimeError(f"PostgREST did not start (exit code {code}, attempt {attempt}); see postgrest.log")
         yield cluster
     finally:
         if rest is not None:

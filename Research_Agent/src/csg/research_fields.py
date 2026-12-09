@@ -29,6 +29,7 @@ FAMILY_BUSINESS = "business"
 FAMILY_FINANCIAL = "financial"
 FAMILY_LEADERSHIP = "leadership"
 FAMILY_HIRING = "hiring"
+FAMILY_MARKET = "market"
 
 STAGE_BY_FIELD: dict[str, str] = {}
 
@@ -158,6 +159,31 @@ DEPTH_FIELD_SPECS: tuple[DepthField, ...] = (
     DepthField(
         "founders", "named founders with their titles",
         FAMILY_LEADERSHIP, "profile", value_type="people", max_items=8,
+    ),
+    # --- Market and relationships (the "market" stage) ---
+    DepthField(
+        "products", "named products or platform modules the company sells",
+        FAMILY_MARKET, "market", value_type="list_text", max_items=12,
+    ),
+    DepthField(
+        "customers", "organisations a source names as customers in a case study or press release",
+        FAMILY_MARKET, "market", value_type="list_text", max_items=12,
+    ),
+    DepthField(
+        "partnerships", "named partners and the kind of relationship",
+        FAMILY_MARKET, "market", value_type="list_text", max_items=12,
+    ),
+    DepthField(
+        "recent_news", "announcements from the last 12 months each with its date",
+        FAMILY_MARKET, "market", value_type="list_text", max_items=8,
+    ),
+    DepthField(
+        "initiatives", "strategic initiatives the company states publicly",
+        FAMILY_MARKET, "market", value_type="list_text", max_items=10,
+    ),
+    DepthField(
+        "stated_challenges", "business or operational challenges the company itself describes",
+        FAMILY_MARKET, "market", value_type="list_text", max_items=8,
     ),
     # --- Hiring and workforce ---
     DepthField(

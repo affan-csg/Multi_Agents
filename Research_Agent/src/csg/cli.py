@@ -21,7 +21,7 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
-from . import (contacts as contacts_mod, db, discover as discover_mod, export, page_confirmation,
+from . import (contacts as contacts_mod, db, discover as discover_mod, export, handoff, page_confirmation,
                pipeline, qualify as qualify_mod, re_research as re_research_mod,
                rescore as rescore_mod, snapshots)
 from .config import load_config
@@ -398,6 +398,59 @@ def suppress(domain: str, reason: str = typer.Option("client", "--reason")) -> N
     db.add_suppression(conn, domain.lower().strip(), reason)
     console.print(f"[green]suppressed[/green] {domain} ({reason})")
     conn.close()
+
+
+@app.command("select-top")
+def select_top(
+    run_id: str = typer.Argument(..., help="Research run_id"),
+    top_n: Optional[int] = typer.Argument(
+        None, help="How many Tier A/B companies advance (default: icp.yaml outreach.auto_qualify_top_n)"),
+    config: Optional[Path] = typer.Option(None, "--config", "-c"),
+) -> None:
+    """Record a run's Top-N selection: the only companies allowed to advance to Outreach.
+
+    Uses the same ranking and cap as a dashboard run (handoff.select_run). A run
+    started with --auto-qualify-top records it itself; use this for a run that did
+    not, so it can be handed to Outreach. A selection is recorded once and kept: if
+    the run already has one, it is shown and left unchanged. Reads stored scores and
+    writes one run record; no provider (Gemini, Hunter) is called.
+    """
+    cfg = _cfg(config)
+    conn = db.connect()
+    try:
+        n = cfg.auto_qualify_top_n if top_n is None else top_n
+        try:
+            recorded = handoff.recorded_checkpoint(conn, run_id, strict=True)
+        except handoff.SelectionReadError as exc:
+            # Whether the run already has a selection is unknown: record nothing.
+            console.print(f"[red]{exc}[/red]\nNothing was recorded; try again once the database is reachable.")
+            raise typer.Exit(1)
+        selection = handoff.select_run(conn, run_id, n, recorded=recorded)
+        if not selection.selected and not selection.reused and not db.get_scores(conn, run_id):
+            console.print(f"[red]run {run_id} has no scored companies[/red]")
+            raise typer.Exit(1)
+        if not selection.reused:
+            # The first recorded selection wins, even against a concurrent writer.
+            try:
+                selection, _ = handoff.record_or_adopt(conn, run_id, n, selection)
+            except Exception as exc:
+                console.print(f"[red]could not record the selection for {run_id}: {type(exc).__name__}: {exc}[/red]\n"
+                              "Nothing was recorded.")
+                raise typer.Exit(1)
+        if selection.reused:
+            console.print(f"[yellow]already recorded[/yellow] for {run_id} (kept as is, N={selection.top_n}):")
+        else:
+            console.print(f"[green]recorded[/green] the Top {n} for {run_id}:")
+        rows = {r["domain"]: r for r in selection.selected}
+        for i, domain in enumerate(selection.domains, 1):          # the recorded list, exactly
+            row = rows.get(domain)
+            console.print(f"  {i:>2}. {row['tier']} {row['score']:>5.1f}  {domain}" if row
+                          else f"  {i:>2}. [yellow]score record missing[/yellow]  {domain}")
+        if selection.beyond:
+            console.print(f"[dim]beyond the cap, not advanced: "
+                          f"{', '.join(r['domain'] for r in selection.beyond)}[/dim]")
+    finally:
+        conn.close()
 
 
 @app.command("dedupe-report")

@@ -140,6 +140,13 @@ def _response(text: str):
     )])
 
 
+# Every stage is one call, and the targeted gap call is one more.
+CALLS_PER_COMPANY = len(research._STAGE_ORDER) + 1
+# Every field answered (found, or searched for and reported absent) on the first
+# attempt: nothing is owed, so no gap call is made. This is the usual case.
+CALLS_ANSWERED_FIRST_TIME = len(research._STAGE_ORDER)
+
+
 def _install_client(monkeypatch, handler):
     """handler(prompt, call_index) -> response text."""
     prompts: list[str] = []
@@ -175,7 +182,7 @@ def test_each_stage_asks_only_for_its_own_fields(gemini_keys, monkeypatch):
     # Three families. Every core value is fully grounded, but Phase 4 depth
     # fields come back null in this fixture, so the one budgeted targeted call
     # is spent on those gaps -- still four calls per company at most.
-    assert len(prompts) == 4
+    assert len(prompts) == CALLS_ANSWERED_FIRST_TIME
     identity_fields = _requested_fields(prompts[0])
     assert identity_fields[:4] == [
         "official_website", "headquarters",
@@ -191,7 +198,7 @@ def test_each_stage_asks_only_for_its_own_fields(gemini_keys, monkeypatch):
     stages = company.research_outcomes["_summary"]["research_stages"]
     assert stages[:3] == ["identity", "financials", "profile"]
     assert company.research_outcomes["_metrics"]["stages"] == len(stages)
-    assert company.research_outcomes["_metrics"]["provider_calls"] == len(prompts) == 4
+    assert company.research_outcomes["_metrics"]["provider_calls"] == len(prompts) == CALLS_ANSWERED_FIRST_TIME
     assert company.company_type.value == "smb"
     assert company.revenue.value == "$50M"
 
@@ -232,7 +239,7 @@ def test_gap_fill_runs_only_for_demoting_fields_still_missing(
     # then ask for that field alone.
     def first_pass_handler(prompt: str, index: int):
         fields = _requested_fields(prompt)
-        if index < 3:
+        if index < len(research._STAGE_ORDER):
             omit = {"revenue"} if any(f.startswith("employee_range") for f in fields) else set()
             return json.dumps(_payload_for(prompt, omit=omit))
         # The demoting core gap is asked (alongside any still-unresolved
@@ -247,10 +254,10 @@ def test_gap_fill_runs_only_for_demoting_fields_still_missing(
     company = Company(domain="acme.com", name="Acme")
     assert asyncio.run(research.enrich_company_firmographics(company)) is None
 
-    assert len(prompts) == 4
+    assert len(prompts) == CALLS_PER_COMPANY
     assert company.research_outcomes["_summary"]["research_stages"][-1] == "gap_fill"
     assert company.revenue.value == "$50M"
-    assert company.research_outcomes["_metrics"]["provider_calls"] == 4
+    assert company.research_outcomes["_metrics"]["provider_calls"] == CALLS_PER_COMPANY
 
 
 def test_stage_missing_keys_ignores_other_stages_fields():
@@ -306,7 +313,7 @@ def test_parallel_stages_cover_all_12_core_and_23_depth_fields(
     # field tuples (what _fetch_stage/_apply_stage are actually invoked
     # with) already partition all 12 core + 23 depth fields; confirm every
     # one of them ended up with a recorded outcome after the parallel run.
-    assert len(prompts) == 4
+    assert len(prompts) == CALLS_ANSWERED_FIRST_TIME
     all_stage_fields = {
         field for fields in research._STAGE_FIELDS.values() for field in fields
     }
@@ -575,7 +582,7 @@ def test_gap_fill_runs_only_after_parallel_stages_merge(
 ):
     def first_pass_handler(prompt: str, index: int):
         fields = _requested_fields(prompt)
-        if index < 3:
+        if index < len(research._STAGE_ORDER):
             omit = {"revenue"} if any(f.startswith("employee_range") for f in fields) else set()
             return json.dumps(_payload_for(prompt, omit=omit))
         assert "revenue" in fields
@@ -586,7 +593,7 @@ def test_gap_fill_runs_only_after_parallel_stages_merge(
     company = Company(domain="acme.com", name="Acme")
     assert asyncio.run(research.enrich_company_firmographics(company)) is None
 
-    assert len(prompts) == 4
+    assert len(prompts) == CALLS_PER_COMPANY
     assert company.research_outcomes["_summary"]["research_stages"][-1] == "gap_fill"
     assert company.revenue.value == "$50M"
 
@@ -1024,7 +1031,7 @@ def test_safe_parallel_gap_fill_and_reconciliation_run_after_merge(
 
     def first_pass_handler(prompt: str, index: int):
         fields = _requested_fields(prompt)
-        if index < 3:
+        if index < len(research._STAGE_ORDER):
             omit = {"revenue"} if any(f.startswith("employee_range") for f in fields) else set()
             return json.dumps(_payload_for(prompt, omit=omit))
         assert "revenue" in fields
@@ -1035,7 +1042,7 @@ def test_safe_parallel_gap_fill_and_reconciliation_run_after_merge(
     company = Company(domain="acme.com", name="Acme")
     assert asyncio.run(research.enrich_company_firmographics(company)) is None
 
-    assert len(prompts) == 4
+    assert len(prompts) == CALLS_PER_COMPANY
     assert company.research_outcomes["_summary"]["research_stages"][-1] == "gap_fill"
     assert company.revenue.value == "$50M"
     assert len(reconcile_calls) == 1
@@ -1051,7 +1058,7 @@ def test_safe_parallel_covers_all_12_core_and_23_depth_fields(
     company = Company(domain="acme.com", name="Acme")
     assert asyncio.run(research.enrich_company_firmographics(company)) is None
 
-    assert len(prompts) == 4
+    assert len(prompts) == CALLS_ANSWERED_FIRST_TIME
     all_stage_fields = {
         field for fields in research._STAGE_FIELDS.values() for field in fields
     }
@@ -1078,7 +1085,7 @@ def test_sequential_mode_unaffected_by_safe_parallel_flag_existing(gemini_keys, 
     company = Company(domain="acme.com", name="Acme")
     assert asyncio.run(research.enrich_company_firmographics(company)) is None
 
-    assert len(prompts) == 4
+    assert len(prompts) == CALLS_ANSWERED_FIRST_TIME
     stages = company.research_outcomes["_summary"]["research_stages"]
     assert stages[:3] == ["identity", "financials", "profile"]
     assert company.company_type.value == "smb"
@@ -1355,6 +1362,8 @@ class TestFieldConditionalRules:
         "services", "hiring_service_fit",
         # added 2026-12: ownership, product technology and recent hiring
         "parent_company", "technology_stack", "hiring_trends",
+        # added 2026-12 with the market stage: what the company sells and to whom
+        "customers", "products", "partnerships", "recent_news", "initiatives", "stated_challenges",
     })
 
     def test_no_field_rule_was_dropped_from_the_original_inventory(self):

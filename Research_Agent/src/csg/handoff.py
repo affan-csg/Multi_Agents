@@ -1,10 +1,27 @@
-"""Whether a company's research is sound enough to act on automatically.
+"""Whether a company advances to Outreach, and what a reviewer should know.
 
 Two decisions use it: automatic qualification, and whether a company is
-reported ready for the Outreach hand-off. Contacts alone never make a company
-ready. A company that is held is left for a person to review; nothing here
-changes a score, a stored record or the qualification criteria applied to
-the companies that pass.
+reported ready for the Outreach hand-off.
+
+The Top-N cap decides advancement. A run ranks its Tier A/B companies (not
+disqualified, score lineage recorded) by the existing score order and takes the
+first N (``select_top_n``, the configured ``auto_qualify_top_n`` or the run's
+own Top N). That one selection is recorded once (``advancement``) and read by
+every later stage -- qualification, contact lookup, the Outreach import, campaign
+preparation, the company page and the exports -- so none of them picks its own
+set. A selected company advances: its contacts are looked up, it is qualified,
+and it is handed to Outreach. The evidence, qualification, contact and job-data
+checks below no longer block it. They still run, and what they find travels with
+the decision as ``advisories`` so a person reviewing the draft can see it. A
+Tier A/B company outside the selection keeps the full readiness rule below.
+Nothing here changes a score, a tier, a stored record or the qualification
+criteria, and no evidence is re-labelled as verified.
+
+Weak research changes only what happens to its drafts, never whether it
+advances: ``Decision.review_required`` tells Outreach to hold them for a person.
+
+Every other company keeps the full readiness rule: contacts alone never make
+it ready, and a company that fails a check is left for a person to review.
 
 The evidence thresholds are the ones the research quality report uses for
 "usable with review".
@@ -13,13 +30,32 @@ The evidence thresholds are the ones the research quality report uses for
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Iterable, Optional
 
 from . import db, evidence_strength, snapshots
 from .models import Company, JobPosting
 from .nav_labels import is_navigation_label
 
+ADVANCING_TIERS = ("A", "B")
+ADVANCEMENT_KEY = "advancement"   # the job checkpoint that records a run's selection
+# Advisory codes that mean the research behind a company is weak, incomplete,
+# contradicted or conflicting. A Tier A/B company carrying one still advances,
+# but Outreach holds its drafts for a person (`needs_review`) instead of
+# letting them become sendable. A missing contact or qualification is not one.
+EVIDENCE_REVIEW_CODES = frozenset({
+    "research_coverage_low", "research_evidence_weak",
+    "research_contradicted_by_source",
+    "navigation_text_in_research", "job_data_conflict", "company_missing",
+})
+# Thin or weakly sourced research is something to read, not a reason to hold a company:
+# a value the model reported with a source URL is accepted on the first answer, so
+# these two codes are shown as advisories and never block advancement, qualification,
+# readiness or the release of contacts (`decide` keeps them out of `reasons`). They still
+# set `review_required`, so Outreach keeps the drafts for a person to read before anything
+# is sendable. Contradiction, menu text, job-data conflicts and a missing company record
+# additionally block readiness.
+ADVISORY_ONLY_CODES = frozenset({"research_coverage_low", "research_evidence_weak"})
 MIN_CORE_COVERAGE = 0.75
 MIN_SUPPORTED_SHARE = 0.40
 _ACCEPTED = ("accepted_and_mapped", "carried_forward")
@@ -50,12 +86,12 @@ def research_reasons(company: Company) -> list[dict[str, str]]:
     if coverage < MIN_CORE_COVERAGE:
         missing = sorted(set(applicable) - set(accepted_core))
         reasons.append(_reason("research_coverage_low",
-                               f"{len(accepted_core)} of {len(applicable)} core facts are verified; "
+                               f"{len(accepted_core)} of {len(applicable)} core facts are accepted; "
                                f"missing: {', '.join(missing)}"))
     if supported < MIN_SUPPORTED_SHARE:
         dated = sorted(f for f, c in classes.items() if c == "historical_only")
         reasons.append(_reason("research_evidence_weak",
-                               f"only {supported:.0%} of verified facts rest on authoritative or "
+                               f"only {supported:.0%} of accepted facts rest on authoritative or "
                                "confirmed sources"
                                + (f"; stated only by out-of-date sources: {', '.join(dated)}"
                                   if dated else "")))
@@ -135,19 +171,266 @@ def citable_facts(company: Optional[Company]) -> Optional[dict[str, Any]]:
     return {**({"facts": facts} if facts else {}), **({"from_current_postings": hiring} if hiring else {})}
 
 
+def advances(score_row: Optional[dict[str, Any]]) -> bool:
+    """True when this run's own score makes the company a candidate for the Top-N
+    selection: Tier A or B on this run's score.
+
+    A disqualified score is an ICP exclusion, not a classification, and a score
+    whose input snapshot was never recorded is never qualified or handed over
+    (snapshots.lineage_missing), so neither is a candidate. A company a run only
+    matched has no score of its own in that run. Being a candidate does not by
+    itself advance a company: only the run's selection does (``select_top_n``).
+    """
+    if not score_row:
+        return False
+    if score_row.get("disqualified") or (score_row.get("metrics") or {}).get("disqualified"):
+        return False
+    if snapshots.lineage_missing(score_row):
+        return False
+    return score_row.get("tier") in ADVANCING_TIERS
+
+
+def select_top_n(rows: Iterable[dict[str, Any]], top_n: int, *,
+                 usable: Optional[Any] = None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """The run's Top-N selection: ``(selected, beyond_cap)``.
+
+    ``rows`` are the run's score rows in the existing ranking order (score,
+    highest first -- ``db.get_scores``). Candidates are the Tier A/B rows that
+    ``advances``; ``usable(row)``, when given, may drop one that cannot be
+    processed at all (no stored company record) without it taking a place. The
+    first ``top_n`` candidates are selected; the rest are returned as
+    ``beyond_cap`` so they stay visible in the research results. Tier C and D
+    are never candidates. This is the only place the cap is applied.
+    """
+    selected: list[dict[str, Any]] = []
+    beyond: list[dict[str, Any]] = []
+    for row in rows:
+        if not advances(row) or (usable is not None and not usable(row)):
+            continue
+        (selected if len(selected) < max(int(top_n), 0) else beyond).append(row)
+    return selected, beyond
+
+
+class SelectionReadError(RuntimeError):
+    """The store holding a run's recorded selection could not be read, so whether
+    the run already has one is unknown. Never treated as "none recorded"."""
+
+
+def recorded_checkpoint(conn: Any, run_id: Optional[str], *, strict: bool = False) -> Optional[dict[str, Any]]:
+    """The run's recorded selection checkpoint ({"status", "payload"}), or None
+    when none was recorded.
+
+    ``strict=False`` (readers that only *consume* a selection: the company page,
+    exports) also answers None when the store cannot be read: no selection known
+    means the full readiness rule, which fails closed. Anything that might
+    *create or replace* a selection must pass ``strict=True``: a read error then
+    raises ``SelectionReadError`` instead of looking like a new run."""
+    if not run_id:
+        return None
+    try:
+        from . import jobs
+        return jobs.get_run_checkpoint(conn, run_id, ADVANCEMENT_KEY)
+    except Exception as exc:
+        if strict:
+            raise SelectionReadError(
+                f"could not read the recorded selection of run {run_id}: {type(exc).__name__}: {exc}") from exc
+        return None
+
+
+def advancement(conn: Any, run_id: Optional[str], *, strict: bool = False) -> Optional[frozenset[str]]:
+    """The domains the run selected for advancement, or None when none was
+    recorded (a run that never selected, or -- unless ``strict`` -- a store that
+    cannot be read). None means "no selection known": every company is then
+    judged by the full readiness rule, never by tier. An empty set is a recorded
+    selection of nobody."""
+    domains = ((recorded_checkpoint(conn, run_id, strict=strict) or {}).get("payload") or {}).get("domains")
+    return frozenset(domains) if isinstance(domains, list) else None
+
+
+@dataclass(frozen=True)
+class SelectionState:
+    """What is known about a run's recorded selection, for pages and exports.
+
+    ``recorded``: the run has one (``domains``). ``none``: the store was read and the
+    run has never recorded one. ``unreadable``: the store could not be read, so it is
+    unknown -- a different thing from ``none``, and shown as such."""
+    status: str
+    domains: frozenset = frozenset()
+    error: Optional[str] = None
+
+    def includes(self, domain: str) -> bool:
+        return self.status == "recorded" and domain in self.domains
+
+
+def selection_state(conn: Any, run_id: Optional[str]) -> SelectionState:
+    if not run_id:
+        return SelectionState("none")
+    try:
+        checkpoint = recorded_checkpoint(conn, run_id, strict=True)
+    except SelectionReadError as exc:
+        return SelectionState("unreadable", error=str(exc))
+    domains = ((checkpoint or {}).get("payload") or {}).get("domains")
+    return SelectionState("recorded", frozenset(domains)) if isinstance(domains, list) else SelectionState("none")
+
+
+@dataclass
+class Selection:
+    """A run's Top-N selection: who advances, who is beyond the cap."""
+    run_id: str
+    top_n: int
+    selected: list[dict[str, Any]]
+    beyond: list[dict[str, Any]]
+    missing: dict[str, Any]         # candidates with no stored company record (not selectable)
+    reused: bool                    # True when it was already recorded and is being kept
+    # The exact company list of a selection that was already recorded. It is the list
+    # itself, never rebuilt from today's score rows: a score row that has since been
+    # removed or changed does not remove (or add) a company.
+    recorded_domains: Optional[list[str]] = None
+
+    @property
+    def domains(self) -> list[str]:
+        if self.recorded_domains is not None:
+            return list(self.recorded_domains)
+        return [r["domain"] for r in self.selected]
+
+    def payload(self) -> dict[str, Any]:
+        return {"run_id": self.run_id, "top_n": self.top_n, "domains": self.domains,
+                "beyond_cap": [r["domain"] for r in self.beyond]}
+
+
+def select_run(conn: Any, run_id: str, top_n: int, *, rows: Optional[list[dict[str, Any]]] = None,
+               recorded: Optional[dict[str, Any]] = None) -> Selection:
+    """The one place a run's selection is made, for every entry point.
+
+    A selection already recorded for the run is kept as it is, whatever ``top_n``
+    now says (a resumed run, or a later call with a different N). Otherwise the
+    run's scores are ranked as stored (score, highest first) and ``select_top_n``
+    takes the first ``top_n`` Tier A/B candidates that have a stored company."""
+    from . import db
+
+    rows = db.get_scores(conn, run_id) if rows is None else rows
+    kept = ((recorded or {}).get("payload") or {}).get("domains")
+    if isinstance(kept, list):
+        # A recorded selection is final: its list is returned exactly as stored, in its
+        # order, whatever the score rows say now. ``selected`` carries the rows that still
+        # exist (for the notes shown about them); a recorded company with no score row is
+        # reported in ``missing``, never dropped.
+        by_domain = {r["domain"]: r for r in rows}
+        chosen = set(kept)
+        unscored = {d: [{"code": "score_record_missing",
+                         "detail": "recorded in the run's selection, but its score record is missing"}]
+                    for d in kept if d not in by_domain}
+        return Selection(run_id, int(recorded["payload"].get("top_n") or len(kept)),
+                         [by_domain[d] for d in kept if d in by_domain],
+                         [r for r in rows if advances(r) and r["domain"] not in chosen], unscored, True,
+                         recorded_domains=list(kept))
+    missing: dict[str, Any] = {}
+
+    def has_company(row: dict[str, Any]) -> bool:
+        if db.get_company(conn, row["domain"]) is None:
+            missing[row["domain"]] = [{"code": "company_missing", "detail": "no stored company record"}]
+            return False
+        return True
+
+    selected, beyond = select_top_n(rows, top_n, usable=has_company)
+    return Selection(run_id, int(top_n), selected, beyond, missing, False)
+
+
+def record_selection(conn: Any, selection: Selection, checkpoint_save: Optional[Any] = None) -> bool:
+    """Record a new selection once. Through the running job's checkpoint store
+    when there is one (returns that store's answer, False meaning the job lost
+    its lease), otherwise as a run-level record. Raises if it cannot be stored."""
+    if selection.reused:
+        return True
+    if checkpoint_save is not None:
+        return bool(checkpoint_save(ADVANCEMENT_KEY, "done", selection.payload()))
+    from . import jobs
+    jobs.record_run_checkpoint(conn, selection.run_id, ADVANCEMENT_KEY, selection.payload())
+    return True
+
+
+def record_or_adopt(conn: Any, run_id: str, top_n: int, selection: Selection,
+                    checkpoint_save: Optional[Any] = None) -> tuple[Selection, bool]:
+    """Record ``selection`` once and return the selection that is actually
+    recorded for the run, with whether the write is good (False: the job lost its
+    lease).
+
+    The database keeps a run's first recorded selection (migration 019): a second
+    writer is refused. When a write fails, the run is read back strictly; if a
+    selection is there (this writer lost a race) that one is adopted as it stands
+    -- never replaced, never recomputed. If nothing is there, or the store cannot
+    be read, the original error is raised and nothing is handed over."""
+    try:
+        return selection, record_selection(conn, selection, checkpoint_save)
+    except Exception as exc:
+        try:
+            winner = recorded_checkpoint(conn, run_id, strict=True)
+        except SelectionReadError:
+            raise exc
+        if winner is None:
+            raise
+        adopted = select_run(conn, run_id, top_n, recorded=winner)
+        if not adopted.reused:
+            raise
+        return adopted, True
+
+
 @dataclass(frozen=True)
 class Decision:
     ready: bool
     reasons: list[dict[str, str]]
+    # What the readiness checks found for a company that advances on its tier
+    # anyway. Informational: they never block it.
+    advisories: list[dict[str, str]] = field(default_factory=list)
+    # True when the company is ready because the run selected it (Top N), not
+    # because every readiness check passed.
+    advanced: bool = False
+    # What is known about the run's recorded selection: "recorded", "none" (the run never
+    # recorded one) or "unreadable" (the store could not be read; see SelectionState).
+    selection: str = "none"
+
+    @property
+    def review_required(self) -> bool:
+        """True when a company that advances rests on weak or insufficient
+        research, so its drafts need a person's review before they are sendable."""
+        return any(a["code"] in EVIDENCE_REVIEW_CODES for a in self.advisories)
 
     def payload(self) -> dict[str, Any]:
-        return {"ready": self.ready, "reasons": self.reasons}
+        return {"ready": self.ready, "reasons": self.reasons, "advisories": self.advisories,
+                "review_required": self.review_required, "advanced": self.advanced,
+                "selection": self.selection}
 
 
 def decide(conn: Any, *, run_id: Optional[str], company: Optional[Company],
            score_row: Optional[dict[str, Any]], qualification: Optional[dict[str, Any]],
-           contacts: Iterable[dict[str, Any]]) -> Decision:
-    """Ready for Outreach in this run, with every reason if not."""
+           contacts: Iterable[dict[str, Any]], selected: bool = False,
+           selection_status: str = "none") -> Decision:
+    """Ready for Outreach in this run, with every reason if not.
+
+    ``selected`` says the run's Top-N selection (see ``advancement``) includes
+    this company. A selected company that is still a candidate (``advances``) is
+    always ready; the checks that would have held it are returned as
+    ``advisories``. Anyone else, whatever their tier, needs every check to pass."""
+    found = _readiness_reasons(conn, run_id=run_id, company=company, score_row=score_row,
+                               qualification=qualification, contacts=contacts)
+    # Advisory-only findings stay visible but never hold anyone.
+    notes = [r for r in found if r["code"] in ADVISORY_ONLY_CODES]
+    reasons = [r for r in found if r["code"] not in ADVISORY_ONLY_CODES]
+    if selection_status == "unreadable":
+        # Neither "selected" nor "not selected" is known, so nothing is released and the
+        # page says why, instead of showing the readiness checks as if the run had no selection.
+        return Decision(False, [_reason("selection_unreadable",
+                                        "the run's recorded Top-N selection could not be read, so whether "
+                                        "this company advances is unknown; try again"), *reasons],
+                        notes, selection="unreadable")
+    if selected and advances(score_row):
+        return Decision(True, [], found, advanced=True, selection="recorded")
+    return Decision(not reasons, reasons, notes, selection=selection_status)
+
+
+def _readiness_reasons(conn: Any, *, run_id: Optional[str], company: Optional[Company],
+                       score_row: Optional[dict[str, Any]], qualification: Optional[dict[str, Any]],
+                       contacts: Iterable[dict[str, Any]]) -> list[dict[str, str]]:
     reasons = []
     if not any(c.get("email") for c in contacts):
         reasons.append(_reason("no_contact_email", "no contact with an email address"))
@@ -163,7 +446,7 @@ def decide(conn: Any, *, run_id: Optional[str], company: Optional[Company],
         reasons.append(_reason("company_missing", "no stored company record"))
     else:
         reasons += hold_reasons(conn, company, score_row, run_id)
-    return Decision(not reasons, reasons)
+    return reasons
 
 
 # --- releasing contacts ---------------------------------------------------------
@@ -184,18 +467,21 @@ class Release:
 def release(conn: Any, *, run_id: Optional[str], company: Optional[Company],
             score_row: Optional[dict[str, Any]], qualification: Optional[dict[str, Any]],
             contacts: Iterable[dict[str, Any]],
-            lineage_row: Optional[dict[str, Any]] = None) -> Release:
+            lineage_row: Optional[dict[str, Any]] = None, selected: bool = False,
+            selection_status: str = "none") -> Release:
     """Decide readiness and which contacts leave with it: all of them for a
     ready company, none otherwise. ``lineage_row`` is the company's latest
     score, which decides lineage for a run that has no score of its own."""
     contacts = list(contacts)
     decision = decide(conn, run_id=run_id, company=company, score_row=score_row,
-                      qualification=qualification, contacts=contacts)
+                      qualification=qualification, contacts=contacts, selected=selected,
+                      selection_status=selection_status)
     unrecorded = bool(contacts) and snapshots.lineage_missing(score_row or lineage_row)
     if unrecorded and not any(r["code"] == "score_lineage_missing" for r in decision.reasons):
         decision = Decision(False, [_reason("score_lineage_missing",
                                             "the score's input snapshot was not recorded"),
-                                    *decision.reasons])
+                                    *decision.reasons], decision.advisories,
+                    selection=decision.selection)
     if decision.ready or not contacts:
         return Release(decision, contacts if decision.ready else [], None)
     codes = [r["code"] for r in decision.reasons]

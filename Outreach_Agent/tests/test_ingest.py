@@ -1,8 +1,9 @@
 """Selection logic: create_campaign_from_prospects must pick the configured
 top-N *contactable* cached prospects, restricted to qualified tiers, ranked
-by score -- excluding any tier-matching prospect with no contact email
-outright, never padding a slot with one -- and must never call the Research
-API (it only reads what's already cached)."""
+by score -- never padding a send slot with a prospect that has no contact
+email (a Tier A/B one is prepared in needs_review instead, any other tier is
+excluded) -- and must never call the Research API (it only reads what's
+already cached)."""
 
 from __future__ import annotations
 
@@ -14,11 +15,15 @@ from outreach.models import ImportedProspect
 from outreach.personalize import DraftedMessage
 
 
-def _seed(conn, domain: str, tier: str, score: float, has_contact: bool = True, qualified: bool = False) -> None:
+def _seed(conn, domain: str, tier: str, score: float, has_contact: bool = True, qualified: bool = False,
+          advanced: bool = True) -> None:
+    """`advanced`: Research selected this company (Top N) and said so in its hand-off decision.
+    True is the normal case; a test about a prospect cached WITHOUT that stamp says advanced=False."""
     db.upsert_prospect(conn, ImportedProspect(
         research_domain=domain, research_run_id="run1", tier=tier, score=score,
         contact_email=f"contact@{domain}" if has_contact else None,
         pain_summary="hiring urgently for ML roles" if qualified else None,
+        raw_prospect={"handoff": {"ready": True, "advanced": True}} if advanced else {},
     ))
 
 
@@ -49,7 +54,7 @@ def test_assessment_data_does_not_change_campaign_selection(conn):
     for domain, score in [("high.com", 95), ("mid.com", 75), ("low.com", 60)]:
         db.upsert_prospect(conn, ImportedProspect(
             research_domain=domain, research_run_id="run1", tier="A", score=score,
-            contact_email=f"contact@{domain}", raw_prospect={"research_assessment": assessment},
+            contact_email=f"contact@{domain}", raw_prospect={"research_assessment": assessment, "handoff": {"ready": True, "advanced": True}},
         ))
 
     campaign, _ = ingest.create_campaign_from_prospects(conn, cfg, limit=2, tiers=["A"])
@@ -61,45 +66,50 @@ def test_assessment_data_does_not_change_campaign_selection(conn):
 
 def test_limit_never_padded_with_contact_less_prospects(conn):
     """With N=3 and 5 qualified A/B companies where only 2 have a contact,
-    the campaign must select exactly those 2 contactable ones -- never pad
+    the campaign sends-selects exactly those 2 contactable ones -- never pads
     the remaining slot with a contact-less prospect just because `limit`
     allows more. `limit` is a ceiling on the contactable pool, not a target
-    to fill regardless of contactability."""
+    to fill regardless of contactability. The 3 contact-less selected
+    prospects are still prepared, as needs_review items with no address."""
     cfg = load_config()
-    _seed(conn, "top-no-contact.com", "A", 99, has_contact=False)
-    _seed(conn, "second-no-contact.com", "A", 90, has_contact=False)
+    _seed(conn, "top-no-contact.com", "A", 99, has_contact=False, advanced=True)
+    _seed(conn, "second-no-contact.com", "A", 90, has_contact=False, advanced=True)
     _seed(conn, "third-has-contact.com", "B", 70, has_contact=True)
     _seed(conn, "fourth-has-contact.com", "A", 60, has_contact=True)
-    _seed(conn, "fifth-no-contact.com", "B", 50, has_contact=False)
+    _seed(conn, "fifth-no-contact.com", "B", 50, has_contact=False, advanced=True)
 
     campaign, excluded = ingest.create_campaign_from_prospects(conn, cfg, limit=3, tiers=["A", "B"])
-    items = db.list_items(conn, campaign_id=campaign.campaign_id)
-    domains = {i.research_domain for i in items}
+    items = {i.research_domain: i for i in db.list_items(conn, campaign_id=campaign.campaign_id)}
 
-    # only the 2 contactable prospects are selected, even though limit=3 --
-    # no contact-less prospect fills the unused third slot.
-    assert domains == {"third-has-contact.com", "fourth-has-contact.com"}
-    assert {e["domain"] for e in excluded} == {
+    assert set(items) == {
+        "third-has-contact.com", "fourth-has-contact.com",
         "top-no-contact.com", "second-no-contact.com", "fifth-no-contact.com",
     }
+    for domain in ("top-no-contact.com", "second-no-contact.com", "fifth-no-contact.com"):
+        assert items[domain].stage == "needs_review" and items[domain].to_email is None
+    assert all(items[d].to_email for d in ("third-has-contact.com", "fourth-has-contact.com"))
+    assert excluded == []  # nothing selected is left out for lacking a contact
 
 
 def test_limit_fills_all_slots_from_contactable_when_enough_exist(conn):
-    """When there are already >= N contactable prospects, no contact-less
-    prospect should be selected at all, even if it outscores one of them."""
+    """When there are already >= N contactable prospects, a contact-less
+    prospect never takes one of the N send slots, even if it outscores them --
+    it is prepared alongside, held in needs_review with no address."""
     cfg = load_config()
-    _seed(conn, "no-contact-highest.com", "A", 99, has_contact=False)
+    _seed(conn, "no-contact-highest.com", "A", 99, has_contact=False, advanced=True)
     _seed(conn, "contact-a.com", "A", 80, has_contact=True)
     _seed(conn, "contact-b.com", "A", 70, has_contact=True)
     _seed(conn, "contact-c.com", "B", 60, has_contact=True)
+    _seed(conn, "contact-d.com", "B", 50, has_contact=True)  # past limit=3
 
     campaign, excluded = ingest.create_campaign_from_prospects(conn, cfg, limit=3, tiers=["A", "B"])
-    items = db.list_items(conn, campaign_id=campaign.campaign_id)
-    domains = {i.research_domain for i in items}
+    items = {i.research_domain: i for i in db.list_items(conn, campaign_id=campaign.campaign_id)}
 
-    assert domains == {"contact-a.com", "contact-b.com", "contact-c.com"}
-    assert "no-contact-highest.com" not in domains
-    assert {e["domain"] for e in excluded} == {"no-contact-highest.com"}
+    assert set(items) == {"contact-a.com", "contact-b.com", "contact-c.com", "no-contact-highest.com"}
+    assert "contact-d.com" not in items
+    assert items["no-contact-highest.com"].stage == "needs_review"
+    assert items["no-contact-highest.com"].to_email is None
+    assert excluded == []
 
 
 def test_no_cached_prospects_for_run_raises_instead_of_creating_empty_campaign(conn):
@@ -114,16 +124,16 @@ def test_no_cached_prospects_for_run_raises_instead_of_creating_empty_campaign(c
         ingest.create_campaign_from_prospects(conn, cfg, research_run_id="run-with-nothing", tiers=["A", "B"])
 
 
-def test_no_contactable_prospects_raises_even_if_tier_matches_exist(conn):
-    """Tier A/B companies that all lack a contact must not produce an
+def test_no_contactable_prospects_raises_for_tiers_that_need_a_contact(conn):
+    """Tier C/D companies that all lack a contact must not produce an
     empty-but-technically-created campaign -- same error path as having
     nothing cached at all, since there is nothing sendable either way."""
     cfg = load_config()
-    _seed(conn, "nocontact-a.com", "A", 90, has_contact=False)
-    _seed(conn, "nocontact-b.com", "B", 80, has_contact=False)
+    _seed(conn, "nocontact-c.com", "C", 60, has_contact=False, advanced=False)   # Tier C/D are never advanced
+    _seed(conn, "nocontact-d.com", "D", 40, has_contact=False, advanced=False)
 
     with pytest.raises(ValueError, match="no contactable cached prospects"):
-        ingest.create_campaign_from_prospects(conn, cfg, tiers=["A", "B"])
+        ingest.create_campaign_from_prospects(conn, cfg, tiers=["C", "D"])
 
 
 def test_tier_filter_excludes_unwanted_tiers(conn):
@@ -138,20 +148,95 @@ def test_tier_filter_excludes_unwanted_tiers(conn):
     assert excluded == []
 
 
-def test_prospects_without_contact_email_are_excluded_not_needs_reviewed(conn):
-    """A Tier A/B prospect with no contact email must be excluded from the
-    campaign outright (reported in `excluded`), not given a needs_review
-    item -- Hunter finding nobody to email means there is nothing this stage
-    can act on yet."""
+def test_an_advanced_prospect_without_a_contact_email_is_prepared_not_excluded(conn):
+    """A prospect Research selected (Top N) with no contact email still enters the
+    campaign: an item in needs_review, no address, so it can be sent only once a
+    contact exists. Being selected, not its tier, decides that it advances."""
     cfg = load_config()
-    _seed(conn, "nocontact.com", "A", 99, has_contact=False)
+    _seed(conn, "nocontact.com", "A", 99, has_contact=False, advanced=True)
+    _seed(conn, "hascontact.com", "A", 50, has_contact=True, advanced=True)
+
+    campaign, excluded = ingest.create_campaign_from_prospects(
+        conn, cfg, limit=10, tiers=["A"], research_run_id="run1")
+    items = {i.research_domain: i for i in db.list_items(conn, campaign_id=campaign.campaign_id)}
+
+    assert set(items) == {"nocontact.com", "hascontact.com"}
+    assert items["nocontact.com"].stage == "needs_review"
+    assert items["nocontact.com"].to_email is None
+    assert campaign.research_run_id == "run1"
+    assert excluded == []
+
+
+def test_a_tier_ab_prospect_without_a_contact_that_was_not_selected_is_excluded(conn):
+    """Tier alone advances nothing: a Tier A prospect Research did not select and
+    that has no contact keeps the old rule."""
+    cfg = load_config()
+    _seed(conn, "beyond-cap.com", "A", 99, has_contact=False, advanced=False)
     _seed(conn, "hascontact.com", "A", 50, has_contact=True)
 
     campaign, excluded = ingest.create_campaign_from_prospects(conn, cfg, limit=10, tiers=["A"])
-    items = {i.research_domain: i for i in db.list_items(conn, campaign_id=campaign.campaign_id)}
+    items = {i.research_domain for i in db.list_items(conn, campaign_id=campaign.campaign_id)}
 
-    assert set(items) == {"hascontact.com"}
-    assert {e["domain"] for e in excluded} == {"nocontact.com"}
+    assert items == {"hascontact.com"}
+    assert {e["domain"] for e in excluded} == {"beyond-cap.com"}
+
+
+def test_domains_restrict_the_campaign_to_the_selection_and_the_default_limit_does_not_cut_it(conn, monkeypatch):
+    """Research passes its Top-N selection; Outreach prepares exactly those, however
+    many, and nobody else cached for the run."""
+    monkeypatch.setattr(
+        ingest, "draft_message",
+        lambda cfg, p, **kwargs: DraftedMessage(subject="Hi", body="body", personalized_from="pain_summary"),
+    )
+    cfg = load_config()
+    cfg.raw["selection"] = {**cfg.raw.get("selection", {}), "limit": 2}   # a default smaller than the selection
+    for i in range(5):
+        _seed(conn, f"sel{i}.com", "A", 90 - i, advanced=True)
+    _seed(conn, "other.com", "A", 99)           # cached for the run, not selected
+
+    campaign, _ = ingest.create_campaign_from_prospects(
+        conn, cfg, research_run_id="run1", tiers=["A", "B"], domains=[f"sel{i}.com" for i in range(5)])
+    items = {i.research_domain for i in db.list_items(conn, campaign_id=campaign.campaign_id)}
+
+    assert items == {f"sel{i}.com" for i in range(5)}
+
+
+def test_lower_tiers_never_enter_a_campaign_with_or_without_a_contact(conn):
+    """Research advances only Tier A/B from a recorded selection, so a Tier C
+    prospect is never stamped and never prepared -- a contact email no longer
+    admits it."""
+    cfg = load_config()
+    _seed(conn, "nocontact-c.com", "C", 70, has_contact=False, advanced=False)
+    _seed(conn, "hascontact-c.com", "C", 60, has_contact=True, advanced=False)
+
+    with pytest.raises(ValueError, match="no contactable cached prospects"):
+        ingest.create_campaign_from_prospects(conn, cfg, limit=10, tiers=["C"])
+    assert db.list_items(conn) == []
+
+
+def test_preparing_a_campaign_sends_nothing_and_a_contactless_item_cannot_be_sent(conn, monkeypatch):
+    """Advancing is drafting only: no email goes out when the campaign is
+    prepared, and the contact-less item is never selected for sending."""
+    from outreach import pipeline
+
+    sent = []
+    monkeypatch.setattr(pipeline, "send_via_channel", lambda *a, **k: sent.append((a, k)))
+    monkeypatch.setattr(
+        ingest, "draft_message",
+        lambda cfg, p, **kwargs: DraftedMessage(subject="Hi", body="body", personalized_from="pain_summary"),
+    )
+    cfg = load_config()
+    _seed(conn, "nocontact.com", "A", 99, has_contact=False, qualified=True, advanced=True)
+
+    campaign, _ = ingest.create_campaign_from_prospects(conn, cfg, limit=10, tiers=["A"])
+    [item] = db.list_items(conn, campaign_id=campaign.campaign_id)
+    assert sent == []
+    # Even a personalized draft waits: there is no address to send it to.
+    assert item.stage == "needs_review" and item.personalized_from == "pain_summary"
+
+    stats = pipeline.send_campaign(conn, cfg, campaign.campaign_id)
+    assert sent == [] and stats.total == 0
+    assert db.get_item(conn, item.item_id).stage == "needs_review"
 
 
 def test_prospect_with_contact_but_no_qualification_needs_review(conn):

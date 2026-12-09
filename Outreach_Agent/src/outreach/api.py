@@ -214,6 +214,9 @@ class ImportRequest(BaseModel):
     tiers: list[str] = ["A", "B"]
     min_score: Optional[float] = None
     limit: Optional[int] = None
+    # The Research run's Top-N selection. When given, exactly these companies
+    # are imported and no other, so the cap is applied once, by Research.
+    domains: Optional[list[str]] = None
 
 
 class CampaignCreateRequest(BaseModel):
@@ -222,6 +225,8 @@ class CampaignCreateRequest(BaseModel):
     research_run_id: Optional[str] = None
     limit: Optional[int] = None
     tiers: Optional[list[str]] = None
+    # The same selection: only these cached prospects are prepared.
+    domains: Optional[list[str]] = None
 
 
 class SetStageRequest(BaseModel):
@@ -252,14 +257,17 @@ def _run_import_job(job: Job, req: ImportRequest) -> None:
         cfg = load_config()
         job.status = "running"
         job.publish()
-        imported, excluded = ingest.import_prospects(
+        imported, excluded, blocked = ingest.import_prospects_detailed(
             conn, cfg, req.run_id, tiers=req.tiers, min_score=req.min_score, limit=req.limit,
+            domains=req.domains,
         )
         job.status = "done"
         job.result = {
             "imported": len(imported),
             "domains": [p.research_domain for p in imported],
             "excluded_no_contact": excluded,
+            # Tier-matching companies the run's recorded Top-N selection does not include.
+            "blocked_outside_top_n": blocked,
         }
         job.publish()
     except ResearchClientError as exc:
@@ -378,6 +386,7 @@ def create_campaign(req: CampaignCreateRequest) -> dict[str, Any]:
             campaign, excluded = ingest.create_campaign_from_prospects(
                 conn, cfg, name=req.name, research_run_id=req.research_run_id,
                 campaign_id=req.campaign_id, limit=req.limit, tiers=req.tiers,
+                domains=req.domains,
             )
         except ValueError as exc:
             if existing:
@@ -393,6 +402,11 @@ def create_campaign(req: CampaignCreateRequest) -> dict[str, Any]:
             "campaign": campaign.model_dump(mode="json"),
             "item_count": len(items),
             "excluded_no_contact": excluded,
+            # Tier A/B items prepared without a contact email: held in
+            # needs_review, not sendable until a contact exists.
+            "awaiting_contact": [
+                {"domain": i.research_domain} for i in items if not i.to_email
+            ],
         }
     finally:
         conn.close()
@@ -1005,7 +1019,8 @@ def redraft_item(item_id: str) -> dict[str, Any]:
             )
         except Exception:
             pass  # learning write failure must never break the redraft response
-        ready = prospect.has_contact and draft.personalized_from != "template_only"
+        ready = (prospect.has_contact and not prospect.needs_evidence_review
+                 and draft.personalized_from != "template_only")
         if item.stage == "needs_review" and ready:
             db.set_stage(conn, item_id, "pending", actor="system", detail={"reason": "redraft now personalized"})
         return {
@@ -1078,7 +1093,7 @@ def redraft_generic_items(campaign_id: str) -> dict[str, Any]:
                 still_generic += 1
             else:
                 upgraded += 1
-                if item.stage == "needs_review" and prospect.has_contact:
+                if item.stage == "needs_review" and prospect.has_contact and not prospect.needs_evidence_review:
                     db.set_stage(conn, item.item_id, "pending", actor="system", detail={"reason": "redraft now personalized"})
         return {"checked": len(items), "upgraded": upgraded, "still_generic": still_generic}
     finally:
@@ -1099,6 +1114,10 @@ def approve_item(item_id: str) -> dict[str, str]:
             raise HTTPException(404, f"{item_id} not found")
         if item.stage != "needs_review":
             raise HTTPException(400, "only needs-review items can be approved")
+        prospect = db.get_prospect(conn, item.research_domain)
+        if not item.to_email and not (prospect and prospect.has_contact):
+            raise HTTPException(
+                400, "this item has no contact email yet; it can be approved once a contact is found")
         db.set_stage(conn, item_id, "pending", actor="user", detail={"reason": "manually approved from needs review"})
         return {"status": "ok"}
     finally:

@@ -195,7 +195,11 @@ async def _process_one(
     # --- stages 3+4: filter and score ---
     research_summary = company.research_outcomes.get("_summary") or {}
     research_status = research_summary.get("status", "")
-    research_verified = (research_summary.get("counts") or {}).get("verified", -1)
+    research_counts = research_summary.get("counts") or {}
+    research_verified = research_counts.get("verified", -1)
+    if research_verified == 0:
+        # Values the model reported with a source URL are research, not an absence of it.
+        research_verified = research_counts.get("model_reported", 0)
     research_is_incomplete = (
         research_status in {"research_incomplete", "needs_review", "partial"}
         and research_verified == 0

@@ -30,9 +30,9 @@ from . import research_fields
 from .discovery import research
 from .models import Company
 
-# One staged call per family plus at most one targeted gap call.
+# One staged call per family plus the targeted gap call and, at most, one more for fields whose answer was lost.
 STAGE_CALLS = len(research._STAGE_ORDER)
-GAP_CALLS = research.RESEARCH_GAP_CALL_BUDGET
+GAP_CALLS = research.RESEARCH_GAP_CALL_BUDGET + research.RESEARCH_GAP_RECOVERY_CALLS
 DEFAULT_MAX_CALLS = 40
 DEFAULT_MIN_AGE_HOURS = 6.0
 

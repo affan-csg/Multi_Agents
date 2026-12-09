@@ -47,6 +47,7 @@ from ..claim_quality import customer_name_problem
 from ..models import Company, ProvenanceValue
 from ..nav_labels import is_navigation_label
 from .research import (
+    _rejection_code,
     _FIELD_CRITERIA, _claim_is_call_to_action, _evidence_key, _has_malformed_text,
     _text_is_malformed, _text_supports_value, _utc_now_iso,
 )
@@ -64,7 +65,7 @@ REQUEST_TIMEOUT_SECONDS = 12.0
 PER_HOST_DELAY_SECONDS = 1.0
 # Bounded but deeper: the crawl only ever visits same-host HTML, honours
 # robots.txt and per-host delays, and stops at MAX_RESPONSE_SECONDS.
-MAX_PAGES = 14
+MAX_PAGES = 20
 MAX_SITEMAP_BYTES = 512_000
 MAX_SITEMAP_DOCS = 4
 MAX_SITEMAP_URLS = 300
@@ -74,8 +75,8 @@ _SITEMAP_PATHS = ("/sitemap.xml", "/sitemap_index.xml", "/sitemap-index.xml")
 # from its path segments and then its title, so a nav label that says
 # "Who we are" still lands as an About page.
 _PAGE_KIND_ORDER = (
-    "team", "contact", "about", "customers", "case_studies",
-    "products", "services", "pricing", "careers",
+    "team", "contact", "about", "legal", "customers", "case_studies",
+    "products", "services", "partners", "news", "investors", "pricing", "careers",
 )
 _PAGE_KIND_SEGMENTS: dict[str, tuple[str, ...]] = {
     "team": ("team", "leadership", "people", "our-team", "management", "founders"),
@@ -87,6 +88,15 @@ _PAGE_KIND_SEGMENTS: dict[str, tuple[str, ...]] = {
     "services": ("services", "what-we-do", "capabilities", "offerings"),
     "pricing": ("pricing", "plans"),
     "careers": ("careers", "jobs", "join-us", "work-with-us", "open-positions"),
+    # The legal pages name the legal entity and its registered address; the
+    # partner, newsroom and investor pages are where alliances, announcements
+    # and ownership are stated by the company itself.
+    "legal": ("legal", "terms", "terms-of-use", "terms-of-service", "privacy", "privacy-policy",
+              "imprint", "impressum"),
+    "partners": ("partners", "partnerships", "technology-partners", "alliances", "ecosystem",
+                 "integrations", "marketplace"),
+    "news": ("newsroom", "news", "press", "press-releases", "media", "announcements"),
+    "investors": ("investors", "investor-relations", "ir", "shareholders"),
 }
 _PAGE_KIND_TITLE_WORDS: dict[str, tuple[str, ...]] = {
     "team": ("leadership", "our team", "team", "management"),
@@ -98,6 +108,10 @@ _PAGE_KIND_TITLE_WORDS: dict[str, tuple[str, ...]] = {
     "services": ("services", "what we do", "capabilities"),
     "pricing": ("pricing", "plans"),
     "careers": ("careers", "jobs", "join us"),
+    "legal": ("terms of use", "terms of service", "privacy policy", "legal notice", "imprint"),
+    "partners": ("partners", "partnerships", "alliances"),
+    "news": ("newsroom", "press releases", "in the news", "press"),
+    "investors": ("investor relations", "investors"),
 }
 
 # Fields the official site can establish that the model prompt does not
@@ -116,7 +130,17 @@ SITE_FIELD_CRITERIA: dict[str, str] = {
     "github_url": "company_github_url",
     "pricing_url": "company_pricing_url",
 }
-MAX_RESPONSE_SECONDS = 45.0
+MAX_RESPONSE_SECONDS = 60.0
+# A rejection for one of these reasons means the claim could not be tied to a
+# source, not that it was wrong. A generic or unknown rejection is not among them.
+_UNGROUNDED_CODES = frozenset({
+    "grounding_unavailable", "url_not_in_grounding", "segment_does_not_state_claim",
+    "claim_not_in_excerpt",
+})
+# Conventional pages tried when only the home page is walled off.
+_FALLBACK_PATHS = ("/about", "/about-us", "/company", "/contact", "/contact-us", "/team",
+                   "/leadership", "/legal", "/terms", "/privacy")
+_FALLBACK_MAX_FAILURES = 3
 
 _HTML_CONTENT_TYPES = (
     "text/html", "application/xhtml+xml", "application/xml", "text/xml", "text/plain",
@@ -806,12 +830,32 @@ class SafeSiteFetcher:
         return FetchedPage(url=current, error="too_many_redirects")
 
 
-def _challenged(page: FetchedPage) -> bool:
+_CHALLENGE_MARKERS = ("just a moment", "attention required", "cf-chl", "captcha", "access denied", "sgcaptcha")
+# A real challenge page is a stub that asks the visitor to prove they are human.
+# A normal page that embeds a captcha widget or mentions "access denied" in a
+# script is not one, so a marker counts only on a page with almost no text.
+_CHALLENGE_MAX_TEXT = 1500
+_SCRIPTS_AND_STYLES = re.compile(r"(?is)<(script|style|noscript|svg).*?</>")
+_TAGS = re.compile(r"(?s)<[^>]+>")
+
+
+def _visible_text_length(body: str) -> int:
+    return len(" ".join(_TAGS.sub(" ", _SCRIPTS_AND_STYLES.sub(" ", body or "")).split()))
+
+
+def _challenge_marker(page: FetchedPage) -> Optional[str]:
+    """What identified this page as a bot challenge, or None if it is a page."""
     if page.status in (401, 403, 429, 503):
-        return True
+        return f"http_{page.status}"
     lowered = (page.body or "").lower()
-    markers = ("just a moment", "attention required", "cf-chl", "captcha", "access denied", "sgcaptcha")
-    return any(marker in lowered for marker in markers)
+    marker = next((m for m in _CHALLENGE_MARKERS if m in lowered), None)
+    if marker and _visible_text_length(page.body) < _CHALLENGE_MAX_TEXT:
+        return marker
+    return None
+
+
+def _challenged(page: FetchedPage) -> bool:
+    return _challenge_marker(page) is not None
 
 
 def _pick_links(html: str, base_url: str, domain: str) -> dict[str, str]:
@@ -1099,6 +1143,7 @@ async def _resolve_site(
     fetcher: Any, domain: str,
 ) -> tuple[Optional[FetchedPage], str, list[dict[str, Any]], list[tuple[str, bool]]]:
     attempts: list[dict[str, Any]] = []
+    challenged_rules: Optional[list[tuple[str, bool]]] = None
     for base in (f"https://{domain}", f"https://www.{domain}", f"http://{domain}"):
         robots = await fetcher.fetch(base + "/robots.txt", max_bytes=MAX_ROBOTS_BYTES, domain=domain)
         robots_status = "missing" if robots.status == 404 else "error" if robots.error else "present"
@@ -1110,25 +1155,103 @@ async def _resolve_site(
         attempts.append({"url": base, "status": page.status or page.error or "error"})
         if page.error:
             continue
-        if _challenged(page):
+        marker = _challenge_marker(page)
+        if marker:
+            # One host being walled off says nothing about the others: the bare
+            # domain is often served by a different edge than the www host.
             attempts[-1]["status"] = "challenged"
-            return None, "challenged", attempts, rules
+            attempts[-1]["marker"] = marker
+            challenged_rules = challenged_rules if challenged_rules is not None else rules
+            continue
         if page.status == 200 and page.body:
             return page, robots_status, attempts, rules
+    if challenged_rules is not None:
+        return None, "challenged", attempts, challenged_rules
     return None, "unreachable", attempts, []
 
 
-async def profile_official_site(
+@dataclass
+class SiteRead:
+    """What one crawl of the company's own site fetched, before anything is read from it."""
+
+    metadata: dict[str, Any]
+    home: Optional[FetchedPage] = None
+    pages: list[FetchedPage] = field(default_factory=list)
+    crawl_domain: str = ""
+    retrieved_at: str = ""
+
+
+# A crawl read before the model is asked is reused by the profiling pass that
+# follows it, so the site is fetched once. Entries are taken, not shared, and
+# expire so an abandoned one cannot be served to a later run.
+_PREFETCHED: dict[str, tuple[float, SiteRead]] = {}
+_PREFETCH_TTL_SECONDS = 1800.0
+
+
+def stash_read(domain: str, read: SiteRead) -> None:
+    now = time.monotonic()
+    for key in [k for k, (at, _r) in _PREFETCHED.items() if now - at > _PREFETCH_TTL_SECONDS]:
+        _PREFETCHED.pop(key, None)
+    _PREFETCHED[normalize_domain(domain)] = (now, read)
+
+
+def take_read(domain: str) -> Optional[SiteRead]:
+    entry = _PREFETCHED.pop(normalize_domain(domain), None)
+    if entry is None or time.monotonic() - entry[0] > _PREFETCH_TTL_SECONDS:
+        return None
+    return entry[1]
+
+
+def _off_domain_host(attempts: list[dict[str, Any]]) -> Optional[str]:
+    """The one other host every attempt to reach the site was sent to, if any."""
+    hosts = {
+        str(a.get("status", "")).split(":", 1)[1].strip().lower().removeprefix("www.")
+        for a in attempts if str(a.get("status", "")).startswith("host_outside_domain:")
+    }
+    return next(iter(hosts)) if len(hosts) == 1 and len(attempts) == sum(
+        1 for a in attempts if str(a.get("status", "")).startswith("host_outside_domain:")) else None
+
+
+async def _read_fallback_pages(
+    fetcher: Any, read: SiteRead, domain: str, rules: list[tuple[str, bool]],
+) -> None:
+    """A wall in front of the home page does not always cover the rest of the site.
+
+    A few conventional pages are tried, each only once and only where robots.txt
+    allows. They are kept for confirming claims; no fact is extracted from them,
+    because without the home page there is no page to anchor the extraction.
+    """
+    failures = 0
+    for path in _FALLBACK_PATHS:
+        if failures >= _FALLBACK_MAX_FAILURES:
+            break
+        if not _robots_allows(rules, path):
+            continue
+        page = await fetcher.fetch(f"https://{domain}{path}", domain=domain)
+        marker = _challenge_marker(page)
+        ok = page.status == 200 and bool(page.body) and not marker
+        read.metadata["pages"].append({
+            "url": page.url or f"https://{domain}{path}", "status": page.status or page.error or "error",
+            "kind": _page_kind(path) or "other", "fallback": True, **({"challenge": marker} if marker else {}),
+        })
+        if ok:
+            read.pages.append(page)
+            failures = 0
+        else:
+            failures += 1
+    read.metadata["fallback_pages_read"] = len(read.pages)
+
+
+async def read_site(
     company: Company,
     *,
     fetcher: Any = None,
     now: Optional[datetime] = None,
-) -> Optional[dict[str, Any]]:
-    """Fetch and extract official-site facts, appending evidence to ``company``.
+) -> Optional[SiteRead]:
+    """Crawl the company's own site and keep the pages. Reads nothing from them.
 
-    Returns the retrieval metadata that callers store under
-    ``research_outcomes["_site_profile"]``. Returns ``None`` only when the
-    company has no usable domain.
+    Returns ``None`` only when the company has no usable domain. A site that
+    cannot be read is still a result: its metadata says why.
     """
     domain = normalize_domain(company.domain)
     if not domain or "." not in domain:
@@ -1137,7 +1260,6 @@ async def profile_official_site(
     retrieved_at = now.isoformat()
     own_fetcher = fetcher is None
     fetcher = fetcher or SafeSiteFetcher()
-
     metadata: dict[str, Any] = {
         "status": "unreachable",
         "extractor": EXTRACTOR_VERSION,
@@ -1145,6 +1267,7 @@ async def profile_official_site(
         "pages": [],
         "fields": {},
     }
+    read = SiteRead(metadata=metadata, crawl_domain=domain, retrieved_at=retrieved_at)
     try:
         home, robots_status, attempts, robots_rules = await _resolve_site(fetcher, domain)
         crawl_domain = domain
@@ -1166,18 +1289,33 @@ async def profile_official_site(
         )
         metadata["robots"] = "disallowed" if blocked else robots_status
         metadata["attempts"] = attempts
+        read.crawl_domain = crawl_domain
         if home is None:
+            redirected_to = _off_domain_host(attempts)
             metadata["status"] = "challenged" if robots_status == "challenged" else (
-                "blocked_by_robots" if blocked else "unreachable"
+                "blocked_by_robots" if blocked else (
+                    "redirected_off_domain" if redirected_to else "unreachable")
             )
+            if redirected_to:
+                # Not an outage: the address now belongs to another organisation,
+                # which is the first sign of an acquisition or a rebrand. It is
+                # recorded as a signal, never as proof that they are the same company.
+                metadata["redirects_to"] = redirected_to
+                identity = company.research_outcomes.get("_identity")
+                if isinstance(identity, dict):
+                    identity["redirects_to"] = redirected_to
+                    identity["signal"] = "site_redirects_to_another_organisation"
             for field_name in ("official_website", "description", "headquarters", "leadership", "services"):
                 metadata["fields"][field_name] = "site_unreachable"
-            return metadata
+            if metadata["status"] == "challenged":
+                await _read_fallback_pages(fetcher, read, crawl_domain, robots_rules)
+            return read
 
         base_url = home.url
         metadata["base_url"] = base_url
+        read.home = home
         links = _pick_links(home.body, base_url, crawl_domain)
-        pages: list[FetchedPage] = [home]
+        read.pages = [home]
         metadata["pages"].append({"url": home.url, "status": home.status, "kind": "home"})
         sitemap_urls = await _sitemap_urls(fetcher, base_url, crawl_domain)
         metadata["sitemap_url_count"] = len(sitemap_urls)
@@ -1185,7 +1323,7 @@ async def profile_official_site(
         crawl_started = time.monotonic()
         fetched_paths: set[str] = {urlparse(home.url).path or "/"}
         for kind, url in _prioritized_pages(home, links, sitemap_urls, crawl_domain):
-            if len(pages) >= MAX_PAGES:
+            if len(read.pages) >= MAX_PAGES:
                 break
             if time.monotonic() - crawl_started > MAX_RESPONSE_SECONDS:
                 metadata["crawl_stopped"] = "time_budget"
@@ -1200,14 +1338,53 @@ async def profile_official_site(
                 })
                 continue
             page = await fetcher.fetch(url, domain=crawl_domain)
+            marker = _challenge_marker(page)
             metadata["pages"].append({
                 "url": url, "status": page.status or page.error or "error", "kind": kind,
-                "truncated": page.truncated,
+                "truncated": page.truncated, **({"challenge": marker} if marker else {}),
             })
             # A page that fails costs only itself: earlier pages stay.
-            if page.status == 200 and page.body and not _challenged(page):
-                pages.append(page)
+            if page.status == 200 and page.body and not marker:
+                read.pages.append(page)
+        metadata["status"] = "read"
+        return read
+    except Exception as exc:  # a site failure must never break enrichment
+        metadata["status"] = "error"
+        metadata["error"] = f"{type(exc).__name__}: {exc}"[:200]
+        return read
+    finally:
+        if own_fetcher:
+            await fetcher.__aexit__(None, None, None)
 
+
+async def profile_official_site(
+    company: Company,
+    *,
+    fetcher: Any = None,
+    now: Optional[datetime] = None,
+    site: Optional[SiteRead] = None,
+) -> Optional[dict[str, Any]]:
+    """Fetch and extract official-site facts, appending evidence to ``company``.
+
+    Returns the retrieval metadata that callers store under
+    ``research_outcomes["_site_profile"]``. Returns ``None`` only when the
+    company has no usable domain. ``site`` is a crawl already read (see
+    ``read_site``); without one, the site is crawled here.
+    """
+    domain = normalize_domain(company.domain)
+    if not domain or "." not in domain:
+        return None
+    site = site or take_read(domain)
+    if site is None:
+        site = await read_site(company, fetcher=fetcher, now=now)
+    if site is None:
+        return None
+    metadata = site.metadata
+    retrieved_at = site.retrieved_at
+    try:
+        if site.home is None or metadata.get("status") in ("error",):
+            return metadata
+        home, pages, crawl_domain = site.home, site.pages, site.crawl_domain
         facts = _dedupe_facts(extract_facts(company, crawl_domain, pages))
         careers = _extract_careers(pages, crawl_domain)
         if careers.get("careers_url") and not company.careers_url:
@@ -1245,9 +1422,56 @@ async def profile_official_site(
         metadata["status"] = "error"
         metadata["error"] = f"{type(exc).__name__}: {exc}"[:200]
         return metadata
-    finally:
-        if own_fetcher:
-            await fetcher.__aexit__(None, None, None)
+
+
+def prompt_context(company: Company, read: SiteRead, *, limit: int = 1400) -> str:
+    """What the company's own pages just stated, as aiming context for the model.
+
+    It is not a verified claim and the model is told not to cite it: it names
+    the people, places and products worth searching for, so the first search is
+    aimed instead of generic. Nothing here is stored as a fact.
+    """
+    if read is None or read.home is None or not read.pages:
+        return ""
+    try:
+        facts = _dedupe_facts(extract_facts(company, read.crawl_domain, read.pages))
+    except Exception:
+        return ""
+    lines: list[str] = []
+
+    def values(field: str) -> list[Any]:
+        return [f.value for f in facts if f.field == field]
+
+    for field, label in (("description", "description"), ("legal_name", "legal name"),
+                         ("founded_year", "founded"), ("parent_company", "parent company")):
+        found = values(field)
+        if found:
+            lines.append(f"- {label}: {str(found[0])[:200]}")
+    hq = values("headquarters")
+    if hq:
+        lines.append("- headquarters: " + (", ".join(str(v) for v in hq[0].values() if v)
+                                           if isinstance(hq[0], dict) else str(hq[0]))[:160])
+    people = []
+    for person in values("leadership"):
+        if isinstance(person, dict) and person.get("name"):
+            people.append(f"{person['name']} ({person.get('title') or 'title not stated'})")
+    if people:
+        lines.append("- people named on its team pages: " + "; ".join(people[:8]))
+    for field, label, cap in (("products", "products", 8), ("customers", "customers named", 8),
+                              ("locations", "locations", 6)):
+        found = values(field)
+        flat = [str(x) for v in found for x in (v if isinstance(v, list) else [v])][:cap]
+        if flat:
+            lines.append(f"- {label}: " + ", ".join(flat)[:240])
+    kinds = sorted({p.get("kind") for p in read.metadata.get("pages", []) if p.get("kind") and p.get("status") == 200})
+    if read.metadata.get("redirects_to"):
+        lines.append(f"- its web address now redirects to {read.metadata['redirects_to']} "
+                     "(check for an acquisition or a rebrand)")
+    if not lines:
+        return ""
+    text = ("READ FROM THE COMPANY'S OWN WEBSITE JUST NOW (use it to aim your searches; it is not yet a"
+            " verified claim, so do not cite it as your source):\n" + "\n".join(lines))
+    return text[:limit]
 
 
 def _outcome_is_accepted(company: Company, field_name: str) -> bool:
@@ -1280,12 +1504,21 @@ def _apply_facts(company: Company, facts: list[SiteFact], *, retrieved_at: str) 
             continue
         rejected = company.research_outcomes.get(fact.field)
         if isinstance(rejected, dict) and rejected.get("status") == "found_but_rejected":
-            # Grounding validation rejected this field. What the site says is
-            # shown to a reviewer; it never turns the rejection into a fact.
-            company.research_outcomes[fact.field] = {**rejected, "site_candidate": {
-                "value": fact.value, "source_url": fact.url, "excerpt": fact.excerpt[:400],
-                "verification": SOURCE_NAME, "checked_at": retrieved_at}}
-            continue
+            code = rejected.get("reason_code") or _rejection_code(rejected.get("reason"))
+            if code not in _UNGROUNDED_CODES:
+                # The claim was refused on its merits (a conflict, a mismatched
+                # financial concept, a host that is not the company's). What the
+                # site says is shown to a reviewer; it never overturns that.
+                company.research_outcomes[fact.field] = {**rejected, "site_candidate": {
+                    "value": fact.value, "source_url": fact.url, "excerpt": fact.excerpt[:400],
+                    "verification": SOURCE_NAME, "checked_at": retrieved_at}}
+                continue
+            # The claim could not be tied to a source; it was not found wrong.
+            # The company's own page, read just now, states a value: that is
+            # the strongest source there is, so it is accepted on its own.
+            company.research_outcomes[fact.field] = {
+                k: v for k, v in rejected.items()
+                if k not in ("candidate", "reason", "reason_code", "site_candidate")}
         claim = {fact.field: fact.value}
         evidence_key = _evidence_key(fact.field, criterion, claim, fact.url, fact.excerpt)
         if not any(
@@ -1341,6 +1574,9 @@ def _apply_facts(company: Company, facts: list[SiteFact], *, retrieved_at: str) 
         elif fact.field == "description" and not (company.description or "").strip():
             company.description = str(fact.value)
         applied.add(fact.field)
+    if applied:
+        from .. import recovery
+        recovery.attach(company)
     return applied
 
 

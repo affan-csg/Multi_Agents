@@ -798,6 +798,8 @@ def stalled_companies(conn: SupabaseConn, run_id: str) -> list[str]:
             completeness_status = completeness.get("status", "")
             counts = completeness.get("counts") or {}
             verified = counts.get("verified", -1)
+            if verified == 0:
+                verified = counts.get("model_reported", 0)
             # A done checkpoint with zero verified evidence and an incomplete
             # summary is research that finished but produced nothing useful.
             # It must be resumable so a later attempt can try again.

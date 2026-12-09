@@ -67,16 +67,18 @@ def test_registry_covers_the_approved_field_families():
         "funding_rounds", "investors", "valuation", "market_cap", "growth_signals",
         "founders", "open_roles", "hiring_trends",
     }
-    # No news, competitors or partners: those families are out of scope.
-    assert not {name for name in names if "news" in name or "competitor" in name
-                or "partner" in name}
+    # News, partners, customers and initiatives are researched by the market
+    # stage; competitors remain out of scope.
+    assert not {name for name in names if "competitor" in name}
+    assert {"partnerships", "recent_news", "customers", "products", "initiatives",
+            "stated_challenges"} <= set(names)
     for spec in specs:
         assert spec.criterion
         assert spec.stage in research._STAGE_ORDER
         assert spec.family in {
             research_fields.FAMILY_IDENTITY, research_fields.FAMILY_BUSINESS,
             research_fields.FAMILY_FINANCIAL, research_fields.FAMILY_LEADERSHIP,
-            research_fields.FAMILY_HIRING,
+            research_fields.FAMILY_HIRING, research_fields.FAMILY_MARKET,
         }
 
 
@@ -277,7 +279,8 @@ def _company_with_gaps() -> Company:
         field: {"status": "accepted_and_mapped", "criterion": research._field_criterion(field)}
         for field in research._GAP_FILL_FIELDS
     }
-    settled["revenue"] = {"status": "searched_but_not_found", "criterion": "company_revenue"}
+    # An answer that was owed and never arrived: the one status the gap call asks about.
+    settled["revenue"] = {"status": "not_returned", "criterion": "company_revenue"}
     settled["legal_name"] = {
         "status": research_fields.NOT_APPLICABLE, "criterion": "company_legal_name",
     }
@@ -296,6 +299,35 @@ def test_gap_fields_are_core_first_and_skip_settled_fields():
     assert "headquarters" not in gaps
     assert "legal_name" not in gaps
     assert len(gaps) <= research.RESEARCH_GAP_FIELD_LIMIT
+
+
+def test_a_field_searched_for_and_not_found_is_never_asked_again():
+    company = _company_with_gaps()
+    company.research_outcomes["revenue"]["status"] = "searched_but_not_found"
+    company.research_outcomes["funding"] = {"status": "found_but_rejected", "reason": "supporting URL missing"}
+    company.research_outcomes["industry"] = {"status": "discovery_hint_unverified"}
+
+    gaps = research._gap_fill_fields(company)
+
+    # Found-nothing, a kept candidate and a discovery hint are all answers.
+    assert not {"revenue", "funding", "industry"} & set(gaps)
+    # lost_only no longer widens or narrows the question: it is always only owed answers.
+    assert research._gap_fill_fields(company, lost_only=True) == gaps
+    assert research.RESEARCH_GAP_RECOVERY_CALLS == 0
+
+
+def test_an_owed_answer_still_missing_after_one_gap_call_is_final_not_found():
+    company = _company_with_gaps()
+    gaps = research._gap_fill_fields(company)
+    research._record_gap_attempt(company, gaps)
+
+    research._record_gap_results(company, gaps)
+
+    outcome = company.research_outcomes["revenue"]
+    assert outcome["status"] == "searched_but_not_found"
+    assert "after one targeted question" in outcome["reason"]
+    summary = research.enrichment_completeness(company)
+    assert "revenue" in summary["missing_fields"] and "revenue" not in summary["blocking_fields"]
 
 
 def test_gap_attempts_persist_and_are_not_repeated():
@@ -338,6 +370,7 @@ def test_gap_stage_is_one_budgeted_call_with_focused_questions(gemini_keys, monk
         return research._stage_result(None, 1, set())
 
     monkeypatch.setattr(research, "_enrich_stage", fake_stage)
+    monkeypatch.setattr(research, "RESEARCH_GAP_RECOVERY_CALLS", 0)
     company = Company(domain="acme.com", name="Acme")
 
     assert asyncio.run(research.enrich_company_firmographics(company)) is None

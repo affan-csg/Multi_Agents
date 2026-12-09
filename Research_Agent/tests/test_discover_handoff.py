@@ -56,6 +56,14 @@ def test_cached_legacy_company_missing_identity_facts_is_researched_again():
 
 # --- _auto_qualify_and_contact selection logic -------------------------------
 
+@pytest.fixture(autouse=True)
+def _new_run_nothing_recorded(monkeypatch):
+    """These tests run the stage on a fresh run (conn=None): the store is readable and holds no
+    selection. (A store that cannot be read stops the stage; see test_selection_safety.py.)"""
+    from csg import jobs
+    monkeypatch.setattr(jobs, "get_run_checkpoint", lambda conn, run_id, key: None)
+
+
 def _score_row(domain: str, tier: str, score: float, disqualified: bool = False) -> dict:
     return {"domain": domain, "tier": tier, "score": score, "disqualified": disqualified}
 

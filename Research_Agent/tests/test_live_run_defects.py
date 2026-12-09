@@ -226,6 +226,8 @@ def _stage_of(prompt: str) -> str:
     for stage, marker in (("identity", "headquarters"), ("financials", "revenue"), ("profile", "leadership")):
         if marker in fields:
             return stage
+    if any(f.startswith(("customers", "partnerships")) for f in fields):
+        return "market"
     raise AssertionError(sorted(fields))
 
 
@@ -288,6 +290,7 @@ def _expiring_scheduler(monkeypatch, *, sends_before_expiry: int):
 
 
 def test_unsent_stages_are_not_finished_work_and_only_they_are_redone(enrich_env, monkeypatch):
+    monkeypatch.setattr(research, "_EMPTY_GROUNDING_RETRIES", 1)  # the blind retry is an opt-in switch
     def reply(prompt, index):
         text = json.dumps(_payload_for(prompt))
         return _response(text) if index == 0 else _empty_search(text)
@@ -299,7 +302,7 @@ def test_unsent_stages_are_not_finished_work_and_only_they_are_redone(enrich_env
 
     stages = {s["stage"]: s for s in company.research_outcomes["_metrics"]["stage_metrics"]}
     assert asked == ["identity", "financials", "financials"]
-    assert stages["financials"]["reason"] == "ungrounded_response"
+    assert stages["financials"]["reason"] is None      # an answer without grounding is finished work
     # The reply in flight when the token expired was kept, not thrown away.
     assert [r["grounded"] for r in stages["financials"]["replies"]] == [False, False]
     assert stages["financials"]["replies"][0]["queries"] == 1
@@ -315,9 +318,11 @@ def test_unsent_stages_are_not_finished_work_and_only_they_are_redone(enrich_env
     monkeypatch.setattr(gemini_queue, "_record", lambda *a, **k: {})
     again = _client(monkeypatch, lambda prompt, _i: _response(json.dumps(_payload_for(prompt))))
     resumed, failures = _enrich(store)
-    assert "identity" not in again and again[:2] == ["financials", "profile"]
+    # Financials came back without grounding: that is finished work, so only the stages that
+    # were never answered (profile, market) are asked on resume.
+    assert "identity" not in again and "financials" not in again and again[:2] == ["profile", "market"]
     assert failures == {}
-    assert resumed.research_outcomes["_metrics"]["resumed_stages"] == ["identity"]
+    assert resumed.research_outcomes["_metrics"]["resumed_stages"] == ["identity", "financials"]
     assert "financials" not in (resumed.research_outcomes["_grounding"].get("unavailable_stages") or [])
     assert discover._enrichment_checkpoint_is_reusable(store.load("enrich:acme.com"))
     third = _client(monkeypatch, lambda prompt, _i: pytest.fail("finished research was requested again"))
@@ -338,6 +343,7 @@ def test_a_record_saved_as_done_with_unsent_stages_is_reopened():
 
 
 def test_a_failed_retry_is_recorded_without_discarding_the_first_reply(enrich_env, monkeypatch):
+    monkeypatch.setattr(research, "_EMPTY_GROUNDING_RETRIES", 1)  # the blind retry is an opt-in switch
     def reply(prompt, index):
         if index == 0:
             return _empty_search(json.dumps(_payload_for(prompt)))
@@ -349,7 +355,7 @@ def test_a_failed_retry_is_recorded_without_discarding_the_first_reply(enrich_en
     company = Company(domain="acme.com", name="Acme")
     asyncio.run(research.enrich_company_firmographics(company))
     first = company.research_outcomes["_metrics"]["stage_metrics"][0]
-    assert (first["reason"], first["retry_error"]) == ("ungrounded_response", "request_error")
+    assert (first["reason"], first["retry_error"]) == (None, "request_error")
     assert len(first["replies"]) == 1
 
 
@@ -396,9 +402,11 @@ def test_a_saved_ungrounded_reply_is_never_accepted(gemini_keys, monkeypatch):
     _client(monkeypatch, lambda prompt, _i: _real_response(json.dumps(_payload_for(prompt)), grounded=False))
     company = Company(domain="acme.com", name="Acme")
     asyncio.run(research.enrich_company_firmographics(company))
-    accepted = [f for f, o in company.research_outcomes.items()
+    accepted = [o for f, o in company.research_outcomes.items()
                 if not f.startswith("_") and o.get("status") == "accepted_and_mapped"]
-    assert accepted == []
+    # Never accepted as grounded or verified: whatever is kept carries the model_reported label.
+    assert all(o.get("verification") == "model_reported" for o in accepted)
+    assert company.research_outcomes["_summary"]["counts"]["verified"] == 0
 
 
 @pytest.mark.parametrize("asynchronous", [True, False])

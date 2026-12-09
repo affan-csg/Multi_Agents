@@ -210,3 +210,11 @@ def test_large_run_performance_and_correctness(monkeypatch, handoff_ready):
     ws = wb.active
     assert ws.max_row == 101  # header + 100 companies, one contact each
     assert elapsed < 10.0
+
+
+@pytest.fixture(autouse=True)
+def _nothing_recorded(monkeypatch):
+    """The stub connections here hold no job rows: the store is readable and the run has no recorded
+    Top-N selection. (A store that cannot be read stops an export; see test_selection_safety.py.)"""
+    from csg import jobs
+    monkeypatch.setattr(jobs, "get_run_checkpoint", lambda conn, run_id, key: None)

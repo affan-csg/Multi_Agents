@@ -4,6 +4,7 @@ import pytest
 from pydantic import ValidationError
 
 from csg.research_assessment import (
+    REQUIRED_CRITERIA,
     CompanyEvidence,
     DecisionMaker,
     ResearchAssessmentInput,
@@ -241,7 +242,7 @@ def _readiness_payload(official_roles: bool = True, complete_people: bool = True
         for criterion, ids in [
             ("website", ["site"]), ("us_hq", ["hq"]), ("company_size", ["size"]),
             ("role_links", [f"role-{index}" for index in range(3)]),
-            ("csg_relevant_opening", ["opening"]), ("decision_maker", ["official-0"]),
+            ("csg_relevant_opening", ["opening"]),
             ("hiring_model", ["model"]), ("service_fit", ["fit"]),
         ]
     ]
@@ -285,12 +286,29 @@ def _readiness_payload(official_roles: bool = True, complete_people: bool = True
     )
 
 
-def test_readiness_requires_all_criteria_and_dated_decision_maker_evidence():
+def test_readiness_requires_all_criteria():
     payload = _readiness_payload(complete_people=False)
     assert derive_readiness(payload) == "contact_enrichment_pending"
     payload.criteria_assessments = [row for row in payload.criteria_assessments
                                     if row.criterion != "service_fit"]
     assert derive_readiness(payload) == "unverified_pipeline"
+
+
+def test_a_named_decision_maker_is_not_a_readiness_criterion():
+    assert "decision_maker" not in REQUIRED_CRITERIA
+    payload = _readiness_payload()
+    payload.decision_makers = []                # no person at all, dated or not
+    assert derive_readiness(payload) == "contact_enrichment_pending"
+
+
+def test_an_assessment_stored_with_the_retired_decision_maker_criterion_still_loads():
+    stored = _readiness_payload().model_dump(mode="python")
+    stored["criteria_assessments"].append(
+        {"criterion": "decision_maker", "result": "unknown", "evidence_ids": [], "notes": None})
+    restored = ResearchAssessmentInput.model_validate(stored)
+    assert "decision_maker" not in {row.criterion for row in restored.criteria_assessments}
+    assert len(restored.criteria_assessments) == len(REQUIRED_CRITERIA)
+    assert derive_readiness(restored) == "fully_researched"      # the people and their validation are untouched
 
 
 def test_fully_researched_needs_official_roles_two_validated_people_and_recorded_hunter_results():

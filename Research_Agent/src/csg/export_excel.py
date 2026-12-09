@@ -116,15 +116,19 @@ def _sheets_for_run(conn: SupabaseConn, run_id: str) -> tuple[list[dict[str, Any
 
     out: list[dict[str, Any]] = []
     held: list[dict[str, Any]] = []
+    chosen_by_run: dict[Any, Any] = {}
     for r in scores:
         metrics = r.get("metrics") or {}
         req_count = metrics.get("req_count")
         people = contacts_by_domain.get(r["domain"], [])
         company = companies_by_domain.get(r["domain"])
+        if r.get("run_id") not in chosen_by_run:
+            chosen_by_run[r.get("run_id")] = handoff.advancement(conn, r.get("run_id"), strict=True)
+        chosen = chosen_by_run[r.get("run_id")]
         decision = handoff.decide(
             conn, run_id=r.get("run_id"), company=company, score_row=r,
             qualification=db.get_qualification(conn, r["domain"], r.get("run_id")),
-            contacts=people) if people else None
+            contacts=people, selected=bool(chosen) and r["domain"] in chosen) if people else None
         ready = bool(people) and decision.ready
         if people and not ready:
             status = f"Held for review: {len(people)} contact(s) on the '{HELD_SHEET}' sheet, not cleared for outreach"

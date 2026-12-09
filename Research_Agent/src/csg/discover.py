@@ -401,6 +401,19 @@ class DiscoveryStats:
     auto_qualify_skipped_tier: int = 0
     # Tier A/B companies not auto-qualified, with the reasons.
     held_for_review: dict = field(default_factory=dict)
+    # Tier A/B companies that advanced although a readiness check found
+    # something (domain -> reasons). Informational; see handoff.advances.
+    advanced_with_notes: dict = field(default_factory=dict)
+    # The run's Top-N selection, in rank order: the only companies qualified,
+    # looked up for contacts and handed to Outreach. None until the stage runs.
+    advanced_domains: Optional[list] = None
+    # Tier A/B companies ranked below the cap: kept in the results, not advanced.
+    not_advanced_beyond_cap: list = field(default_factory=list)
+    # Whether the selection above was stored where every later stage reads it.
+    # None before the stage runs; False (with the error) means it was not, and
+    # the Outreach hand-off is skipped.
+    advancement_recorded: Optional[bool] = None
+    advancement_error: Optional[str] = None
     duplicates_existing: int = 0
     company_outcomes: list[dict[str, Any]] = field(default_factory=list)
     reeligible: int = 0
@@ -479,6 +492,11 @@ class DiscoveryStats:
             "auto_qualify_top_n": self.auto_qualify_top_n,
             "auto_qualify_skipped_tier": self.auto_qualify_skipped_tier,
             "held_for_review": self.held_for_review,
+            "advanced_with_notes": self.advanced_with_notes,
+            "advanced_domains": self.advanced_domains,
+            "not_advanced_beyond_cap": self.not_advanced_beyond_cap,
+            "advancement_recorded": self.advancement_recorded,
+            "advancement_error": self.advancement_error,
             "outreach": self.outreach,
         }
         return present_discover_result(payload)
@@ -795,11 +813,10 @@ async def _enrich_all(
                     ensure_owned()
                 completeness = enrichment_completeness(company)
                 if _is_field_level_enrichment_outcome(reason):
-                    if reason == "ungrounded_response" and completeness["status"] != "needs_review":
-                        completeness["status"] = "needs_review"
-                        completeness.setdefault("review_fields", {})["grounding"] = (
-                            "One or more claims did not meet the grounding requirements"
-                        )
+                    # An ``ungrounded_response`` no longer forces review: what the answer
+                    # carried is accepted as model_reported or kept as a candidate (see
+                    # csg/recovery.accept_model_reported). Only a hard judgement on a
+                    # value (enrichment_completeness) sends a company to review.
                     if reason == "empty_response" and completeness["status"] != "needs_review":
                         completeness["status"] = "needs_review"
                         completeness.setdefault("review_fields", {})["empty_response"] = (
@@ -1135,10 +1152,7 @@ async def run_discovery(
         )
 
         # --- 5. export ---
-        stats.exports = {
-            "csv": str(export.to_csv(conn, rid)),
-            "jsonl": str(export.to_jsonl(conn, rid, tiers=["A", "B", "C"])),
-        }
+        stats.exports = _export_files(conn, rid)
 
         # --- 6. qualify + contacts + Outreach hand-off for Tier A/B ---
         # `auto_qualify_top=0` is an explicit "skip this" from the caller
@@ -1279,14 +1293,24 @@ async def resume_stalled(
             ensure_owned=ensure_owned,
         )
 
-        stats.exports = {
-            "csv": str(export.to_csv(conn, rid)),
-            "jsonl": str(export.to_jsonl(conn, rid, tiers=["A", "B", "C"])),
-        }
+        stats.exports = _export_files(conn, rid)
         return stats
     finally:
         if owns_conn:
             conn.close()
+
+
+def _export_files(conn: SupabaseConn, run_id: str) -> dict[str, str]:
+    """The CSV and JSONL hand-off files. They carry contacts only for the run's recorded
+    selection, so a selection that cannot be read stops them -- reported as an error entry,
+    not written as if the run had none ("none recorded" still writes them as before)."""
+    try:
+        return {
+            "csv": str(export.to_csv(conn, run_id)),
+            "jsonl": str(export.to_jsonl(conn, run_id, tiers=["A", "B", "C"])),
+        }
+    except handoff.SelectionReadError as exc:
+        return {"error": str(exc)}
 
 
 async def _auto_qualify_and_contact(
@@ -1314,25 +1338,52 @@ async def _auto_qualify_and_contact(
     because the optional qualify/contacts add-on hit a missing API key or
     quota limit.
     """
-    eligible = [r for r in db.get_scores(conn, run_id)
-                if not r.get("disqualified") and r["tier"] in ("A", "B")
-                and not (r.get("metrics") or {}).get("research_incomplete")
-                and not snapshots.lineage_missing(r)]
-    # Inadequate evidence or conflicting job data holds a company for review.
-    # Held companies take no place in the top-N and spend no contact lookup.
-    ranked = []
-    for row in eligible:
-        if len(ranked) >= top_n:
-            break
-        company = db.get_company(conn, row["domain"])
-        reasons = (handoff.hold_reasons(conn, company, row, run_id) if company
-                   else [{"code": "company_missing", "detail": "no stored company record"}])
-        if reasons:
-            stats.held_for_review[row["domain"]] = reasons
-        else:
-            ranked.append(row)
-    domains = [r["domain"] for r in ranked]
-    stats.auto_qualify_top_n = len(ranked)
+    # The Top-N cap decides advancement. Rank the run's Tier A/B companies by
+    # score and take the first `top_n` (handoff.select_top_n); that one set is
+    # qualified, looked up for contacts, recorded below, and is the only set the
+    # Outreach hand-off imports. Thin evidence, outdated facts, incomplete
+    # research or conflicting job data never remove a selected company -- they
+    # are kept as notes on it. Companies beyond the cap stay in the research
+    # results and do not advance.
+    # Whether the run already has a selection must be known, not guessed: a read
+    # error is never "none recorded". Then nothing is selected, recomputed or
+    # replaced, nothing is spent, and nothing is handed to Outreach.
+    try:
+        recorded = (checkpoint_load(handoff.ADVANCEMENT_KEY) if checkpoint_load else None) \
+            or handoff.recorded_checkpoint(conn, run_id, strict=True)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        stats.advancement_recorded = False
+        stats.advancement_error = f"{type(exc).__name__}: {exc}"
+        stats.auto_qualify_top_n = 0
+        stats.auto_qualify_skipped_tier = 0
+        return
+    selection = handoff.select_run(conn, run_id, top_n, recorded=recorded)
+    # Record it once, before anything is spent on it, and use what is recorded:
+    # if another writer got there first, theirs stands (see handoff.record_or_adopt).
+    # A selection that cannot be recorded is never handed to Outreach.
+    try:
+        selection, recorded_ok = handoff.record_or_adopt(conn, run_id, top_n, selection, checkpoint_save)
+        if not recorded_ok:
+            raise asyncio.CancelledError()
+        stats.advancement_recorded = True
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        stats.advancement_recorded = False
+        stats.advancement_error = f"{type(exc).__name__}: {exc}"
+    # The company list is the selection's own (for a recorded one, exactly as recorded): a
+    # company whose score row is gone or changed stays in it and is reported, never dropped.
+    domains = selection.domains
+    stats.held_for_review.update(selection.missing)
+    for row in selection.selected:
+        notes = handoff.hold_reasons(conn, db.get_company(conn, row["domain"]), row, run_id)
+        if notes:
+            stats.advanced_with_notes[row["domain"]] = notes
+    stats.advanced_domains = domains
+    stats.not_advanced_beyond_cap = [r["domain"] for r in selection.beyond]
+    stats.auto_qualify_top_n = len(domains)
     stats.auto_qualify_skipped_tier = 0
     if not domains:
         return
@@ -1371,10 +1422,7 @@ async def _auto_qualify_and_contact(
     # Re-export so the CSV/JSONL handoff includes the qualification + contact
     # fields just written -- otherwise Outreach's import would only see the
     # pre-qualify snapshot from step 5.
-    stats.exports = {
-        "csv": str(export.to_csv(conn, run_id)),
-        "jsonl": str(export.to_jsonl(conn, run_id, tiers=["A", "B", "C"])),
-    }
+    stats.exports = _export_files(conn, run_id)
 
 
 def _campaign_name(run_id: str, stats: DiscoveryStats, imported_count: int) -> str:
@@ -1418,6 +1466,10 @@ async def _handoff_to_outreach(
     base = cfg.outreach_api_base
     if not base:
         return
+    if stats.advanced_domains is not None and not stats.advanced_domains:
+        return  # nothing was selected, so nothing advances
+    if stats.advancement_recorded is False:
+        return  # the selection is not on record, so Outreach would refuse it
 
     handoff_key = "outreach_handoff"
     existing = checkpoint_load(handoff_key) if checkpoint_load else None
@@ -1441,6 +1493,7 @@ async def _handoff_to_outreach(
             run_id,
             tiers=["A", "B"],
             idempotency_key=f"research-handoff-import:{run_id}",
+            domains=stats.advanced_domains,
         )
         if ensure_owned:
             ensure_owned()
@@ -1465,6 +1518,7 @@ async def _handoff_to_outreach(
             name=_campaign_name(run_id, stats, imported_count),
             research_run_id=run_id, tiers=["A", "B"],
             campaign_id=str(uuid.uuid5(uuid.NAMESPACE_URL, f"csg-research-run:{run_id}")),
+            domains=stats.advanced_domains,
         )
         if ensure_owned:
             ensure_owned()
@@ -1484,6 +1538,10 @@ async def _handoff_to_outreach(
             "item_count": created.get("item_count", 0),
             "excluded_no_contact": excluded,
         }
+        # Tier A/B companies prepared without a contact email yet: held in
+        # needs_review on the Outreach side, picked up once a contact exists.
+        if created.get("awaiting_contact"):
+            stats.outreach["awaiting_contact"] = created["awaiting_contact"]
         if checkpoint_save and not checkpoint_save(
             handoff_key, "done", {"run_id": run_id, "result": stats.outreach},
         ):

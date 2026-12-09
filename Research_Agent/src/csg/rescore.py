@@ -240,8 +240,9 @@ async def _qualify_one(
         return {"outcome": "skipped", "reason": "disqualified"}
     if result.tier not in {"A", "B"}:
         return {"outcome": "skipped", "reason": f"tier_{result.tier}_not_qualifying"}
-    if result.metrics.get("research_incomplete"):
-        return {"outcome": "skipped", "reason": "research_incomplete"}
+    # Tier A/B advances whatever the research looked like (handoff.advances);
+    # `research_incomplete` stays on the score as a note and is reported by
+    # the caller, it no longer skips qualification.
 
     stats = await qualify_mod.qualify_run(conn, run_id, domains=[domain])
     if stats["qualified"]:

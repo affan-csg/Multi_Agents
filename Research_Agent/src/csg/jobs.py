@@ -288,3 +288,52 @@ def get_checkpoint_for_resume(
         if checkpoint:
             return checkpoint
     return None
+
+
+# Run-level records written by a run that has no durable job of its own (the
+# command line, or a selection recorded after the fact). The row is already
+# finished when written, so the worker never recovers or runs it.
+RECORD_KIND = "run_record"
+_RUN_KINDS = f"in.(discover,{RECORD_KIND})"
+
+
+def get_run_checkpoint(conn: SupabaseConn, run_id: str, checkpoint_key: str) -> Optional[dict[str, Any]]:
+    """The newest checkpoint with this key written by any discovery job of the
+    run (or a run-level record), or None. Read-only; used to find a run's
+    recorded Top-N selection."""
+    rows = conn.select(TABLE, run_id=f"eq.{run_id}", kind=_RUN_KINDS, order="created_at.desc", limit=100)
+    for row in rows:
+        job_id = row.get("job_id")
+        checkpoint = get_checkpoint(conn, job_id, checkpoint_key) if job_id else None
+        if checkpoint:
+            return checkpoint
+    return None
+
+
+def record_run_checkpoint(
+    conn: SupabaseConn, run_id: str, checkpoint_key: str, payload: dict[str, Any], *, status: str = "done",
+) -> dict[str, Any]:
+    """Persist a run-level checkpoint for a run with no running job to own one.
+
+    Writes a job row that is already ``done`` (so no worker ever claims it) and
+    the checkpoint under it. A run started from the dashboard saves its own
+    checkpoints through its job instead (``save_checkpoint``); this is for the
+    command line and for a selection recorded after the fact.
+    """
+    job = create(conn, kind=RECORD_KIND, payload={"source": "run_record", "key": checkpoint_key},
+                 run_id=run_id, status="done")
+    try:
+        conn.upsert(CHECKPOINT_TABLE, [{
+            "job_id": job["job_id"], "checkpoint_key": checkpoint_key, "status": status,
+            "worker_id": "run_record", "payload": payload, "updated_at": _iso(utcnow()),
+        }], on_conflict="job_id,checkpoint_key")
+    except Exception:
+        # The checkpoint was refused or lost (for an advancement selection: another
+        # writer recorded first, migration 019). Do not leave a finished job row
+        # that carries nothing behind; the caller decides what the failure means.
+        try:
+            conn.delete(TABLE, job_id=f"eq.{job['job_id']}")
+        except Exception:
+            pass  # an empty run_record row is harmless: readers skip it
+        raise
+    return job

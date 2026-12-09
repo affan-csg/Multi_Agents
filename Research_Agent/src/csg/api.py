@@ -78,6 +78,14 @@ async def _lifespan(_: FastAPI):
 
 app = FastAPI(title="CSG Research Agent API", lifespan=_lifespan)
 
+
+@app.exception_handler(handoff.SelectionReadError)
+async def _selection_unreadable(_request: Any, exc: handoff.SelectionReadError) -> Response:
+    """A run's recorded Top-N selection could not be read (a database error). Anything that
+    needs it -- the hand-off exports -- answers 503 and says so; it is never answered as if the
+    run had recorded no selection."""
+    return Response(content=json.dumps({"detail": str(exc)}), status_code=503, media_type="application/json")
+
 app.add_middleware(
     CORSMiddleware,
     # Vite picks the next free port when 5173 is taken, so allow the local
@@ -1205,6 +1213,39 @@ def run_companies(
         conn.close()
 
 
+@app.get("/runs/{run_id}/advancement")
+def run_advancement(run_id: str) -> dict[str, Any]:
+    """The run's recorded Top-N selection -- the one set of companies allowed to
+    advance to Outreach. ``recorded`` is false when the run never recorded one
+    (it then has no companies that advance by selection). Read-only.
+
+    ``run_id == 'all'`` answers for the 'All research' view: each company counts
+    under the run that most recently scored it, selected there or not."""
+    conn = db.connect()
+    try:
+        # A store that cannot be read is an error (503), never "no selection":
+        # Outreach must not report a missing selection for a run that has one.
+        if run_id == "all":
+            runs: dict[str, Optional[frozenset]] = {}
+            domains = []
+            for row in db.latest_scores_per_domain(conn):
+                if row["run_id"] not in runs:
+                    runs[row["run_id"]] = handoff.advancement(conn, row["run_id"], strict=True)
+                if row["domain"] in (runs[row["run_id"]] or ()):
+                    domains.append(row["domain"])
+            return {"run_id": "all", "recorded": True, "top_n": None, "domains": domains}
+        checkpoint = handoff.recorded_checkpoint(conn, run_id, strict=True)
+        payload = (checkpoint or {}).get("payload") or {}
+        recorded = isinstance(payload.get("domains"), list)
+        return {"run_id": run_id, "recorded": recorded, "top_n": payload.get("top_n") if recorded else None,
+                "domains": list(payload["domains"]) if recorded else [],
+                "beyond_cap": list(payload.get("beyond_cap") or []) if recorded else []}
+    except handoff.SelectionReadError as exc:
+        raise HTTPException(503, str(exc))
+    finally:
+        conn.close()
+
+
 @app.get("/runs/{run_id}/companies/{domain}")
 def company_detail(run_id: str, domain: str) -> dict[str, Any]:
     """run_id == 'all' resolves to whichever run most recently scored this
@@ -1227,11 +1268,15 @@ def company_detail(run_id: str, domain: str) -> dict[str, Any]:
         # Outreach imports through this route, so it carries contacts only for
         # a company that is ready. Held contacts stay stored, and a person can
         # see them through the review route below.
+        # The run's own Top-N selection decides advancement; no selection on
+        # record means the full readiness rule applies to everyone.
+        state = handoff.selection_state(conn, effective_run_id)
         released = handoff.release(
             conn, run_id=effective_run_id, company=company,
             score_row=scores[0] if scores else None, qualification=qual, contacts=stored_contacts,
             lineage_row=(db.latest_score_for_domain(conn, domain)
-                         if stored_contacts and not scores else None))
+                         if stored_contacts and not scores else None),
+            selected=state.includes(domain), selection_status=state.status)
         people = released.contacts
         flags = Prospect.compute_outreach_flags(people)
         research_assessment = db.latest_research_assessment(conn, domain)
@@ -1261,7 +1306,10 @@ def company_detail(run_id: str, domain: str) -> dict[str, Any]:
             # export.to_jsonl / Prospect.compute_outreach_flags): email is
             # required for outreach readiness, LinkedIn is a bonus signal.
             **flags,
-            "handoff": released.decision.payload(),
+            # "selection" says whether the run's recorded selection is known: recorded, none (never
+            # recorded) or unreadable (the store could not be read -- retry, do not read it as "none").
+            "handoff": {**released.decision.payload(),
+                        **({"selection_error": state.error} if state.error else {})},
             **({"handoff_blocked": released.blocked} if released.blocked else {}),
         }
         if released.decision.ready:

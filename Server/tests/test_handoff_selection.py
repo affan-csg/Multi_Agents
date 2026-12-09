@@ -2,9 +2,10 @@
 
 A held company -- here one a run only matched, with contacts and an older
 score -- must hand Outreach no email address under either value of
-``require_contact_email``. Nothing in the Outreach Agent is changed: its real
-selection, import and campaign functions run against its own in-memory test
-database. All data is invented.
+``require_contact_email``, and a run without a recorded Top-N selection admits
+nobody. Outreach's real selection, import and campaign functions run against its
+own in-memory test database, answered by Research's real routes. All data is
+invented.
 """
 
 from __future__ import annotations
@@ -54,7 +55,11 @@ class _Assessment:
 
 
 def _research(monkeypatch, *, ready: bool):
-    """The Research API's real routes over invented stored rows."""
+    """The Research API's real routes over invented stored rows. ``own-run`` selected
+    the company (Top N); ``new-run`` selected nobody (it only matched it)."""
+    recorded = {"own-run": [DOMAIN], "new-run": []}
+    monkeypatch.setattr(handoff, "recorded_checkpoint", lambda conn, run_id, **kw: (
+        {"status": "done", "payload": {"top_n": 1, "domains": recorded[run_id]}} if run_id in recorded else None))
     monkeypatch.setattr(db, "connect", lambda *a, **k: _Conn())
     monkeypatch.setattr(db, "get_company", lambda *a: COMPANY.model_copy(deep=True))
     monkeypatch.setattr(db, "get_scores", lambda conn, run_id: [dict(SCORE)] if ready else [])
@@ -81,6 +86,10 @@ class _Client(ResearchClient):
     def companies(self, run_id, **kwargs):
         return [{"domain": DOMAIN, "tier": "A", "score": 82.0, "existing_match": True}]
 
+    def advancement(self, run_id):
+        answer = api.run_advancement(run_id)
+        return answer if answer["recorded"] else None
+
     def company_detail(self, run_id, domain):
         return json.loads(json.dumps(api.company_detail(run_id, domain), default=str))
 
@@ -106,12 +115,11 @@ def test_a_held_company_hands_outreach_no_address(monkeypatch, require_contact_e
     assert "not_scored_in_run" in detail["handoff_blocked"]["reasons"]
     assert ADDRESS not in json.dumps(detail).lower()
 
-    imported, excluded = ingest.import_prospects(conn, cfg, "new-run", tiers=["A", "B"])
-    if require_contact_email:
-        assert imported == [] and [e["domain"] for e in excluded] == [DOMAIN]
-    else:
-        assert [p.research_domain for p in imported] == [DOMAIN]
-        assert imported[0].contact_email is None and not imported[0].has_contact
+    # The run selected nobody, so the company is blocked by the cap before its
+    # readiness is even asked -- under either value of the setting.
+    imported, excluded, blocked = ingest.import_prospects_detailed(conn, cfg, "new-run", tiers=["A", "B"])
+    assert imported == [] and excluded == []
+    assert [b["domain"] for b in blocked] == [DOMAIN]
     assert ADDRESS not in json.dumps(conn.tables, default=str).lower()
 
     with pytest.raises(ValueError, match="no contactable"):
@@ -125,7 +133,7 @@ def test_a_ready_company_is_handed_over_as_before(monkeypatch, require_contact_e
     cfg, conn = _outreach(monkeypatch, require_contact_email)
 
     imported, excluded = ingest.import_prospects(conn, cfg, "own-run", tiers=["A", "B"])
-    assert excluded == [] and imported[0].contact_email == ADDRESS
+    assert excluded == [] and imported[0].contact_email == ADDRESS and imported[0].advanced
     campaign, _ = ingest.create_campaign_from_prospects(
         conn, cfg, research_run_id="own-run", tiers=["A", "B"])
     assert [i["to_email"] for i in conn.tables["outreach_items"]] == [ADDRESS]
@@ -139,33 +147,19 @@ def test_review_shows_held_contacts_without_making_them_eligible(monkeypatch):
     assert "contacts" not in review  # nothing Outreach's mapping would read
 
 
-def test_an_earlier_cached_prospect_is_left_alone_when_an_address_is_required(monkeypatch):
-    """With the default setting a held company is not written to Outreach at
-    all, so what Outreach already cached stays as it is."""
+@pytest.mark.parametrize("require_contact_email", [True, False])
+def test_an_earlier_cached_prospect_is_left_alone_by_a_run_without_a_selection(monkeypatch, require_contact_email):
+    """A later run that never recorded a selection is refused outright, so what Outreach already
+    cached stays exactly as it was -- whatever the address setting."""
     _research(monkeypatch, ready=True)
-    cfg, conn = _outreach(monkeypatch, True)
+    cfg, conn = _outreach(monkeypatch, require_contact_email)
     ingest.import_prospects(conn, cfg, "own-run", tiers=["A", "B"])
     before = json.dumps(conn.tables["prospects"], default=str, sort_keys=True)
-
-    monkeypatch.setattr(db, "get_scores", lambda conn, run_id: [])
-    monkeypatch.setattr(db, "get_qualification", lambda *a: None)
-    monkeypatch.setattr(handoff, "hold_reasons", lambda *a, **k: [{"code": "x", "detail": "y"}])
-    ingest.import_prospects(conn, cfg, "later-run", tiers=["A", "B"])
-    assert json.dumps(conn.tables["prospects"], default=str, sort_keys=True) == before
-
-
-def test_without_that_requirement_outreach_overwrites_its_cached_address(monkeypatch):
-    """A limit of protecting the hand-off from Research's side: with
-    ``require_contact_email: false`` Outreach still re-imports a held company
-    and replaces its cached prospect, now without an address. Research sends
-    none; it cannot stop Outreach rewriting its own row."""
-    _research(monkeypatch, ready=True)
-    cfg, conn = _outreach(monkeypatch, False)
-    ingest.import_prospects(conn, cfg, "own-run", tiers=["A", "B"])
     assert outreach_db.get_prospect(conn, DOMAIN).contact_email == ADDRESS
 
     monkeypatch.setattr(db, "get_scores", lambda conn, run_id: [])
     monkeypatch.setattr(db, "get_qualification", lambda *a: None)
     monkeypatch.setattr(handoff, "hold_reasons", lambda *a, **k: [{"code": "x", "detail": "y"}])
-    ingest.import_prospects(conn, cfg, "later-run", tiers=["A", "B"])
-    assert outreach_db.get_prospect(conn, DOMAIN).contact_email is None
+    with pytest.raises(Exception, match="no recorded Top-N selection"):
+        ingest.import_prospects(conn, cfg, "later-run", tiers=["A", "B"])
+    assert json.dumps(conn.tables["prospects"], default=str, sort_keys=True) == before

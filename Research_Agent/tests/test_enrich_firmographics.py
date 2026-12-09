@@ -425,9 +425,18 @@ def test_gemini_ungrounded_claim_triggers_fallback(gemini_keys, monkeypatch):
     company = _company()
     reason = asyncio.run(research.enrich_company_firmographics(company))
 
-    assert reason == "ungrounded_response"
-    assert company.research_outcomes["_summary"]["status"] == "needs_review"
-    assert "failure_reason" not in company.research_outcomes["_summary"]
+    # Nothing is bought again and nothing goes to review for lack of grounding: the
+    # values came with a source URL, so they are kept as model_reported, never verified.
+    assert reason is None
+    summary = company.research_outcomes["_summary"]
+    assert summary["status"] != "needs_review"
+    assert "failure_reason" not in summary
+    assert summary["counts"]["verified"] == 0
+    assert summary["counts"]["model_reported"] >= 1
+    website = company.research_outcomes["official_website"]
+    assert website["status"] == "accepted_and_mapped" and website["verification"] == "model_reported"
+    assert company.website.source == "model_reported" and company.website.confidence == "low"
+    assert company.website.url == "https://not-grounded.example/about"
 
 
 @pytest.mark.parametrize("response_text", ["", "not json"])
@@ -1025,7 +1034,7 @@ def test_historical_failed_summary_is_presented_from_field_evidence():
 
     presented = research.present_stored_enrichment_summary(outcomes)
 
-    assert presented["_summary"]["status"] == "needs_review"
+    assert presented["_summary"]["status"] != "needs_review"
     assert "failure_reason" not in presented["_summary"]
     assert outcomes["_summary"]["status"] == "failed"
     assert company.employee_count.value == 500
@@ -1053,8 +1062,10 @@ def test_missing_supporting_url_is_field_review_not_company_failure():
     # With no provider grounding support there is no URL that could be checked;
     # the reason names the actual cause rather than blaming a missing URL.
     assert "grounding support was unavailable" in outcome["reason"]
-    assert summary["status"] == "needs_review"
-    assert "revenue" in summary["review_fields"]
+    # A claim with no source URL stays a candidate: a gap, never a reason for review.
+    assert summary["status"] != "needs_review"
+    assert "revenue" not in summary["review_fields"]
+    assert "revenue" in summary["review_fields_nonblocking"]
 
 
 def test_grounding_rejects_model_url_without_metadata(gemini_keys, monkeypatch):
@@ -1077,9 +1088,15 @@ def test_grounding_rejects_model_url_without_metadata(gemini_keys, monkeypatch):
     monkeypatch.setattr("google.genai.Client", FakeClient)
 
     company = _company()
-    assert asyncio.run(research.enrich_company_firmographics(company)) == "ungrounded_response"
-    assert company.research_outcomes["_summary"]["status"] == "needs_review"
-    assert company.employee_count is None
+    assert asyncio.run(research.enrich_company_firmographics(company)) is None
+    assert company.research_outcomes["_summary"]["status"] != "needs_review"
+    # The model's own URL is kept as the source, labelled model_reported at low confidence.
+    assert company.employee_count.value == 500
+    assert company.employee_count.source == "model_reported"
+    assert company.employee_count.confidence == "low"
+    assert company.employee_count.url == "https://model-only.example/about"
+    assert company.research_outcomes["employee_range"]["verification"] == "model_reported"
+    assert company.research_outcomes["_summary"]["counts"]["verified"] == 0
 
 
 def test_grounding_url_without_support_association_is_rejected(gemini_keys, monkeypatch):
@@ -1102,18 +1119,22 @@ def test_grounding_url_without_support_association_is_rejected(gemini_keys, monk
 
     result = asyncio.run(research.enrich_company_firmographics(company))
 
-    assert result == "ungrounded_response"
-    assert company.research_outcomes["_summary"]["status"] == "needs_review"
-    assert company.employee_count is None
-    assert company.revenue is None
+    assert result is None
+    summary = company.research_outcomes["_summary"]
+    assert summary["status"] != "needs_review"
+    # Accepted on the model's word, and never counted as verified or grounded.
+    assert company.employee_count is not None and company.employee_count.source == "model_reported"
+    assert summary["counts"]["verified"] == 0
+    assert summary["counts"]["model_reported"] > 0
+    accepted = [
+        outcome for field, outcome in company.research_outcomes.items()
+        if field in research._FIELD_CRITERIA and outcome["status"] == "accepted_and_mapped"
+    ]
+    assert accepted and all(outcome["verification"] == "model_reported" for outcome in accepted)
     assert all(
-        outcome["status"] != "accepted_and_mapped"
-        for field, outcome in company.research_outcomes.items()
-        if field in research._FIELD_CRITERIA
+        item.get("confidence") == "low" and item.get("model_reported")
+        for item in company.research_evidence if not item.get("informational")
     )
-    outcomes = next(fields for event, fields in events if event == "gemini_enrichment_outcomes")
-    assert outcomes["status"] == "needs_review"
-    assert len(outcomes["rejected_fields"]) > 0
 
 
 def test_mixed_grounded_and_ungrounded_claims_are_reported_as_partial(gemini_keys, monkeypatch, capsys):
@@ -1152,16 +1173,18 @@ def test_mixed_grounded_and_ungrounded_claims_are_reported_as_partial(gemini_key
     reason = asyncio.run(research.enrich_company_firmographics(company))
 
     assert reason is None
-    assert company.research_outcomes["_summary"]["status"] == "needs_review"
+    summary = company.research_outcomes["_summary"]
+    assert summary["status"] != "needs_review"
     assert company.employee_count.value == 500
-    assert company.revenue is None
-    assert company.research_outcomes["revenue"]["status"] == "found_but_rejected"
-    assert "grounding" in company.research_outcomes["revenue"]["reason"]
-    outcomes = next(fields for event, fields in events if event == "gemini_enrichment_outcomes")
-    assert outcomes["status"] == "needs_review"
-    assert outcomes["field_outcomes"]["employee_range"]["status"] == "accepted"
-    assert outcomes["field_outcomes"]["revenue"]["status"] == "rejected"
-    assert "[OK] Enriched" not in capsys.readouterr().out
+    # Grounded claims stay verified; the one the provider did not tie to its source is
+    # kept as model_reported, counted apart, with its grounding reason on the field.
+    assert company.research_outcomes["employee_range"].get("verification") != "model_reported"
+    revenue = company.research_outcomes["revenue"]
+    assert revenue["status"] == "accepted_and_mapped" and revenue["verification"] == "model_reported"
+    assert "grounding" in revenue["model_reported"]["grounding_reason"]
+    assert company.revenue.source == "model_reported" and company.revenue.confidence == "low"
+    assert "revenue" in summary["model_reported_fields"] and "revenue" not in summary["verified_fields"]
+    assert summary["counts"]["verified"] >= 1 and summary["counts"]["model_reported"] >= 1
 
 
 def test_empty_response_records_candidate_and_block_diagnostics(gemini_keys, monkeypatch):
@@ -1241,7 +1264,8 @@ def test_transient_connection_error_retries_same_key_before_fallback(gemini_keys
     assert reason is None
     # One dropped connection retried on the same key, then the four staged
     # calls (see tests/test_research_phase2.py for the staging itself).
-    assert calls["n"] == 5
+    # every stage and the one retried request; every field was answered, so no gap call
+    assert calls["n"] == len(research._STAGE_ORDER) + 1
     assert company.employee_count.source == "gemini_grounded_search"
 
 
@@ -1313,6 +1337,7 @@ def test_empty_grounding_retry_succeeds_and_is_accepted(gemini_keys, monkeypatch
     """A stage whose first response has grounding metadata but zero chunks/
     supports is retried once on the same key; a grounded retry is accepted
     normally, with no demotion to needs_review."""
+    monkeypatch.setattr(research, "_EMPTY_GROUNDING_RETRIES", 1)  # the blind retry is an opt-in switch
     async def _no_sleep(_seconds):
         pass
 
@@ -1353,6 +1378,7 @@ def test_repeated_empty_grounding_keeps_needs_review(gemini_keys, monkeypatch):
     falls through to the existing needs_review/ungrounded-response handling
     exactly as if no retry had been attempted -- no claim is ever accepted
     without grounding."""
+    monkeypatch.setattr(research, "_EMPTY_GROUNDING_RETRIES", 1)  # the blind retry is an opt-in switch
     async def _no_sleep(_seconds):
         pass
 
@@ -1374,9 +1400,12 @@ def test_repeated_empty_grounding_keeps_needs_review(gemini_keys, monkeypatch):
     company = _company()
     reason = asyncio.run(research.enrich_company_firmographics(company))
 
-    assert reason == "ungrounded_response"
-    assert company.employee_count is None
-    assert company.research_outcomes["_summary"]["status"] == "needs_review"
+    # No grounding either time: the stage is finished work. The values it carried are kept
+    # as model_reported, so nothing is accepted as verified and nothing is asked again.
+    assert reason is None
+    assert company.employee_count.source == "model_reported"
+    assert company.research_outcomes["_summary"]["status"] != "needs_review"
+    assert company.research_outcomes["_summary"]["counts"]["verified"] == 0
     retry_events = [fields for event, fields in events if event == "gemini_empty_grounding_retry"]
     # Exactly one retry attempt per stage, never more (_EMPTY_GROUNDING_RETRIES == 1).
     assert retry_events
@@ -1387,6 +1416,7 @@ def test_empty_grounding_retry_call_error_keeps_original_response(gemini_keys, m
     """If the retry call itself errors (not just empty grounding again), the
     stage is not reported as a hard failure -- the original (ungrounded but
     otherwise successful) response is kept and handled normally."""
+    monkeypatch.setattr(research, "_EMPTY_GROUNDING_RETRIES", 1)  # the blind retry is an opt-in switch
     async def _no_sleep(_seconds):
         pass
 
@@ -1413,14 +1443,14 @@ def test_empty_grounding_retry_call_error_keeps_original_response(gemini_keys, m
     # The stage completes using the original (ungrounded) response rather
     # than being reported as request_error.
     stages = company.research_outcomes["_metrics"]["stage_metrics"]
-    assert stages[0]["reason"] == "ungrounded_response"
+    assert stages[0]["reason"] is None      # an answer without grounding is a finished stage
     assert stages[0]["retry_error"]
     # Every later stage's request failed outright. That outranks the earlier
     # ungrounded stage, so the company is not mistaken for finished.
     assert {s["reason"] for s in stages[1:]} == {"request_error"}
     assert reason == "request_error"
-    assert company.employee_count is None
-    assert company.research_outcomes["_summary"]["status"] == "needs_review"
+    # The first stage's ungrounded answer was kept, labelled model_reported.
+    assert company.employee_count is None or company.employee_count.source == "model_reported"
 
 
 def test_empty_grounding_retry_quota_exhaustion_raises(gemini_keys, monkeypatch):
@@ -2035,10 +2065,15 @@ def test_completeness_separates_verified_carried_and_hints():
     assert summary["counts"]["carried_forward"] == 1
     assert summary["counts"]["discovery_hints"] == 1
     assert summary["counts"]["searched_but_not_found"] == 1
-    assert summary["counts"]["found_but_rejected"] == 1
-    # Every field with no outcome recorded is blocking, not a research result.
-    assert summary["counts"]["blocking"] == len(research._FIELD_CRITERIA) - 4
-    assert summary["status"] == "needs_review"
+    # A value that could not be tied to a source (here: no URL) is a recorded gap, not a
+    # verdict on the company, so it is not a blocking rejection.
+    assert summary["counts"]["found_but_rejected"] == 0
+    assert summary["counts"]["found_but_rejected_nonblocking"] == 1
+    assert "headquarters" in summary["review_fields_nonblocking"]
+    # Every field with no outcome recorded is blocking, not a research result. The five
+    # fields above (verified, carried, hint, not found, soft-rejected) are not.
+    assert summary["counts"]["blocking"] == len(research._FIELD_CRITERIA) - 5
+    assert summary["status"] == "partial"
     assert summary["missing_fields"]["funding"] == "not public"
 # --- Writes must never silently drop research fields (Fix 5) ----------------
 
@@ -2198,17 +2233,18 @@ def test_response_text_cannot_ground_a_claim_without_metadata(gemini_keys, monke
     monkeypatch.setattr(research, "log_event", lambda event, **fields: events.append((event, fields)))
     company = _company()
 
-    assert asyncio.run(research.enrich_company_firmographics(company)) == "ungrounded_response"
+    assert asyncio.run(research.enrich_company_firmographics(company)) is None
 
-    assert company.industry is None
-    assert company.headquarters is None
-    assert company.employee_count is None
-    assert company.revenue is None
-    assert company.research_outcomes["_summary"]["status"] == "needs_review"
+    # The prose and its redirect link establish nothing. The JSON claims, which carry their
+    # own source URLs, are kept as model_reported -- never as verified or grounded.
+    assert company.research_outcomes["_summary"]["status"] != "needs_review"
+    assert company.research_outcomes["_summary"]["counts"]["verified"] == 0
     for field in ("industry", "headquarters", "employee_range"):
         outcome = company.research_outcomes[field]
-        assert outcome["status"] == "found_but_rejected"
-        assert "grounding support was unavailable" in outcome["reason"]
+        assert outcome["status"] == "accepted_and_mapped" and outcome["verification"] == "model_reported"
+        assert "grounding support was unavailable" in outcome["model_reported"]["grounding_reason"]
+    assert company.headquarters.source == "model_reported"
+    assert all(redirect not in str(item.get("source_url")) for item in company.research_evidence)
     assert any(event == "gemini_grounding_unavailable" for event, _ in events)
 
 

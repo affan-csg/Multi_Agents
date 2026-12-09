@@ -130,3 +130,11 @@ def test_export_endpoints_never_call_the_discover_pipeline(client, monkeypatch):
     r2 = client.get("/runs/t1/export/pdf")
     assert r1.status_code == 200
     assert r2.status_code == 200
+
+
+@pytest.fixture(autouse=True)
+def _nothing_recorded(monkeypatch):
+    """The stub connections here hold no job rows: the store is readable and the run has no recorded
+    Top-N selection. (A store that cannot be read stops an export; see test_selection_safety.py.)"""
+    from csg import jobs
+    monkeypatch.setattr(jobs, "get_run_checkpoint", lambda conn, run_id, key: None)

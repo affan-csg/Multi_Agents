@@ -39,6 +39,9 @@ WINDOW_DAYS: dict[str, int] = {
     "open_roles": 45,
     "hiring_trends": 180,
     "hiring_service_fit": 180,
+    "recent_news": 365,
+    "initiatives": 540,
+    "stated_challenges": 540,
 }
 # Claims that describe an event: its age does not make it less true.
 _EVENT_FIELDS = frozenset({"founders", "funding_rounds", "parent_company"})
@@ -299,6 +302,7 @@ class Currency:
 def assess(
     field: str, value: Any, *, now: datetime, url: Any, dates: Optional[PageDates] = None,
     passage: str = "", company_controlled: bool = False, current_posting: bool = False,
+    window_days: Optional[int] = None,
 ) -> Currency:
     """How current the evidence on one page is for one claimed value.
 
@@ -307,9 +311,13 @@ def assess(
     to date, its update date; and a company's own undated standing page, read
     today, is the company's present statement.
     """
-    kind = claim_kind(field, value)
+    # ``window_days`` states that the claim describes the present and how old its evidence
+    # may be. The page-verification path passes it for descriptive fields (what the company
+    # sells, who it serves) that have no window of their own, so an old document cannot
+    # establish them; every other caller leaves it out and keeps the field's own rule.
+    kind = CURRENT_STATE if window_days is not None else claim_kind(field, value)
     today = now.date()
-    window = WINDOW_DAYS.get(field, 365)
+    window = window_days if window_days is not None else WINDOW_DAYS.get(field, 365)
     dated: Optional[date] = None
     basis = ""
     stated = statement_date(passage, tenure=field == "leadership") if passage else None

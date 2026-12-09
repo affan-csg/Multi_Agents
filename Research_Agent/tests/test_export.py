@@ -193,3 +193,11 @@ def test_jsonl_carries_unknown_hiring_signal_distinctly(stub, tmp_path, monkeypa
     assert p["hiring_signal"] == "unknown"
     assert p["job_discovery_method"] == "unknown"
     assert p["open_reqs"] == []
+
+
+@pytest.fixture(autouse=True)
+def _nothing_recorded(monkeypatch):
+    """The stub connections here hold no job rows: the store is readable and the run has no recorded
+    Top-N selection. (A store that cannot be read stops an export; see test_selection_safety.py.)"""
+    from csg import jobs
+    monkeypatch.setattr(jobs, "get_run_checkpoint", lambda conn, run_id, key: None)

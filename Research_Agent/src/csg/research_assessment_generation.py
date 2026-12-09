@@ -91,7 +91,11 @@ def _company_fact(
         criterion=f"automatic_{evidence_criterion}",
         subject=field,
         claim={field: provenance.value},
-        evidence_status="verified" if provenance.method == "reported" else "inferred",
+        # A value the model reported without grounding is never presented as verified.
+        evidence_status=(
+            "verified" if provenance.method == "reported" and provenance.source != "model_reported"
+            else "inferred"
+        ),
         confidence=provenance.confidence,
         source_name=provenance.source,
         source_type=_source_type(provenance.url, company.domain),
@@ -114,7 +118,7 @@ def _classification_evidence(company: Company) -> list[CompanyEvidence]:
         evidence_type = str(item.get("evidence_type") or "inferred").lower()
         if evidence_type not in {"direct", "inferred"}:
             evidence_type = "inferred"
-        status = "verified" if evidence_type == "direct" else "inferred"
+        status = "verified" if evidence_type == "direct" and not item.get("model_reported") else "inferred"
         rows.append(CompanyEvidence(
             evidence_id=_stable_id("classification", {
                 "domain": company.domain, "category": category, "fact": fact,
@@ -156,7 +160,7 @@ def _company_research_evidence(company: Company) -> list[CompanyEvidence]:
                 evidence_strength.hiring_statement(claim)):
             continue  # establishes nothing about hiring need
         evidence_type = str(item.get("evidence_type") or "inferred").lower()
-        status = "verified" if evidence_type == "direct" else "inferred"
+        status = "verified" if evidence_type == "direct" and not item.get("model_reported") else "inferred"
         # A claim its own cited page was read and did not back is not verified,
         # and neither is a present-tense claim only older evidence states.
         checked = {v.get("result") for v in (item.get("page_check") or {}).get("values") or []}
@@ -551,7 +555,10 @@ def _assessment_payload(
                 "why": "A reported employee count above 500 is outside the SMB range used by Research.",
                 "evidence_type": "direct" if employee_fact.method == "reported" else "inferred",
             },
-            evidence_status="verified" if employee_fact.method == "reported" else "inferred",
+            evidence_status=(
+                "verified" if employee_fact.method == "reported" and employee_fact.source != "model_reported"
+                else "inferred"
+            ),
             confidence=employee_fact.confidence,
             source_name=employee_fact.source,
             source_type=_source_type(employee_fact.url, company.domain),
@@ -680,11 +687,6 @@ def _assessment_payload(
         and str(row.claim.get("headquarters", {}).get("country", "")).lower()
         in {"us", "usa", "united states", "united states of america"}
     ]
-    decision_maker_ids = [
-        evidence_id for person in decision_makers
-        if person.linkedin_validation == "validated" and person.official_site_validation == "validated"
-        for evidence_id in person.evidence_ids
-    ]
     criterion_evidence = {
         "website": official_website_ids,
         "us_hq": headquarters_ids,
@@ -692,7 +694,6 @@ def _assessment_payload(
                          if row.criterion == "automatic_company_size"],
         "role_links": [row.evidence_id for row in role_links],
         "csg_relevant_opening": [row.evidence_id for row in relevant_roles],
-        "decision_maker": decision_maker_ids,
         "hiring_model": [evidence_id for model in hiring_models
                          for evidence_id in model.regional_hiring_evidence_ids],
         "service_fit": [row.evidence_id for row in evidence.values()

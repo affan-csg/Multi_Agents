@@ -137,7 +137,7 @@ def test_rejected_leadership_does_not_demote_the_whole_company():
     assert summary["status"] == "complete_with_gaps"
 
 
-def test_rejected_identity_claim_still_needs_review():
+def test_an_identity_claim_not_tied_to_its_source_is_a_gap_not_a_review():
     company = Company(domain="acme.com", name="Acme")
     _apply_ungrounded(company, {
         "headquarters": {"city": "Austin", "state": "TX", "country": "United States"},
@@ -147,8 +147,33 @@ def test_rejected_identity_claim_still_needs_review():
 
     summary = research.enrichment_completeness(company)
 
+    # Within _apply_firmographics the claim is a labelled candidate; the stage
+    # promotes it to model_reported (see tests/test_model_reported.py).
     assert company.research_outcomes["headquarters"]["status"] == "found_but_rejected"
-    assert "headquarters" in summary["review_fields"]
+    assert "headquarters" not in summary["review_fields"]
+    assert "headquarters" in summary["review_fields_nonblocking"]
+    assert summary["status"] != "needs_review"
+
+
+def test_an_identity_claim_judged_wrong_still_needs_review():
+    company = Company(domain="acme.com", name="Acme")
+    research._apply_firmographics(
+        company,
+        {"official_website": "https://unrelated-company.example",
+         "official_website_source_url": ABOUT_URL,
+         "official_website_excerpt": "Our website is https://unrelated-company.example"},
+        source="gemini_grounded_search", allowed_source_urls={ABOUT_URL},
+        searched_fields={"official_website"},
+        # Nothing the provider found ties this host to the company.
+        grounding_supports={ABOUT_URL: ["Acme builds software for hospitals"]},
+        grounding_available=True,
+    )
+
+    summary = research.enrichment_completeness(company)
+
+    assert company.research_outcomes["official_website"]["status"] == "found_but_rejected"
+    assert company.research_outcomes["official_website"]["reason_code"] == "website_host_mismatch"
+    assert "official_website" in summary["review_fields"]
     assert summary["status"] == "needs_review"
 
 
@@ -196,15 +221,27 @@ def _summary(**overrides):
     return summary
 
 
-def test_a_gap_recorded_by_the_current_model_can_be_researched_again():
+def test_a_not_found_recorded_by_the_current_model_is_final():
     summary = _summary()
 
-    assert not research.stored_enrichment_is_terminal(
+    assert research.stored_enrichment_is_terminal(
         summary, request_version=research.ENRICH_REQUEST_VERSION,
     )
-    assert discover._needs_enrichment(Company(
+    assert not discover._needs_enrichment(Company(
         domain="acme.com", research_outcomes={"_summary": summary},
     ))
+
+
+def test_a_blocking_or_review_gap_recorded_by_the_current_model_can_be_researched_again():
+    for override in ({"blocking_fields": {"revenue": "provider omitted this field"}},
+                     {"review_fields": {"funding": "conflicting claims"}}):
+        summary = _summary(**override)
+        assert not research.stored_enrichment_is_terminal(
+            summary, request_version=research.ENRICH_REQUEST_VERSION,
+        )
+        assert discover._needs_enrichment(Company(
+            domain="acme.com", research_outcomes={"_summary": summary},
+        ))
 
 
 def test_a_gap_recorded_by_an_older_model_keeps_its_historical_meaning():
@@ -424,10 +461,10 @@ def test_enrichment_records_its_provider_cost_on_the_company(
     assert asyncio.run(research.enrich_company_firmographics(company)) is None
 
     metrics = company.research_outcomes["_metrics"]
-    # Three field families plus the gap-fill call the nulls in this payload ask
-    # for (see tests/test_research_phase2.py for the staged behaviour itself).
-    assert metrics["provider_calls"] == 4
-    assert metrics["stages"] == 4
+    # Every field family; the nulls in this payload are "searched for and not found",
+    # which is a finished answer, so no gap-fill call is made.
+    assert metrics["provider_calls"] == len(research._STAGE_ORDER)
+    assert metrics["stages"] == len(research._STAGE_ORDER)
     assert metrics["model"] == "gemini-3.8-flash"
     assert metrics["elapsed_ms"] >= 0
     assert metrics["request_version"] == research.ENRICH_REQUEST_VERSION

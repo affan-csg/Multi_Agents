@@ -130,17 +130,30 @@ async def discover_run(
     to parallelize, and a burst adds no value when the cap is 25/month.
 
     Returns {"found": n, "skipped": n, "errors": n, "error_details": {domain: str},
-    "contacts_saved": n}. Stops immediately (does not attempt remaining
-    domains) on the first quota/rate-limit error, since that error will repeat
-    for every subsequent domain in the same run.
+    "contacts_saved": n, "outcomes": {domain: {"status", "reason"?, "contacts_saved"?}}}.
+    ``found`` counts lookups that completed, with or without a contact; ``outcomes``
+    says which: ``found``, ``none_found`` (Hunter answered with no contact), ``failed``
+    (the lookup itself did not complete -- quota, key, HTTP or network), ``skipped``
+    (already has contacts, or a finished earlier lookup) or ``not_attempted`` (stopped
+    after a quota error). A lookup that is empty or fails only says that no contact
+    is known yet: it never changes a company's qualification or its place in a run's
+    Top-N selection, and never invents a recipient. Stops immediately (does not
+    attempt remaining domains) on the first quota/rate-limit error, since that error
+    will repeat for every subsequent domain in the same run.
     """
     from . import db
 
     pending = domains if force else [d for d in domains if not db.has_contacts(conn, d)]
     stats: dict[str, Any] = {
         "found": 0, "skipped": len(domains) - len(pending), "errors": 0,
-        "error_details": {}, "contacts_saved": 0,
+        "error_details": {}, "contacts_saved": 0, "outcomes": {},
     }
+    outcomes: dict[str, dict[str, Any]] = stats["outcomes"]
+    for domain in domains:
+        if domain not in pending:
+            outcomes[domain] = {"status": "skipped", "reason": "contacts are already stored for this company"}
+    for domain in pending:
+        outcomes[domain] = {"status": "not_attempted", "reason": "the lookup did not run for this company"}
 
     for i, domain in enumerate(pending):
         if ensure_owned:
@@ -151,10 +164,16 @@ async def discover_run(
             saved = checkpoint.get("payload") or {}
             if checkpoint.get("status") == "done":
                 stats["skipped"] += 1
+                outcomes[domain] = (
+                    {"status": "skipped", "reason": "already looked up earlier in this run",
+                     "contacts_saved": saved.get("contacts_saved", 0)}
+                    if saved.get("contacts_saved") else
+                    {"status": "none_found", "reason": "an earlier lookup in this run found no contacts"})
             else:
                 stats["errors"] += 1
                 reason = saved.get("reason", "previous contact search failed")
                 stats["error_details"][domain] = reason
+                outcomes[domain] = {"status": "failed", "reason": reason}
                 if saved.get("error_kind") == "quota_exhausted" or "quota" in reason.lower():
                     if on_progress:
                         on_progress(i + 1, len(pending), domain)
@@ -168,6 +187,7 @@ async def discover_run(
                 raise asyncio.CancelledError()
             stats["errors"] += 1
             stats["error_details"][domain] = reason
+            outcomes[domain] = {"status": "failed", "reason": reason}
             if on_progress:
                 on_progress(i + 1, len(pending), domain)
             continue
@@ -185,9 +205,13 @@ async def discover_run(
                 raise asyncio.CancelledError()
             stats["found"] += 1
             stats["contacts_saved"] += n
+            outcomes[domain] = (
+                {"status": "found", "contacts_saved": n} if n else
+                {"status": "none_found", "reason": "Hunter returned no contacts for this domain"})
         except ContactDiscoveryError as exc:
             stats["errors"] += 1
             stats["error_details"][domain] = str(exc)
+            outcomes[domain] = {"status": "failed", "reason": str(exc)}
             if checkpoint_save and not checkpoint_save(checkpoint_key, "failed", {
                 "reason": str(exc), "error_kind": exc.error_kind,
             }):
@@ -195,9 +219,18 @@ async def discover_run(
             if on_progress:
                 on_progress(i + 1, len(pending), domain)
             break  # quota errors won't clear mid-run; stop burning attempts
-        except httpx.HTTPStatusError as exc:
+        except (httpx.HTTPStatusError, httpx.RequestError) as exc:
+            # A lookup that cannot complete (an HTTP error, or no answer at all: connect
+            # failure, timeout) is that company's contact state, not a failure of the run:
+            # the company keeps its selection and qualification and is handed over as
+            # awaiting a contact. The text names the failure only; never the request URL,
+            # which carries the key.
             stats["errors"] += 1
-            stats["error_details"][domain] = f"HTTP {exc.response.status_code}: {exc.response.text[:200]}"
+            stats["error_details"][domain] = (
+                f"HTTP {exc.response.status_code}: {exc.response.text[:200]}"
+                if isinstance(exc, httpx.HTTPStatusError)
+                else f"{type(exc).__name__}: Hunter.io could not be reached")
+            outcomes[domain] = {"status": "failed", "reason": stats["error_details"][domain]}
             if checkpoint_save and not checkpoint_save(
                 checkpoint_key, "failed", {"reason": stats["error_details"][domain]},
             ):

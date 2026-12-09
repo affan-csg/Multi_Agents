@@ -8,7 +8,9 @@ from csg import db, handoff, research_quality, snapshots
 from csg.models import Company, JobPosting
 
 CONTACTS = [{"email": "pat@acme.example", "first_name": "Pat", "last_name": "Lee"}]
-SCORE = {"domain": "acme.example", "tier": "A", "metrics": {}}
+# The readiness rules below apply to a company that is not Tier A/B in the run:
+# a Tier A/B score advances on its tier (see test_tier_advancement.py).
+SCORE = {"domain": "acme.example", "tier": "C", "metrics": {}}
 QUALIFICATION = {"pain_summary": "x", "recommended_angle": "y"}
 CORE = handoff.evidence_strength.CORE_FIELDS
 
@@ -44,7 +46,10 @@ def test_sound_research_with_score_qualification_and_contact_is_ready(postings):
 def test_contacts_alone_never_make_a_company_ready(postings):
     got = _decide(company=Company(domain="acme.example"), score=None, qualification=None)
     assert not got.ready
-    assert {"not_scored_in_run", "not_qualified_in_run", "research_coverage_low"} <= _codes(got)
+    assert {"not_scored_in_run", "not_qualified_in_run"} <= _codes(got)
+    # Thin research is an advisory: visible, never a reason to hold.
+    assert "research_coverage_low" in {a["code"] for a in got.advisories}
+    assert "research_coverage_low" not in _codes(got)
 
 
 @pytest.mark.parametrize("change,code", [
@@ -53,12 +58,22 @@ def test_contacts_alone_never_make_a_company_ready(postings):
     ({"contacts": []}, "no_contact_email"),
     ({"score": {**SCORE, "disqualified": True}}, "disqualified"),
     ({"score": {**SCORE, "metrics": {"lineage": {"status": snapshots.MISSING}}}}, "score_lineage_missing"),
-    ({"company": _company(verified=6)}, "research_coverage_low"),
-    ({"company": _company(tier=4)}, "research_evidence_weak"),
 ])
 def test_each_missing_requirement_blocks_with_its_reason(postings, change, code):
     got = _decide(**change)
     assert not got.ready and code in _codes(got)
+
+
+@pytest.mark.parametrize("change,code", [
+    ({"company": _company(verified=6)}, "research_coverage_low"),
+    ({"company": _company(tier=4)}, "research_evidence_weak"),
+])
+def test_thin_or_weakly_sourced_research_is_an_advisory_never_a_block(postings, change, code):
+    got = _decide(**change)
+    assert got.ready and got.reasons == []
+    assert code in {a["code"] for a in got.advisories}
+    assert got.review_required is True         # but Outreach is still asked to hold the drafts for a person
+    assert got.payload()["advisories"] and got.payload()["review_required"] is True
 
 
 def test_job_data_conflicts_block_but_missing_job_data_does_not(postings):

@@ -246,7 +246,9 @@ def test_qualify_true_skips_tier_c(monkeypatch, cfg, store):
     assert calls == []
 
 
-def test_qualify_true_skips_when_research_incomplete(monkeypatch, cfg, store):
+def test_qualify_true_still_qualifies_tier_a_whose_research_is_incomplete(monkeypatch, cfg, store):
+    """Tier A/B advances whatever the research looked like; the flag stays on the
+    stored score as a note, it is not a reason to skip qualification."""
     domain = "acme.com"
     monkeypatch.setattr(rescore.db, "get_company", lambda conn, d: _company(d))
 
@@ -257,12 +259,31 @@ def test_qualify_true_skips_when_research_incomplete(monkeypatch, cfg, store):
 
     monkeypatch.setattr(rescore, "rescore_company", incomplete_result)
     _seed_baseline(store, domain)
+    calls = _patch_qualify_run(monkeypatch, {"qualified": 1, "errors": 0, "error_details": {}})
+
+    result = asyncio.run(rescore.rescore_domain(_FakeConn(), cfg, domain, qualify=True, now=NOW))
+
+    assert result["qualification"]["outcome"] == "qualified"
+    assert len(calls) == 1
+    assert result["research_incomplete"] is True
+
+
+def test_qualify_true_still_skips_tier_c_whose_research_is_incomplete(monkeypatch, cfg, store):
+    domain = "acme.com"
+    monkeypatch.setattr(rescore.db, "get_company", lambda conn, d: _company(d))
+
+    def incomplete_result(cfg, company, postings, now):
+        r = _result(domain, score=40, tier="C")
+        r.metrics["research_incomplete"] = True
+        return r
+
+    monkeypatch.setattr(rescore, "rescore_company", incomplete_result)
+    _seed_baseline(store, domain)
     calls = _patch_qualify_run(monkeypatch, {"qualified": 0, "errors": 0, "error_details": {}})
 
     result = asyncio.run(rescore.rescore_domain(_FakeConn(), cfg, domain, qualify=True, now=NOW))
 
-    assert result["qualification"]["outcome"] == "skipped"
-    assert result["qualification"]["reason"] == "research_incomplete"
+    assert result["qualification"]["reason"] == "tier_C_not_qualifying"
     assert calls == []
 
 

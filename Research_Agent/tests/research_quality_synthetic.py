@@ -168,7 +168,7 @@ def synthetic_bundle() -> dict[str, Any]:
         "assessments": [{
             "domain": "cobalt-ledger.example", "source_run_id": RUN_ID, "assessment_version": 1,
             "readiness_status": "unverified_pipeline", "prospecting_disposition": "needs_review",
-            "criteria_assessments": [{"criterion": "decision_maker", "result": "unknown"}],
+            "criteria_assessments": [{"criterion": "service_fit", "result": "unknown"}],
             "decision_makers": [],
         }],
         "api_usage": usage,

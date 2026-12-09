@@ -45,7 +45,8 @@ def _rows(conn: SupabaseConn, run_id: str, tiers: Optional[Iterable[str]] = None
 
 def _handoff_contacts(conn: SupabaseConn, run_id: str, row: dict[str, Any],
                       qualification: Optional[dict[str, Any]],
-                      by_domain: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
+                      by_domain: dict[str, list[dict[str, Any]]],
+                      chosen: Optional[frozenset] = None) -> list[dict[str, Any]]:
     """These files are hand-off artifacts: they carry contacts only for a
     company the company-detail route would also release them for."""
     people = by_domain.get(row["domain"], [])
@@ -53,7 +54,8 @@ def _handoff_contacts(conn: SupabaseConn, run_id: str, row: dict[str, Any],
         return []
     return handoff.release(
         conn, run_id=run_id, company=db.get_company(conn, row["domain"]), score_row=row,
-        qualification=qualification, contacts=people).contacts
+        qualification=qualification, contacts=people,
+        selected=bool(chosen) and row["domain"] in chosen).contacts
 
 
 def _ready_flags(released: list[dict[str, Any]]) -> dict[str, bool]:
@@ -69,6 +71,7 @@ def to_csv(conn: SupabaseConn, run_id: str, path: Path | None = None,
     rows = _rows(conn, run_id, tiers)
     qualifications = db.get_qualifications(conn, run_id)
     contacts_by_domain = db.contacts_by_domain(conn, [r["domain"] for r in rows])
+    chosen = handoff.advancement(conn, run_id, strict=True)   # unreadable raises; none is None
 
     with open(path, "w", newline="", encoding="utf-8") as fh:
         w = csv.DictWriter(fh, fieldnames=CSV_COLUMNS, extrasaction="ignore")
@@ -77,7 +80,7 @@ def to_csv(conn: SupabaseConn, run_id: str, path: Path | None = None,
             m, d = r["metrics"], r["dimensions"]
             share = m.get("relevant_share")
             qual = qualifications.get(r["domain"])
-            people = _handoff_contacts(conn, run_id, r, qual, contacts_by_domain)
+            people = _handoff_contacts(conn, run_id, r, qual, contacts_by_domain, chosen)
             delivery = m.get("delivery_fit_counts") or {}
             w.writerow({
                 "tier": r["tier"],
@@ -139,12 +142,13 @@ def to_jsonl(conn: SupabaseConn, run_id: str, path: Path | None = None,
     rows = _rows(conn, run_id, tiers)
     qualifications = db.get_qualifications(conn, run_id)
     contacts_by_domain = db.contacts_by_domain(conn, [r["domain"] for r in rows])
+    chosen = handoff.advancement(conn, run_id, strict=True)   # unreadable raises; none is None
 
     with open(path, "w", encoding="utf-8") as fh:
         for r in rows:
             postings = db.get_validated_postings(conn, r["domain"], run_id=run_id)[:include_reqs]
             qual = qualifications.get(r["domain"])
-            people = _handoff_contacts(conn, run_id, r, qual, contacts_by_domain)
+            people = _handoff_contacts(conn, run_id, r, qual, contacts_by_domain, chosen)
             p = Prospect(
                 domain=r["domain"],
                 name=r.get("name"),

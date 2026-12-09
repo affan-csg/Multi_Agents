@@ -147,6 +147,25 @@ class ImportedProspect(BaseModel):
     def has_contact(self) -> bool:
         return bool(self.contact_email)
 
+    @property
+    def advanced(self) -> bool:
+        """True when Research advanced this company because its run selected it
+        (Top N), rather than because every readiness check passed. Such a
+        prospect is prepared even with no contact email yet."""
+        handoff = (self.raw_prospect or {}).get("handoff")
+        return isinstance(handoff, dict) and bool(handoff.get("advanced"))
+
+    @property
+    def needs_evidence_review(self) -> bool:
+        """True when Research advanced this company on its tier although the
+        research behind it is weak or insufficient (its hand-off decision's
+        `review_required`, cached with the prospect). Its drafts then wait in
+        needs_review for a person; nothing here blocks the import or the
+        contact lookup. Prospects imported before the field existed read as
+        False, which is the behaviour they always had."""
+        handoff = (self.raw_prospect or {}).get("handoff")
+        return isinstance(handoff, dict) and bool(handoff.get("review_required"))
+
 
 class Campaign(BaseModel):
     campaign_id: str

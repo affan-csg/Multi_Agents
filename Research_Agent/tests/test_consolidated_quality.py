@@ -324,15 +324,24 @@ def test_the_dossier_carries_grade_and_references():
 
 # --- 6. the one gap call asks for what the profile stage lost -------------------------
 
-def test_the_gap_call_asks_for_core_facts_an_ungrounded_stage_lost():
+def test_the_gap_call_asks_for_core_facts_a_stage_never_answered():
     company = Company(domain="acme.com", research_outcomes={
         "_grounding": {"unavailable_stages": ["profile"]},
-        "description": {"status": "found_but_rejected"}, "services": {"status": "found_but_rejected"},
-        "hiring_service_fit": {"status": "found_but_rejected"}})
+        "description": {"status": "not_returned"}, "services": {"status": "not_returned"},
+        "hiring_service_fit": {"status": "not_returned"}})
     fields = research._gap_fill_fields(company)
     assert {"description", "services", "hiring_service_fit"} <= set(fields)
     assert len(fields) <= research.RESEARCH_GAP_FIELD_LIMIT
     assert research.RESEARCH_GAP_CALL_BUDGET == 1                  # still one call
+
+
+def test_a_value_the_provider_gave_is_never_asked_for_again():
+    # A rejected value is kept as a model_reported value or a candidate: that is an answer.
+    company = Company(domain="acme.com", research_outcomes={
+        "_grounding": {"unavailable_stages": ["profile"]},
+        "description": {"status": "found_but_rejected"}, "services": {"status": "found_but_rejected"},
+        "hiring_service_fit": {"status": "found_but_rejected"}})
+    assert not {"description", "services", "hiring_service_fit"} & set(research._gap_fill_fields(company))
 
 
 def test_a_grounded_profile_stage_changes_nothing_about_the_gap_call():
@@ -490,3 +499,11 @@ def test_a_page_that_does_not_state_a_claim_is_unsupported_not_contradicted():
         "arm_exp", pathlib.Path(__file__).parents[1] / "scripts" / "live_arm_experiment.py")
     src = pathlib.Path(spec.origin).read_text(encoding="utf-8")
     assert 'why == "contradicted"' in src and 'why in ("unsupported", "not_meaningful")' in src
+
+
+@pytest.fixture(autouse=True)
+def _nothing_recorded(monkeypatch):
+    """The stub connections here hold no job rows: the store is readable and the run has no recorded
+    Top-N selection. (A store that cannot be read stops an export; see test_selection_safety.py.)"""
+    from csg import jobs
+    monkeypatch.setattr(jobs, "get_run_checkpoint", lambda conn, run_id, key: None)

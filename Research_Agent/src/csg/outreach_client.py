@@ -97,12 +97,17 @@ class OutreachClient:
 
     def import_prospects(
         self, run_id: str, *, tiers: list[str], idempotency_key: Optional[str] = None,
-        poll_interval: float = 1.0, timeout: float = 120.0,
+        poll_interval: float = 1.0, timeout: float = 120.0, domains: Optional[list[str]] = None,
     ) -> dict[str, Any]:
         """Start an import job on Outreach and block until it finishes.
-        Returns the job's result dict (e.g. {"imported": N, "domains": [...]})."""
+        Returns the job's result dict (e.g. {"imported": N, "domains": [...]}).
+        `domains`, when given, is the run's Top-N selection: Outreach imports
+        exactly those companies and no others."""
         headers = {"Idempotency-Key": idempotency_key} if idempotency_key else None
-        started = self._post("/import", {"run_id": run_id, "tiers": tiers}, headers=headers)
+        body: dict[str, Any] = {"run_id": run_id, "tiers": tiers}
+        if domains is not None:
+            body["domains"] = domains
+        started = self._post("/import", body, headers=headers)
         job_id = started.get("job_id")
         if not job_id:
             raise OutreachClientError(f"POST /import did not return a job_id: {started}", retryable=True)
@@ -126,6 +131,7 @@ class OutreachClient:
     def create_campaign(
         self, *, name: Optional[str] = None, research_run_id: str, tiers: list[str],
         campaign_id: Optional[str] = None, limit: Optional[int] = None,
+        domains: Optional[list[str]] = None,
     ) -> dict[str, Any]:
         """Synchronous on Outreach's side -- drafts a personalized campaign
         from whatever prospects import_prospects() just cached. Returns
@@ -137,6 +143,8 @@ class OutreachClient:
             body["campaign_id"] = campaign_id
         if limit is not None:
             body["limit"] = limit
+        if domains is not None:
+            body["domains"] = domains
         return self._post("/campaigns", body)
 
     def delete_research_run(self, run_id: str) -> dict[str, Any]:

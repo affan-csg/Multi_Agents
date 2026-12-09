@@ -123,9 +123,11 @@ def _company_detail(conn: SupabaseConn, run_id: str, domain: str) -> Optional[di
     people = db.get_contacts(conn, domain)
     held = None
     if people:
+        chosen = handoff.advancement(conn, effective_run_id, strict=True)
         decision = handoff.decide(
             conn, run_id=effective_run_id, company=company, score_row=scores[0] if scores else None,
-            qualification=qual, contacts=people)
+            qualification=qual, contacts=people,
+            selected=bool(chosen) and domain in chosen)
         held = None if decision.ready else decision.reasons
     return {
         "held": held,

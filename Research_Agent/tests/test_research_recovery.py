@@ -46,7 +46,7 @@ def test_stage_timeout_stops_at_one_call_and_preserves_earlier_values(gemini_key
 
     assert failure == "timeout"
     # Independent stages continue after a failure (D2). All stages attempt.
-    assert calls == ["identity", "financials", "profile", "gap_fill"]
+    assert calls == [*research._STAGE_ORDER, "gap_fill"]
     assert company.research_outcomes["_summary"]["status"] == "research_incomplete"
     # A value established earlier is never lost by the failed re-run.
     assert company.employee_count.value == 50

@@ -95,13 +95,19 @@ def test_a_grounding_less_response_is_a_stage_finding_not_a_field(monkeypatch):
 
     grounding = company.research_outcomes["_grounding"]
     assert "_grounding" not in grounding["rejected_fields"]
-    # Every stage that came back without grounding metadata is recorded.
-    assert grounding["unavailable_stages"][0] == "identity"
-    assert {"identity", "financials", "profile"} <= set(grounding["unavailable_stages"])
+    # Every stage that came back without grounding metadata is recorded, as answered:
+    # nothing in it is re-bought or re-asked, and it does not send the company to review.
+    assert grounding["model_reported_stages"][0] == "identity"
+    assert {"identity", "financials", "profile"} <= set(grounding["model_reported_stages"])
+    assert not grounding["unavailable_stages"]
     assert grounding["unavailable_reason"]
-    # The field itself says why it was dropped instead of "validation failed".
-    assert "grounding" in company.research_outcomes["headquarters"]["reason"].lower()
-    assert company.headquarters is None
+    # The values the model gave with a source URL are kept, labelled, never verified.
+    hq = company.research_outcomes["headquarters"]
+    assert hq["status"] == "accepted_and_mapped" and hq["verification"] == "model_reported"
+    assert "grounding" in hq["model_reported"]["grounding_reason"].lower()
+    assert company.headquarters.source == "model_reported"
+    assert company.headquarters.confidence == "low"
+    assert company.headquarters.url == ABOUT_URL
     # A provider problem is not reported as a rejected company field.
     assert company.research_outcomes["_metrics"]["grounding_rejected_fields"] == []
 

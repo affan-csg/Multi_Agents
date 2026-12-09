@@ -21,6 +21,7 @@ def _seed_prospect(conn, domain="acme.com"):
     db.upsert_prospect(conn, ImportedProspect(
         research_domain=domain, research_run_id="run1", tier="A", score=80,
         contact_email=f"contact@{domain}", pain_summary="hiring urgently",
+        raw_prospect={"handoff": {"ready": True, "advanced": True}},   # imported from the run's Top-N selection
     ))
 
 

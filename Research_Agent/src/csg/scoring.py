@@ -621,7 +621,11 @@ def rescore_company(cfg: Config, company: Company, postings: list[JobPosting],
     result = evaluate(cfg, company, postings, now)
     summary = company.research_outcomes.get("_summary") or {}
     status = summary.get("status", "")
-    verified = (summary.get("counts") or {}).get("verified", -1)
+    counts = summary.get("counts") or {}
+    verified = counts.get("verified", -1)
+    if verified == 0:
+        # Values the model reported with a source URL are research, not an absence of it.
+        verified = counts.get("model_reported", 0)
     if status in {"research_incomplete", "needs_review", "partial"} and verified == 0:
         result.metrics["research_incomplete"] = True
     return result

@@ -17,8 +17,11 @@ HiringModel = Literal["onshore", "nearshore", "offshore"]
 Openness = Literal["open", "not_open", "mixed", "unknown"]
 Criterion = Literal[
     "website", "us_hq", "company_size", "role_links", "csg_relevant_opening",
-    "decision_maker", "hiring_model", "service_fit",
+    "hiring_model", "service_fit",
 ]
+# Criteria no longer researched or required. Assessments stored before they were retired still carry
+# a row for each; it is dropped when such a record is read, never rewritten in history.
+RETIRED_CRITERIA = frozenset({"decision_maker"})
 CriterionResult = Literal["met", "not_met", "unknown"]
 ResearchReadiness = Literal[
     "unverified_pipeline", "contact_enrichment_pending", "fully_researched", "rejected",
@@ -36,7 +39,7 @@ DecisionMakerPersona = Literal[
 
 REQUIRED_CRITERIA: tuple[Criterion, ...] = (
     "website", "us_hq", "company_size", "role_links", "csg_relevant_opening",
-    "decision_maker", "hiring_model", "service_fit",
+    "hiring_model", "service_fit",
 )
 HIRING_MODELS: tuple[HiringModel, ...] = ("onshore", "nearshore", "offshore")
 OFFICIAL_SOURCE_TYPES = {"official_company", "official_job_board"}
@@ -145,6 +148,17 @@ class ResearchAssessmentInput(BaseModel):
     decision_makers: list[DecisionMaker] = Field(default_factory=list)
     evidence: list[CompanyEvidence] = Field(default_factory=list)
 
+    @model_validator(mode="before")
+    @classmethod
+    def drop_retired_criteria(cls, value: Any) -> Any:
+        """A stored assessment from before a criterion was retired still loads; its row is left out."""
+        if isinstance(value, dict) and value.get("criteria_assessments"):
+            rows = [row for row in value["criteria_assessments"]
+                    if not (isinstance(row, dict) and row.get("criterion") in RETIRED_CRITERIA)]
+            if len(rows) != len(value["criteria_assessments"]):
+                value = {**value, "criteria_assessments": rows}
+        return value
+
     @model_validator(mode="after")
     def validate_references_and_unique_rows(self) -> "ResearchAssessmentInput":
         if self.prospecting_disposition == "rejected" and not self.rejection_reason:
@@ -250,17 +264,6 @@ class ResearchAssessmentInput(BaseModel):
                 current = [e for e in linked if e.criterion == "role_link" and e.claim.get("current") is True]
                 if len(current) < 3:
                     raise ValueError("role_links met requires at least three current role-link evidence records")
-            elif criterion == "decision_maker":
-                has_dated_person = any(
-                    person.name and person.title and any(
-                        evidence_id in known_ids and (
-                            evidence_by_id[evidence_id].source_published_at is not None
-                            or evidence_by_id[evidence_id].retrieved_at is not None
-                        ) for evidence_id in person.evidence_ids
-                    ) for person in self.decision_makers
-                )
-                if not has_dated_person:
-                    raise ValueError("decision_maker met requires a named person with dated evidence")
             elif not row.evidence_ids:
                 raise ValueError(f"{criterion} met requires linked evidence")
         hiring = criteria.get("hiring_model")
@@ -391,18 +394,9 @@ def derive_readiness(assessment: ResearchAssessmentInput, assessed_at: datetime 
     if any(criteria.get(name) is None or criteria[name].result != "met" for name in REQUIRED_CRITERIA):
         return "unverified_pipeline"
 
-    evidence_by_id = {row.evidence_id: row for row in assessment.evidence}
     role_links = [e for e in assessment.evidence
                   if e.criterion == "role_link" and e.claim.get("current") is True]
-    dated_decision_maker = any(
-        person.name and person.title and any(
-            evidence_id in evidence_by_id and (
-                evidence_by_id[evidence_id].source_published_at is not None
-                or evidence_by_id[evidence_id].retrieved_at is not None
-            ) for evidence_id in person.evidence_ids
-        ) for person in assessment.decision_makers
-    )
-    if len(role_links) < 3 or not dated_decision_maker:
+    if len(role_links) < 3:
         return "unverified_pipeline"
 
     fully_researched = len([e for e in role_links if e.source_type in OFFICIAL_SOURCE_TYPES]) >= 3

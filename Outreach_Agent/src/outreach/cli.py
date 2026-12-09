@@ -60,7 +60,7 @@ def import_prospects_cmd(
     cfg = _cfg(config)
     conn = db.connect()
     try:
-        imported, excluded = ingest.import_prospects(
+        imported, excluded, blocked = ingest.import_prospects_detailed(
             conn, cfg, run_id,
             tiers=[t.strip().upper() for t in tiers.split(",")],
             min_score=min_score, limit=limit,
@@ -68,6 +68,9 @@ def import_prospects_cmd(
         console.print(f"[green]imported[/green] {len(imported)} prospect(s) from run {run_id}")
         for p in imported:
             console.print(f"  {p.tier or '?':<2} {p.score or 0:>5.1f}  {p.research_domain:<30} {p.contact_email or '(no contact)'}")
+        if blocked:
+            console.print(f"[yellow]{len(blocked)} tier-matching compan{'y' if len(blocked) == 1 else 'ies'} "
+                          "outside the run's recorded Top-N selection were not imported[/yellow]")
         for e in excluded:
             console.print(f"[yellow]no contacts found[/yellow] for {e['name']} ({e['domain']}, Tier {e['tier']}) "
                           "-- not added to prospects")

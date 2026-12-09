@@ -190,3 +190,25 @@ def disable_identity_network(request, monkeypatch):
     monkeypatch.setattr(aliases, "resolve_identity", _none)
     monkeypatch.setattr(research, "resolve_identity", _none)
 
+
+
+# --- Official-site crawl isolation --------------------------------------------
+# The crawl that runs before the model is asked fetches real sites. Tests are
+# offline: it is off unless a test opts in with its own fetcher.
+
+@pytest.fixture(autouse=True)
+def disable_site_first(monkeypatch):
+    from csg.discovery import research
+
+    monkeypatch.setattr(research, "SITE_FIRST", False)
+
+
+# The independent re-ask of an ungrounded stage (csg/reground.py) adds provider requests, so the
+# older suites that count requests keep the pipeline they were written for. tests/test_reground.py
+# turns it on explicitly.
+
+@pytest.fixture(autouse=True)
+def disable_reground(monkeypatch):
+    from csg import reground
+
+    monkeypatch.setattr(reground, "ENABLED", False)

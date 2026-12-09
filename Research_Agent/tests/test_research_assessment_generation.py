@@ -165,7 +165,7 @@ def test_company_research_evidence_maps_without_bypassing_assessment_requirement
 
     assert {"automatic_company_size", "company_leadership", "company_services", "company_hiring_fit"} <= mapped
     assert criteria["company_size"] == "met"
-    assert criteria["decision_maker"] == "unknown"
+    assert "decision_maker" not in criteria                  # no longer researched or required
     assert criteria["service_fit"] == "unknown"
 
 

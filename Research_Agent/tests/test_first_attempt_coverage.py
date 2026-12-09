@@ -54,7 +54,7 @@ def test_the_single_gap_call_asks_about_people_ownership_and_hiring_first():
     gaps = research._gap_fill_fields(Company(domain="acme.example"))
     assert gaps[:4] == ("leadership", "parent_company", "hiring_trends", "technology_stack")
     assert len(gaps) <= research.RESEARCH_GAP_FIELD_LIMIT
-    assert research.RESEARCH_GAP_CALL_BUDGET == 1 and len(research._STAGE_ORDER) == 3     # no extra calls
+    assert research.RESEARCH_GAP_CALL_BUDGET == 1 and len(research._STAGE_ORDER) == 4     # the market stage is the only addition
     assert "Head of Talent" in research_fields.question_for("leadership")
     done = Company(domain="acme.example", research_outcomes={"leadership": {"status": "accepted_and_mapped"}})
     assert "leadership" not in research._gap_fill_fields(done)

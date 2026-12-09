@@ -415,10 +415,10 @@ def test_full_research_campaign_persists_and_serves_complete_company_records(mon
     assert stats.discovered == 7
     assert stats.duplicates_existing == 0
     assert len(conn.select("companies")) == 7
-    # Staged research costs one call per field family plus the gap-fill call;
-    # the point of the assertion is that retry.example was enriched once, not
-    # re-enriched on top of its recovered result.
-    assert gemini.calls.count("retry.example") == 1 + len(research._STAGE_ORDER)
+    # Staged research costs one call per field family, and no gap-fill call when every
+    # field was answered; the point of the assertion is that retry.example was enriched
+    # once, not re-enriched on top of its recovered result.
+    assert gemini.calls.count("retry.example") == len(research._STAGE_ORDER)
     assert checkpoints["enrich:flaky.example"]["status"] == "failed"
     assert checkpoints["enrich:siteonly.example"]["status"] == "done"
     assert checkpoints["enrich:hiring.example"]["payload"]["reason"] is None
@@ -450,14 +450,14 @@ def test_full_research_campaign_persists_and_serves_complete_company_records(mon
     # policy a grounded statement from the company's own page is supported, so
     # it now passes the evidence gate and its contact is released.
     assert complete["outreach_ready"] is True and complete["contacts"]
-    # A company whose research is mostly missing is still held and its address
-    # stays out of the hand-off (the weak-evidence reason has its own tests in
-    # test_handoff_gate.py).
-    held = api.company_detail("e2e-run", "flaky.example")
-    assert held["outreach_ready"] is False and held["contacts"] == []
-    assert held["handoff_blocked"]["contacts_withheld"] == 1
-    assert "research_coverage_low" in held["handoff_blocked"]["reasons"]
-    assert "talent@flaky.example" not in json.dumps(held, default=str)
+    # A company whose research is mostly missing is no longer held for that alone: thin
+    # research is an advisory (test_handoff_gate.py), shown with the company and never a
+    # reason to withhold its address.
+    thin = api.company_detail("e2e-run", "flaky.example")
+    assert thin["outreach_ready"] is True and thin["contacts"]
+    assert not thin.get("handoff_blocked")
+    assert "research_coverage_low" in {a["code"] for a in thin["handoff"]["advisories"]}
+    assert thin["handoff"]["review_required"] is True      # Outreach still keeps its drafts for a person
     review = api.company_review_contacts("e2e-run", "complete.example")
     assert [c["email"] for c in review["review_contacts"]] == ["talent@complete.example"]
     assert complete["company"]["research_evidence"]
@@ -475,7 +475,12 @@ def test_full_research_campaign_persists_and_serves_complete_company_records(mon
     assert "no open postings" in quiet["company"]["job_discovery_notes"]
 
     conflict = api.company_detail("e2e-run", "conflict.example")
-    assert conflict["company"]["research_outcomes"]["description"]["status"] == "found_but_rejected"
+    # The provider's grounding text did not state the description, but the model gave it with
+    # a source URL: kept on the first answer, labelled model_reported, never verified.
+    description = conflict["company"]["research_outcomes"]["description"]
+    assert description["status"] == "accepted_and_mapped" and description["verification"] == "model_reported"
+    assert "does not state" in description["model_reported"]["grounding_reason"]
+    assert "description" not in conflict["company"]["research_outcomes"]["_summary"]["verified_fields"]
     assert conflict["company"]["research_outcomes"]["_summary"]["status"] in {
         "needs_review", "partial", "complete_with_gaps"
     }

@@ -42,8 +42,10 @@ def test_partial_campaign_replay_drafts_only_missing_domains(monkeypatch):
         name="Research campaign",
     )
     prospects = [
-        ImportedProspect(research_domain="done.example", research_run_id="run-1", tier="A", contact_email="done@example.test"),
-        ImportedProspect(research_domain="pending.example", research_run_id="run-1", tier="B", contact_email="pending@example.test"),
+        ImportedProspect(research_domain="done.example", research_run_id="run-1", tier="A", contact_email="done@example.test",
+                         raw_prospect={"handoff": {"advanced": True}}),
+        ImportedProspect(research_domain="pending.example", research_run_id="run-1", tier="B", contact_email="pending@example.test",
+                         raw_prospect={"handoff": {"advanced": True}}),
     ]
     cfg = SimpleNamespace(
         selection={"limit": 10, "min_score": 50},

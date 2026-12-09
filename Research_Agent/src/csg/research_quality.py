@@ -62,6 +62,7 @@ from .evidence_strength import (
     evidence_strength,
 )
 from .models import JobPosting
+from .research_assessment import RETIRED_CRITERIA
 from .nav_labels import is_navigation_label, normalize_label as _norm_label
 from .posting_validation import MAX_CURRENT_POSTING_AGE_DAYS, is_current_validated_posting
 
@@ -94,9 +95,7 @@ INTELLIGENCE_AREAS: dict[str, tuple[str, ...]] = {
 # currently produces. Reported so coverage numbers are not read as complete.
 NOT_COLLECTED: tuple[str, ...] = (
     "sub_industry", "company_history_milestones", "acquisitions_made",
-    "former_names_rebrands", "competitors", "partnerships", "recent_news",
-    "engineering_initiatives", "ai_initiatives", "security_initiatives",
-    "modernization_initiatives", "business_challenges", "csg_staffing_opportunities",
+    "former_names_rebrands", "competitors", "csg_staffing_opportunities",
     "target_role_executives_with_sources", "posting_derived_technology",
     "hard_to_fill_or_reposted_roles", "cross_run_hiring_trends",
 )
@@ -764,11 +763,10 @@ def _assessment(inputs: CompanyInputs) -> tuple[dict[str, Any], list[dict[str, A
     if not assessment:
         return {"present": False}, []
     issues: list[dict[str, Any]] = []
-    criteria = {row.get("criterion"): row.get("result") for row in assessment.get("criteria_assessments") or []}
+    criteria = {row.get("criterion"): row.get("result") for row in assessment.get("criteria_assessments") or []
+                if row.get("criterion") not in RETIRED_CRITERIA}
     people = assessment.get("decision_makers") or []
     unreachable = []
-    if criteria.get("decision_maker") != "met" and people and not any(p.get("evidence_ids") for p in people):
-        unreachable.append("decision_maker: decision-makers exist but none carries evidence_ids")
     if not any(p.get("linkedin_validation") == "validated" and p.get("official_site_validation") == "validated"
                for p in people):
         unreachable.append("fully_researched: no decision-maker is LinkedIn- and official-site-validated "

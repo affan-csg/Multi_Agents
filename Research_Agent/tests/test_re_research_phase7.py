@@ -69,9 +69,10 @@ def test_call_estimate_reflects_gap_budget():
 
 def test_plan_trims_to_call_budget():
     companies = [_company(f"c{i}.com") for i in range(5)]
-    built = re_research.plan(companies, max_calls=8)
-    # 8 calls = two companies (4 each); the rest are skipped by budget.
-    assert built.estimated_calls <= 8
+    per_company = re_research.STAGE_CALLS + re_research.GAP_CALLS
+    built = re_research.plan(companies, max_calls=2 * per_company)
+    # Two companies fit the budget; the rest are skipped.
+    assert built.estimated_calls <= 2 * per_company
     assert len(built.candidates) == 2
     assert built.truncated is True
 

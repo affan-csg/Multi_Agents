@@ -273,3 +273,11 @@ def test_build_zip_large_run_performance_and_correctness(monkeypatch):
     assert len(names) == 100
     assert set(names) == {f"company{i}.com.pdf" for i in range(100)}
     assert elapsed < 60.0
+
+
+@pytest.fixture(autouse=True)
+def _nothing_recorded(monkeypatch):
+    """The stub connections here hold no job rows: the store is readable and the run has no recorded
+    Top-N selection. (A store that cannot be read stops an export; see test_selection_safety.py.)"""
+    from csg import jobs
+    monkeypatch.setattr(jobs, "get_run_checkpoint", lambda conn, run_id, key: None)

@@ -90,16 +90,33 @@ def _to_imported_prospect(detail: dict[str, Any], run_id: str) -> ImportedProspe
 def import_prospects(
     conn: SupabaseConn, cfg: Config, run_id: str, *,
     tiers: Optional[list[str]] = None, min_score: Optional[float] = None,
-    limit: Optional[int] = None,
+    limit: Optional[int] = None, domains: Optional[list[str]] = None,
 ) -> tuple[list[ImportedProspect], list[dict[str, Any]]]:
-    """Pull qualified prospects from the Research Agent's API and cache them
-    locally. Returns `(imported, excluded)` -- does not create a campaign.
+    """`import_prospects_detailed` without the list of companies blocked by the
+    Top-N selection. Returns `(imported, excluded)`."""
+    imported, excluded, _ = import_prospects_detailed(
+        conn, cfg, run_id, tiers=tiers, min_score=min_score, limit=limit, domains=domains)
+    return imported, excluded
 
-    `excluded` is every tier-matching (A/B by default) company that was left
-    out because contact discovery found no contact for it (see
-    ResearchClient.qualified_prospects) -- a company scoring Tier A/B on its
-    job-posting/firmographic signal alone is not enough to reach Outreach;
-    Hunter has to have actually found someone to email.
+
+def import_prospects_detailed(
+    conn: SupabaseConn, cfg: Config, run_id: str, *,
+    tiers: Optional[list[str]] = None, min_score: Optional[float] = None,
+    limit: Optional[int] = None, domains: Optional[list[str]] = None,
+) -> tuple[list[ImportedProspect], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Pull qualified prospects from the Research Agent's API and cache them
+    locally. Returns `(imported, excluded, blocked)` -- does not create a campaign.
+
+    Only companies in the Research run's recorded Top-N selection can be
+    imported, whether or not `domains` is passed: the selection is read from
+    Research (`ResearchClient.advancement`), never computed here, and a run
+    without one is refused with a ResearchClientError. `domains`, when given,
+    can only narrow it. They are imported with or without a contact email yet;
+    Outreach applies no cap or selection of its own. `blocked` lists the run's
+    tier-matching companies outside the selection (not read, not imported);
+    `excluded` is every selected company Research did not hand over (see
+    ResearchClient.qualified_prospects). A selected company without a contact
+    is handled by `create_campaign_from_prospects`.
     """
     tiers = tiers or cfg.qualified_tiers
     sel = cfg.selection
@@ -110,8 +127,9 @@ def import_prospects(
     try:
         details, excluded = client.qualified_prospects(
             run_id, tiers=tiers, min_score=min_score,
-            require_contact_email=require_email, limit=limit,
+            require_contact_email=require_email, limit=limit, domains=domains,
         )
+        blocked = list(getattr(client, "blocked_outside_top_n", []) or [])
     finally:
         client.close()
 
@@ -120,62 +138,93 @@ def import_prospects(
         p = _to_imported_prospect(detail, run_id)
         db.upsert_prospect(conn, p)
         imported.append(p)
-    return imported, excluded
+    return imported, excluded, blocked
 
 
 def create_campaign_from_prospects(
     conn: SupabaseConn, cfg: Config, *, name: Optional[str] = None,
     research_run_id: Optional[str] = None, limit: Optional[int] = None,
     tiers: Optional[list[str]] = None, campaign_id: Optional[str] = None,
+    domains: Optional[list[str]] = None,
 ) -> tuple[Campaign, list[dict[str, Any]]]:
     """Select the configured top-N contactable, already-cached prospects and
     create outreach_items for them. Returns `(campaign, excluded)`.
 
-    A cached prospect with no contact email is never selected into a
-    campaign, full stop -- Hunter having found nobody to email means there is
-    nothing this stage can do with that company yet, regardless of its tier
-    or score. `excluded` lists every tier-matching cached prospect left out
-    for exactly that reason, as `{"domain", "name", "tier"}`, so the caller
-    can report it plainly (e.g. "No contacts found for Acme Co, so it was not
-    added to prospects/campaign") instead of the company just silently not
-    appearing. `limit` is a send-budget ceiling on the contactable pool, never
-    a reason to pad it out with contact-less companies -- if only 2 of 3
-    qualifying prospects have a contact, the campaign gets exactly those 2,
-    even though `limit` allows more.
+    The Research run's Top-N selection decides who is prepared, not whether
+    Hunter has found an email yet: `domains`, when given, restricts the campaign
+    to exactly those cached prospects, and `limit` (a send-budget ceiling) is not
+    applied on top of that selection unless it is passed explicitly. A prospect
+    Research advanced (`p.advanced`) with a contact is selected as
+    always, unless Research flagged its research as weak (`needs_evidence_review`),
+    in which case its draft is held in `needs_review` for a person even though
+    it has a contact. One without a contact still gets an item, held in `needs_review`
+    with no `to_email`: the draft is ready for when a contact arrives, and the
+    item cannot be sent until then -- sending only touches `pending` items,
+    skips any without a contact, redraft promotes an item only once it has
+    one, and approval is refused for one without. Those items are not counted
+    against `limit`: it is a send-budget ceiling on the contactable pool.
+
+    Any other prospect keeps the old rule: a cached prospect with no contact email
+    is never selected into a campaign. `excluded` lists every such tier-matching
+    prospect, as `{"domain", "name", "tier"}`, so the caller can report it
+    plainly (e.g. "No contacts found for Acme Co, so it was not added to
+    prospects/campaign") instead of the company just silently not appearing. If
+    only 2 of 3 qualifying prospects have a contact, the campaign gets exactly
+    those 2, even though `limit` allows more.
 
     Ranking within the contactable pool is the *cached* score descending
     (Research's ranking is reused verbatim; this agent never re-scores).
     """
     sel = cfg.selection
+    limit_given = limit
     limit = limit if limit is not None else int(sel.get("limit", 25))
     tiers = tiers or cfg.qualified_tiers
 
     prospects = db.list_prospects(conn, run_id=research_run_id)
     prospects = [p for p in prospects if p.tier in tiers]
+    # A normal campaign, with or without a research run, takes only prospects
+    # Research advanced from a run's recorded Top-N selection (stamped at
+    # import). A company cached any other way -- before the selection existed, or
+    # outside it -- is never inferred to be authorized by its tier. (The synthetic
+    # test campaign is built by `create_test_campaign`, not through here.)
+    tier_matching = prospects
+    prospects = [p for p in prospects if p.advanced]
+    if domains is not None:
+        wanted = set(domains)
+        prospects = [p for p in prospects if p.research_domain in wanted]
+        if limit_given is None:
+            limit = max(len(wanted), 1)
 
-    contactable = [p for p in prospects if p.has_contact]
     # Already has a (non-failed) item in some campaign: never queue it twice.
-    already = db.domains_with_existing_items(conn, [p.research_domain for p in contactable])
-    contactable = [p for p in contactable if p.research_domain not in already]
+    already = db.domains_with_existing_items(conn, [p.research_domain for p in prospects])
+    contactable = [p for p in prospects if p.has_contact and p.research_domain not in already]
+    awaiting_contact = [
+        p for p in prospects
+        if not p.has_contact and p.advanced and p.research_domain not in already
+    ]
+    # Reported to the caller: tier-matching prospects with no contact that Research
+    # did not advance (they are not prepared; the caller says so plainly).
     excluded = [
         {"domain": p.research_domain, "name": p.name or p.research_domain, "tier": p.tier}
-        for p in prospects if not p.has_contact
+        for p in tier_matching
+        if not p.has_contact and not p.advanced and (domains is None or p.research_domain in set(domains))
     ]
 
     contactable.sort(key=lambda p: p.score or 0, reverse=True)
+    awaiting_contact.sort(key=lambda p: p.score or 0, reverse=True)
     top = contactable[:limit]
 
-    if not top:
-        # Nothing cached and contactable for this run/tier selection yet --
-        # the Dashboard should already keep Create Campaign disabled until
-        # contactable prospects exist (see Prospects.tsx), so reaching here
-        # means either a stale UI or a direct API call; either way, a
-        # zero-item campaign is never useful and would just have to be
-        # deleted and redone.
+    if not top and not awaiting_contact:
+        # Nothing cached for this run/tier selection yet -- the Dashboard
+        # should already keep Create Campaign disabled until prospects exist
+        # (see Prospects.tsx), so reaching here means either a stale UI or a
+        # direct API call; either way, a zero-item campaign is never useful
+        # and would just have to be deleted and redone.
         raise ValueError(
             f"no contactable cached prospects for research_run_id={research_run_id!r} tiers={tiers!r} -- "
             "every matching prospect is missing a contact email (see contacts.discover_run on the "
-            "Research Agent), or none have been imported yet"
+            "Research Agent), none have been imported yet, or none were advanced by a run's recorded "
+            "Top-N selection (a prospect cached before that selection existed must be re-imported)"
         )
 
     campaign = db.get_campaign(conn, campaign_id) if campaign_id else None
@@ -209,10 +258,10 @@ def create_campaign_from_prospects(
 
     combined_context = "\n\n".join(c for c in (learning_ctx, optimization_ctx) if c) or None
 
-    for p in top:
+    for p in [*top, *awaiting_contact]:
         draft = draft_message(cfg, p, learning_context=combined_context)
-        # has_contact is guaranteed True for everything in `top` now; the only
-        # remaining "not enough to trust a send" gate is personalization.
+        # Everything in `top` has a contact; the only "not enough to trust a
+        # send" gate left for them is personalization.
         # draft_message already tries an LLM against pain_summary/
         # recommended_angle first, then against whatever other research data
         # is on file (industry/description/open_reqs/score explanation) --
@@ -221,7 +270,12 @@ def create_campaign_from_prospects(
         # LLM call failed), not merely that the optional qualify step hasn't
         # run yet. Only that draft holds the item in Needs Review until a
         # person approves it or a later re-import/redraft earns it a real one.
-        stage = "pending" if draft.personalized_from != "template_only" else "needs_review"
+        # Sendable (`pending`) only with a recipient, a personalized draft and
+        # research Research stands behind. No contact, or weak/insufficient
+        # research (p.needs_evidence_review), always waits in needs_review for
+        # a person -- who alone can approve it.
+        stage = ("pending" if p.has_contact and not p.needs_evidence_review
+                 and draft.personalized_from != "template_only" else "needs_review")
         item = OutreachItem(
             item_id=str(uuid.uuid4()),
             campaign_id=campaign.campaign_id,
