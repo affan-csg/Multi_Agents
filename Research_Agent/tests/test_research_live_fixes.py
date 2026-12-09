@@ -60,6 +60,9 @@ def test_depth_fields_have_a_json_shape_in_the_prompt():
 
 
 def test_a_grounding_less_response_is_a_stage_finding_not_a_field(monkeypatch):
+    # Hermetic: the fake client needs a key to be reached, and CI has no .env.
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key-1")
+    monkeypatch.delenv("GEMINI_API_KEY_2", raising=False)
     payload = {
         "official_website": "https://acme.com",
         "official_website_source_url": ABOUT_URL,
