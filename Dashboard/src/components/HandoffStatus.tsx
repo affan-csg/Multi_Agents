@@ -13,12 +13,56 @@ const REASON_LABEL: Record<string, string> = {
   navigation_text_in_research: "Website menu text stored as facts",
   research_contradicted_by_source: "Source page disagrees",
   job_data_conflict: "Conflicting job data",
+  selection_unreadable: "Top-N selection could not be read",
 };
 
-/** Why a company is not ready for Outreach. Nothing is shown when it is. */
+/** Why a company is not ready for Outreach. A ready company shows nothing, except the
+ *  review notes of a Tier A/B company that advanced on its tier despite them. */
 export function HandoffStatus({ detail }: { detail: Pick<CompanyDetail, "handoff"> }) {
   const handoff = detail.handoff;
-  if (!handoff || handoff.ready || handoff.reasons.length === 0) return null;
+  if (!handoff) return null;
+  if (handoff.selection === "unreadable") {
+    // A database read error, not a verdict: the run may well have a recorded selection that
+    // includes this company. Never shown as "not selected" or as the readiness checks failing.
+    return (
+      <div className="card" style={{ marginBottom: 24 }}>
+        <h3 className="card-title">
+          <Icon name="send" size={16} />
+          Selection could not be read
+        </h3>
+        <p className="card-sub">
+          The run's recorded Top N could not be read from the database, so whether this company advances to Outreach is
+          unknown. This is not the same as the run having no selection. Its contacts are withheld until it can be read; reload to try again.
+        </p>
+      </div>
+    );
+  }
+  if (handoff.ready) {
+    const notes = handoff.advisories ?? [];
+    if (notes.length === 0) return null;
+    return (
+      <div className="card" style={{ marginBottom: 24 }}>
+        <h3 className="card-title">
+          <Icon name="send" size={16} />
+          Review notes
+        </h3>
+        <p className="card-sub">
+          This company is in the run's Top N, so it advances to Outreach. These checks found something a reviewer may want to read.
+          {handoff.review_required
+            ? " Its research is weak, so its drafts wait in Needs review until a person approves them."
+            : ""}
+        </p>
+        <ul>
+          {notes.map((note) => (
+            <li key={note.code}>
+              <strong>{REASON_LABEL[note.code] || note.code}</strong>: {note.detail}
+            </li>
+          ))}
+        </ul>
+      </div>
+    );
+  }
+  if (handoff.reasons.length === 0) return null;
   return (
     <div className="card" style={{ marginBottom: 24 }}>
       <h3 className="card-title">
@@ -45,6 +89,9 @@ export function withheldContactsMessage(detail: Pick<CompanyDetail, "handoff_blo
   if (!blocked) return null;
   const count = blocked.contacts_withheld;
   const held = `${count} stored contact${count === 1 ? " is" : "s are"} withheld from Outreach`;
+  if (blocked.reason === "selection_unreadable") {
+    return `${held} for now: the run's recorded Top-N selection could not be read. Reload to try again.`;
+  }
   if (blocked.reason === "score_lineage_missing") {
     return `${held}: this company's score has no recorded input snapshot. Finding contacts again will not help; `
       + "a rescore that records the snapshot will.";

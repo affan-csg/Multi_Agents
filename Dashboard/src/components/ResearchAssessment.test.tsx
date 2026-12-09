@@ -91,9 +91,42 @@ describe("ResearchAssessmentPanel", () => {
 
     expect(html).toContain("Partially researched");
     expect(html).toContain("Verified and recorded");
-    expect(html).toContain("Not available");
+    expect(html).toContain("Not found");
     expect(html).not.toContain("Failed during research processing");
     expect(html).not.toContain("incomplete result");
+  });
+
+  it("shows a found-but-unverified value, a page-verified one and a provider failure apart", () => {
+    const html = renderToStaticMarkup(
+      <ResearchAssessmentPanel
+        assessment={null}
+        outcomes={{
+          headquarters: {
+            status: "found_but_rejected",
+            reason: "provider grounding support was unavailable, so the claim could not be verified",
+            reason_code: "grounding_unavailable",
+            candidate: {
+              value: { city: "Atlanta", state: "GA" },
+              reason_code: "grounding_unavailable",
+              source_url: "https://www.example.com/contact",
+            },
+          },
+          services: { status: "accepted_and_mapped", verification: "page_verified" },
+          leadership: { status: "accepted_and_mapped", verification: "official_site_fetch" },
+          revenue: { status: "not_returned" },
+          funding: { status: "searched_but_not_found" },
+        }}
+      />,
+    );
+
+    expect(html).toContain("Found, not yet verified");
+    expect(html).toContain("Found: Atlanta, GA");
+    expect(html).toContain("Not used in scoring or hand-off");
+    expect(html).toContain("https://www.example.com/contact");
+    expect(html).toContain("Verified on the source page");
+    expect(html).toContain("Verified on the company&#x27;s own site");
+    expect(html).toContain("Provider failure");
+    expect(html).toContain("Not found");
   });
 
   it("keeps a quota failure visible and separate from readiness", () => {

@@ -42,7 +42,7 @@ const columns = [
         <div className="cell-company">
           <Avatar name={row.name || row.domain} size="sm" />
           <div>
-            <div className="cell-company-name">{row.name || row.domain}{row.existing_match && <span className="run-badge" style={{ marginLeft: 8 }} title={`Already exists${row.matched_from_run ? ` (from ${row.matched_from_run})` : ""} — not added again`}>Already exists</span>}</div>
+            <div className="cell-company-name">{row.name || row.domain}{row.existing_match && <span className="run-badge cell-company-badge" title={`Already exists${row.matched_from_run ? ` (from ${row.matched_from_run})` : ""} — not added again`}>Already exists</span>}</div>
             <div className="cell-company-domain">{row.domain}</div>
           </div>
         </div>
@@ -172,6 +172,16 @@ export function Companies({
     meta: { savedDomains, onToggleSave } satisfies TableMeta,
   });
 
+  const assessmentFiltersActive = JSON.stringify(assessmentFilters) !== JSON.stringify(EMPTY_ASSESSMENT_FILTERS);
+  const activeFilterCount =
+    [filter.tier, filter.state, filter.industry].filter(Boolean).length
+    + (filter.min_score !== undefined && filter.min_score !== null ? 1 : 0)
+    + (assessmentFiltersActive ? 1 : 0);
+  const clearFilters = () => {
+    onFilterChange({ ...filter, tier: undefined, min_score: undefined, state: undefined, industry: undefined });
+    setAssessmentFilters(EMPTY_ASSESSMENT_FILTERS);
+  };
+
   const stats = useMemo(() => {
     const hiring = rows.filter((r) => {
       const n = metric(r, "req_count");
@@ -212,9 +222,15 @@ export function Companies({
               </button>
             )}
           </div>
-          <button type="button" onClick={() => setShowFilters((v) => !v)}>
+          <button
+            type="button"
+            className={activeFilterCount > 0 ? "filters-toggle filters-toggle--active" : "filters-toggle"}
+            aria-expanded={showFilters}
+            onClick={() => setShowFilters((v) => !v)}
+          >
             <Icon name="filter" size={15} />
             Filters
+            {activeFilterCount > 0 && <span className="filters-toggle-count" aria-label={`${activeFilterCount} active`}>{activeFilterCount}</span>}
           </button>
         </div>
       </div>
@@ -227,7 +243,7 @@ export function Companies({
       </div>
 
       {showFilters && (
-        <div className="card" style={{ marginBottom: 20 }}>
+        <div className="card filters-card">
           <div className="field-row">
             <div className="field-group">
               <label>Tier</label>
@@ -275,6 +291,21 @@ export function Companies({
         </div>
       )}
 
+      {hasRun && !loading && (
+        <div className="results-bar" role="status">
+          <span>
+            Showing <strong>{filteredRows.length.toLocaleString()}</strong>
+            {filteredRows.length !== rows.length && <> of <strong>{rows.length.toLocaleString()}</strong></>} companies
+          </span>
+          {activeFilterCount > 0 && (
+            <button type="button" className="ghost results-bar-clear" onClick={clearFilters}>
+              <Icon name="close" size={12} />
+              Clear filters
+            </button>
+          )}
+        </div>
+      )}
+
       <div className="table-card">
         {!hasRun ? (
           <EmptyState icon="play" message="No completed run yet — start a research run to see companies." />
@@ -289,7 +320,11 @@ export function Companies({
                     {hg.headers.map((header) => {
                       const sorted = header.column.getIsSorted();
                       return (
-                        <th key={header.id} onClick={header.column.getToggleSortingHandler()}>
+                        <th
+                          key={header.id}
+                          onClick={header.column.getToggleSortingHandler()}
+                          aria-sort={sorted === "asc" ? "ascending" : sorted === "desc" ? "descending" : undefined}
+                        >
                           <span className="th-inner">
                             {flexRender(header.column.columnDef.header, header.getContext())}
                             <span className={`sort-caret${sorted ? " sort-caret--active" : ""}`}>
@@ -311,6 +346,10 @@ export function Companies({
                       key={row.id}
                       onClick={() => onSelect(row.original.domain)}
                       className={row.original.domain === selectedDomain ? "row--selected" : ""}
+                      tabIndex={0}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && e.target === e.currentTarget) onSelect(row.original.domain);
+                      }}
                     >
                       {row.getVisibleCells().map((cell) => (
                         <td key={cell.id}>{flexRender(cell.column.columnDef.cell, cell.getContext())}</td>
@@ -325,7 +364,7 @@ export function Companies({
       </div>
 
       {!hasRun && (
-        <div style={{ marginTop: 18 }}>
+        <div className="empty-actions">
           <button type="button" className="primary" onClick={onNewRun}>
             <Icon name="plus" size={15} />
             New research run

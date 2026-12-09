@@ -184,7 +184,15 @@ export function describeDiscoverResult(
   const held = Object.keys((run.held_for_review as Record<string, unknown> | undefined) ?? {});
   if (held.length) {
     const named = held.slice(0, 5).join(", ") + (held.length > 5 ? ", …" : "");
-    parts.push(`${held.length} held for review before qualification: ${named} (reasons on each company page)`);
+    parts.push(`${held.length} left out of qualification: ${named} (reasons on each company page)`);
+  }
+  const noted = Object.keys((run.advanced_with_notes as Record<string, unknown> | undefined) ?? {});
+  if (noted.length) {
+    parts.push(`${noted.length} selected company${noted.length === 1 ? "" : "ies"} advanced with review notes (details on each company page)`);
+  }
+  const beyond = (run.not_advanced_beyond_cap as unknown[] | undefined) ?? [];
+  if (beyond.length) {
+    parts.push(`${beyond.length} Tier A/B beyond the Top N not advanced (kept in the results)`);
   }
   if (run.lineage_missing) {
     parts.push(`${run.lineage_missing} score(s) saved without a recorded input snapshot; not qualified or handed off`);

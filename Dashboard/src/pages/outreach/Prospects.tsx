@@ -242,12 +242,20 @@ export function Prospects() {
           if (snap.status === "error") {
             setError(snap.error || "Import failed for an unknown reason.");
           } else {
-            const result = snap.result as { imported?: number; excluded_no_contact?: ExcludedProspect[] } | null;
+            const result = snap.result as {
+              imported?: number; excluded_no_contact?: ExcludedProspect[]; blocked_outside_top_n?: { domain: string }[];
+            } | null;
             const imported = result?.imported ?? 0;
             const excluded = result?.excluded_no_contact ?? [];
-            const excludedNote = excluded.length
-              ? " " + excluded.map((e) => `No contacts found for ${e.name}, so it was not added to prospects.`).join(" ")
+            const blocked = result?.blocked_outside_top_n ?? [];
+            const blockedNote = blocked.length
+              ? ` ${blocked.length} company${blocked.length === 1 ? "" : "ies"} outside this run's Top-N selection ` +
+                `${blocked.length === 1 ? "was" : "were"} not imported (${blocked.slice(0, 5).map((b) => b.domain).join(", ")}` +
+                `${blocked.length > 5 ? ", …" : ""}).`
               : "";
+            const excludedNote = blockedNote + (excluded.length
+              ? " " + excluded.map((e) => `No contacts found for ${e.name}, so it was not added to prospects.`).join(" ")
+              : "");
             if (imported === 0) {
               setImportResult({
                 tone: "warning",
@@ -258,7 +266,7 @@ export function Prospects() {
               });
             } else {
               setImportResult({
-                tone: excluded.length ? "warning" : "success",
+                tone: excluded.length || blocked.length ? "warning" : "success",
                 message: `Imported ${imported} prospect${imported === 1 ? "" : "s"} from "${runLabel}".` + excludedNote,
               });
             }

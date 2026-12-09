@@ -11,6 +11,21 @@ import {
   formatAssessmentValue,
 } from "./assessmentFilterLogic";
 import { presentedEnrichmentStatus } from "../discoverResult";
+import { describeGap } from "../pages/research/fieldGaps";
+
+/** A readable name for an evidence source. A machine label such as
+ *  "gemini_grounded_search" says nothing to a reader, so the page's host is shown instead. */
+function sourceLabel(evidence: CompanyEvidence): string {
+  const name = evidence.source_name || "";
+  if (/^[a-z0-9]+(_[a-z0-9]+)+$/.test(name)) {
+    try {
+      return new URL(evidence.source_url ?? "").hostname.replace(/^www\./, "");
+    } catch {
+      return formatAssessmentValue(name);
+    }
+  }
+  return name || evidence.source_url || "";
+}
 
 function EvidenceReferences({ ids, evidenceById }: { ids: string[]; evidenceById: Map<string, CompanyEvidence> }) {
   if (ids.length === 0) return <p className="assessment-muted">No linked evidence recorded.</p>;
@@ -19,7 +34,7 @@ function EvidenceReferences({ ids, evidenceById }: { ids: string[]; evidenceById
       {ids.map((id) => {
         const evidence = evidenceById.get(id);
         return <li key={id}>{evidence ? <>
-          {evidence.source_url ? <a href={evidence.source_url} target="_blank" rel="noreferrer">{evidence.source_name || evidence.source_url}</a> : evidence.source_name || "Source unavailable"}
+          {evidence.source_url ? <a href={evidence.source_url} target="_blank" rel="noreferrer" title={evidence.source_url}>{sourceLabel(evidence)}</a> : evidence.source_name || "Source unavailable"}
           {` · ${formatAssessmentValue(evidence.evidence_status)} · ${formatAssessmentValue(evidence.confidence)} confidence · ${evidenceDate(evidence.retrieved_at)}`}
         </> : `Evidence ${id} is not available in this assessment.`}</li>;
       })}
@@ -48,7 +63,6 @@ const CRITERIA: Array<[string, string]> = [
   ["company_size", "Company size supported by evidence"],
   ["role_links", "At least three current role links recorded"],
   ["csg_relevant_opening", "Relevant current opening recorded"],
-  ["decision_maker", "Named decision-maker with dated evidence"],
   ["hiring_model", "Hiring-model assessment supported or explicitly unavailable"],
   ["service_fit", "Service fit supported by evidence"],
 ];
@@ -74,11 +88,26 @@ const FIELD_STATUS_LABEL: Record<string, string> = {
   accepted_and_mapped: "Verified and recorded",
   carried_forward: "Previously stored (not re-verified in this run)",
   discovery_hint_unverified: "Discovery hint — unverified",
-  searched_but_not_found: "Not available",
+  searched_but_not_found: "Not found — searched, no supported value",
   not_searched: "Not researched",
-  not_returned: "Not returned by provider",
+  not_returned: "Provider failure — no answer received",
   found_but_rejected: "Needs review",
 };
+
+type FieldOutcome = ResearchOutcomes[string];
+
+/** One label that says how this field's value was established, or why it has none. */
+function fieldStatusLabel(outcome: FieldOutcome | undefined): string {
+  if (!outcome?.status) return "Not recorded";
+  if (outcome.status === "accepted_and_mapped") {
+    if (outcome.verification === "page_verified") return "Verified on the source page";
+    if (outcome.verification === "official_site_fetch") return "Verified on the company's own site";
+    // Kept on the model's word with a source URL; never presented as verified.
+    if (outcome.verification === "model_reported") return "Reported by the model — not verified";
+  }
+  if (outcome.status === "found_but_rejected") return describeGap(outcome).label;
+  return FIELD_STATUS_LABEL[outcome.status] || formatAssessmentValue(outcome.status);
+}
 
 const ENRICHMENT_STATUS_LABEL: Record<string, string> = {
   complete: "Completed",
@@ -106,8 +135,15 @@ const STAGE_LABEL: Record<string, string> = {
   identity: "Identity",
   financials: "Financials",
   profile: "Profile",
+  market: "Market",
   gap_fill: "Gap fill",
 };
+
+function providerFailures(outcomes?: ResearchOutcomes): number {
+  return Object.entries(outcomes ?? {}).filter(
+    ([field, outcome]) => !field.startsWith("_") && outcome?.status === "not_returned",
+  ).length;
+}
 
 /** One row per firmographic stage, from the per-stage metrics when present and
  *  from the summary's stage list for records written before those existed. */
@@ -219,7 +255,7 @@ export function FieldResearchOutcomes({
     <div className="assessment-block">
       <h4>Field research outcomes</h4>
       {outcomes?._grounding && <p className="assessment-muted">
-        Grounding: {outcomes._grounding.available ? "provider support segments available" : "unavailable — claims were rejected"}
+        Grounding: {outcomes._grounding.available ? "provider support segments available" : "unavailable in the last reply — values that came with a source URL were kept as model-reported (not verified)"}
         {outcomes._grounding.reason ? ` (${outcomes._grounding.reason})` : ""}
         {typeof outcomes._grounding.grounding_chunk_count === "number"
           ? ` · ${outcomes._grounding.grounding_chunk_count} source chunks · ${String(outcomes._grounding.grounding_support_segment_count ?? 0)} support segments`
@@ -230,7 +266,7 @@ export function FieldResearchOutcomes({
         {overallReason ? ` (${OPERATIONAL_REASON_LABEL[overallReason] || "enrichment did not finish"})` : ""}
       </p>}
       {outcomes?._summary?.counts && <p className="assessment-muted">
-        {`Verified in this run: ${outcomes._summary.counts.verified ?? 0} · Carried forward: ${outcomes._summary.counts.carried_forward ?? 0} · Discovery hints (unverified): ${outcomes._summary.counts.discovery_hints ?? 0} · Not publicly available: ${outcomes._summary.counts.searched_but_not_found ?? 0} · Needs review: ${outcomes._summary.counts.found_but_rejected ?? 0}`}
+        {`Verified in this run: ${outcomes._summary.counts.verified ?? 0} · Carried forward: ${outcomes._summary.counts.carried_forward ?? 0} · ${outcomes._summary.counts.model_reported ? `Model-reported (not verified): ${outcomes._summary.counts.model_reported} · ` : ""}Discovery hints (unverified): ${outcomes._summary.counts.discovery_hints ?? 0} · Searched, nothing found: ${outcomes._summary.counts.searched_but_not_found ?? 0} · Found, not accepted: ${outcomes._summary.counts.found_but_rejected ?? 0}${providerFailures(outcomes) ? ` · Provider failures: ${providerFailures(outcomes)}` : ""}`}
       </p>}
       {stageRows.length > 0 && (
         <div className="assessment-block">
@@ -256,7 +292,15 @@ export function FieldResearchOutcomes({
           if (!outcome && evidence.length === 0) return null;
           return <li key={field}>
             <span>{label}</span>
-            <strong>{outcome?.status ? FIELD_STATUS_LABEL[outcome.status] || formatAssessmentValue(outcome.status) : "Not recorded"}</strong>
+            <strong>{fieldStatusLabel(outcome)}</strong>
+            {describeGap(outcome).text && (
+              <small className="chip-candidate" data-testid="outcome-candidate">
+                Found: {describeGap(outcome).text}. Not used in scoring or hand-off.
+                {outcome?.candidate?.source_url
+                  ? <> · <a href={outcome.candidate.source_url} target="_blank" rel="noreferrer">Cited source</a></>
+                  : null}
+              </small>
+            )}
             {outcome?.reason && <small>{outcome.reason}</small>}
             {evidence.map((item, index) => {
               const claim = item.claim

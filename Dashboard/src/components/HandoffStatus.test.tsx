@@ -15,9 +15,50 @@ describe("HandoffStatus", () => {
     expect(html).toContain("Not scored in this run");
   });
 
+  it("says a selection that could not be read is unknown, not 'Not ready' and not 'no selection'", () => {
+    const html = renderToStaticMarkup(<HandoffStatus detail={{ handoff: {
+      ready: false, selection: "unreadable", selection_error: "could not read the recorded selection of run r1",
+      reasons: [{ code: "selection_unreadable", detail: "the run's recorded Top-N selection could not be read" }],
+    } }} />);
+    expect(html).toContain("Selection could not be read");
+    expect(html).toContain("not the same as the run having no selection");
+    expect(html).not.toContain("Not ready for Outreach");
+    expect(html).not.toContain("Held for review");
+    // a run that genuinely has none keeps the ordinary readiness reasons
+    const none = renderToStaticMarkup(<HandoffStatus detail={{ handoff: { ready: false, selection: "none", reasons: [
+      { code: "no_contact_email", detail: "no contact with an email address" }] } }} />);
+    expect(none).toContain("Not ready for Outreach");
+    expect(none).not.toContain("could not be read");
+    expect(withheldContactsMessage({ handoff_blocked: { reason: "selection_unreadable", contacts_withheld: 2 } }))
+      .toContain("could not be read");
+  });
+
   it("shows nothing for a ready company or an older response", () => {
     expect(renderToStaticMarkup(<HandoffStatus detail={{ handoff: { ready: true, reasons: [] } }} />)).toBe("");
     expect(renderToStaticMarkup(<HandoffStatus detail={{}} />)).toBe("");
+  });
+
+  it("never says Not ready for a Tier A/B company that advances; its checks show as review notes", () => {
+    const html = renderToStaticMarkup(<HandoffStatus detail={{ handoff: { ready: true, reasons: [], advisories: [
+      { code: "no_contact_email", detail: "no contact with an email address" },
+      { code: "research_evidence_weak", detail: "only 33% of verified facts rest on authoritative sources" },
+    ] } }} />);
+    expect(html).not.toContain("Not ready for Outreach");
+    expect(html).not.toContain("Held for review");
+    expect(html).toContain("Review notes");
+    expect(html).toContain("Evidence too weak");
+    expect(html).toContain("No contact email");
+  });
+
+  it("says a weak-research company's drafts wait for approval", () => {
+    const html = renderToStaticMarkup(<HandoffStatus detail={{ handoff: { ready: true, reasons: [], review_required: true, advisories: [
+      { code: "research_evidence_weak", detail: "weak" },
+    ] } }} />);
+    expect(html).toContain("wait in Needs review until a person approves them");
+    const noted = renderToStaticMarkup(<HandoffStatus detail={{ handoff: { ready: true, reasons: [], advisories: [
+      { code: "no_contact_email", detail: "none" },
+    ] } }} />);
+    expect(noted).not.toContain("Needs review");
   });
 
   it("explains withheld contacts instead of reporting none", () => {
@@ -43,12 +84,27 @@ describe("HandoffStatus", () => {
     expect(html).not.toContain("mailto:");
   });
 
+  it("reports Tier A/B companies that advanced with review notes", () => {
+    const result = describeDiscoverResult({
+      discovered: 2, scored: 2,
+      advanced_with_notes: { "acme.example": [{ code: "research_evidence_weak", detail: "weak" }] },
+    });
+    expect(result.message).toContain("1 selected company advanced with review notes");
+  });
+
+  it("reports Tier A/B companies left beyond the Top N", () => {
+    const result = describeDiscoverResult({
+      discovered: 8, scored: 8, advanced_domains: ["a.example"], not_advanced_beyond_cap: ["b.example", "c.example"],
+    });
+    expect(result.message).toContain("2 Tier A/B beyond the Top N not advanced");
+  });
+
   it("reports held and unrecorded companies in the run summary", () => {
     const result = describeDiscoverResult({
       discovered: 2, scored: 2, lineage_missing: 1,
       held_for_review: { "acme.example": [{ code: "research_evidence_weak", detail: "weak" }] },
     });
-    expect(result.message).toContain("1 held for review before qualification: acme.example");
+    expect(result.message).toContain("1 left out of qualification: acme.example");
     expect(result.message).toContain("1 score(s) saved without a recorded input snapshot");
   });
 });

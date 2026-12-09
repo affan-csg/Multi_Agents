@@ -82,8 +82,14 @@ export interface RunResult {
   contacts?: { found: number; skipped: number; errors: number; contacts_saved: number; error_details: Record<string, string> } | { error: string } | null;
   auto_qualify_top_n?: number;
   auto_qualify_skipped_tier?: number;
-  /** Tier A/B companies not auto-qualified, with the reasons. */
+  /** Tier A/B companies left out of auto-qualification (a missing stored record), with the reasons. */
   held_for_review?: Record<string, HandoffReason[]>;
+  /** Top-N companies that advanced although a readiness check found something. Informational. */
+  advanced_with_notes?: Record<string, HandoffReason[]>;
+  /** The run's Top-N selection, in rank order: the only companies qualified, looked up and handed to Outreach. */
+  advanced_domains?: string[] | null;
+  /** Tier A/B companies ranked below the cap: kept in the results, not advanced. */
+  not_advanced_beyond_cap?: string[];
   /** Scores saved without a recorded input snapshot. */
   lineage_missing?: number;
   qualification_failure_count?: number;
@@ -324,7 +330,32 @@ export interface HiringSignals {
   note: string;
 }
 
+/** A value the provider found that did not pass validation. Shown beside the verified facts, never as one. */
+export interface ResearchCandidate {
+  value: unknown;
+  display?: string | null;
+  source_url?: string | null;
+  excerpt?: string | null;
+  reason?: string | null;
+  reason_code: string;
+  /** What reading the cited page found: confirmed, not_stated, unavailable, ... */
+  page_check?: string | null;
+  page_check_reason?: string | null;
+  checked_at?: string | null;
+  /** A second, independent search for a stage whose first answer could not be tied to a source. */
+  reground?: {
+    result?: string | null;
+    answers: { display?: string | null; source_url?: string | null; excerpt?: string | null }[];
+  };
+}
+
+export type DossierEvidencePath = "grounded" | "page_verified" | "official_site";
+
 export interface ResearchDossierEntry {
+  candidate?: ResearchCandidate;
+  /** Accepted from an independent second search after the first answer could not be grounded. */
+  regrounded?: boolean;
+  evidence_path?: DossierEvidencePath | null;
   grade?: "supported" | "corroborated" | "partial" | "weak" | "historical" | "contradicted";
   grade_label?: string;
   attribution?: "corroborated" | "independently_reported" | "company_reported" | "none";
@@ -363,6 +394,13 @@ export interface ResearchDossierSection {
   coverage?: {
     considered: number; verified: number; carried: number; rejected: number;
     unavailable: number; not_applicable: number; conflicting: number;
+    /** Of `verified`, the ones established by reading the cited page. */
+    page_verified?: number;
+    /** Accepted on the model's word with a source URL. Never counted in `verified`. */
+    model_reported?: number;
+    /** Found, not yet verified. */
+    candidate?: number;
+    provider_failed?: number;
   };
 }
 
@@ -415,6 +453,16 @@ export interface ResearchDossierSummary {
   limitations?: string[];
 }
 
+/** A value the provider returned that did not pass validation, kept for a reviewer. */
+export interface OutcomeCandidate {
+  value?: unknown;
+  source_url?: string | null;
+  excerpt?: string | null;
+  reason?: string | null;
+  reason_code?: string;
+  verification?: { result?: string; reason?: string } | null;
+}
+
 export interface CompanyDetail {
   company: {
     domain: string;
@@ -434,6 +482,13 @@ export interface CompanyDetail {
       criterion?: string;
       checked_at?: string;
       reason?: string;
+      reason_code?: string;
+      /** Set on depth fields and fields read from a page. */
+      value?: unknown;
+      /** grounded (absent), page_verified, official_site_fetch, or model_reported
+       *  (kept on the model's word with a source URL; never shown as verified). */
+      verification?: string;
+      candidate?: OutcomeCandidate;
       note?: string;
       discovery_hint?: string;
       verified_fields?: Record<string, string>;
@@ -441,6 +496,7 @@ export interface CompanyDetail {
       hint_fields?: Record<string, string>;
       counts?: {
         verified?: number;
+        model_reported?: number;
         carried_forward?: number;
         discovery_hints?: number;
         searched_but_not_found?: number;
@@ -543,8 +599,15 @@ export interface CompanyDetail {
   }>;
   outreach_ready?: boolean;
   has_linkedin_contact?: boolean;
-  /** Why the company is or is not ready for Outreach in this run. */
-  handoff?: { ready: boolean; reasons: HandoffReason[] };
+  /** Why the company is or is not ready for Outreach in this run. A Tier A/B company is always ready;
+   *  what the readiness checks found for it is in `advisories`, as notes, never as a block. */
+  handoff?: {
+    ready: boolean; reasons: HandoffReason[]; advisories?: HandoffReason[]; review_required?: boolean; advanced?: boolean;
+    /** Whether the run's recorded Top-N selection is known: "recorded"; "none" (the run never recorded one);
+     *  or "unreadable" (the database could not be read -- retry; this is not "none"). */
+    selection?: "recorded" | "none" | "unreadable";
+    selection_error?: string;
+  };
   /** Present when stored contacts are withheld from the response. */
   handoff_blocked?: { reason: string; reasons?: string[]; contacts_withheld: number };
   research_assessment?: CompanyResearchAssessment | null;
