@@ -36,7 +36,7 @@ from datetime import datetime, timezone
 from typing import Any, Optional
 
 from . import claim_matching as cm
-from . import freshness, page_confirmation, reground, research_fields
+from . import claim_quality, freshness, page_confirmation, reground, research_fields, titles
 from .aliases import stored_aliases
 from .diagnostics import log_event
 from .discovery import research
@@ -50,6 +50,7 @@ MODEL_REPORTED = "model_reported"
 # (RESEARCH_REGROUND) or left for review.
 MODEL_REPORTED_ENABLED = os.environ.get("RESEARCH_MODEL_REPORTED", "true").lower() not in {"0", "false", "no"}
 REGISTRY = "_candidates"
+_HINT = "discovery_hint_unverified"
 
 MAX_PAGES = 14
 TIME_BUDGET_SECONDS = 45.0
@@ -87,6 +88,9 @@ def _now() -> str:
 
 def _clip(value: Any) -> Any:
     if isinstance(value, str):
+        # A link is never cut: shortened, it opens nothing.
+        if value.startswith(("http://", "https://")) and " " not in value:
+            return value
         return value[:_MAX_VALUE_CHARS]
     if isinstance(value, list):
         return [_clip(v) for v in value[:_MAX_LIST_ITEMS]]
@@ -153,7 +157,18 @@ def _candidate_for(field: str, data: dict[str, Any], redirects: dict[str, str]) 
     source_key = f"{key}_source_url"
     url = data.get(source_key) or (data.get("employee_range_source_url") if key == "employee_count" else None)
     excerpt = data.get(f"{key}_excerpt")
-    candidate.update(value=_clip(value), source_url=_resolve(url, redirects),
+    source_url = _resolve(url, redirects)
+    if isinstance(value, list) and field in claim_quality.DESCRIBES_THE_BUSINESS:
+        kept = claim_quality.usable_items(field, value, source_url or "")
+        value = kept or value
+        unusable = not kept
+    else:
+        unusable = bool(claim_quality.offering_problem(field, str(value), source_url or ""))
+    if field in ("funding", "total_funding"):
+        unusable = unusable or bool(claim_quality.acquisition_not_funding(str(value)))
+    if unusable:
+        candidate["shape_valid"] = False       # contract wording or a purchase: not a value of this field
+    candidate.update(value=_clip(value), source_url=source_url,
                      excerpt=_clip(excerpt) if isinstance(excerpt, str) else None)
     return candidate
 
@@ -234,6 +249,9 @@ def accept_model_reported(
         if isinstance(pool.get(field), dict) and pool[field].get("verification") is None
         and pool[field].get("shape_valid", True) and pool[field].get("reason_code") in RECOVERABLE_CODES
         and _has_source(pool[field])
+        # Promoting would replace the discovery value that scoring reads, on the
+        # model's word alone: the answer stays a candidate, which is displayed.
+        and (company.research_outcomes.get(field) or {}).get("status") != _HINT
     }
     if not promote:
         return []
@@ -279,6 +297,260 @@ def accept_model_reported(
     return accepted
 
 
+def accept_unsupported_people(
+    company: Any, data: Optional[dict[str, Any]], fields: Any, redirects: Optional[dict[str, str]] = None,
+) -> list[str]:
+    """Judge each leader grounding did not cover on their own; return the names held.
+
+    When grounding states some people of a list and not others, the field is
+    accepted for the ones it states and the rest used to vanish without a trace.
+    Each of the rest that cites a page passes the same judgement rules as
+    ``accept_model_reported`` and is held on the field as
+    ``unconfirmed_people``: kept with its source, not shown as a leader. These
+    names are often people who have left, so only the company's own current
+    page listing them makes them one (``drop_confirmed_unconfirmed``).
+    """
+    if not isinstance(data, dict) or not MODEL_REPORTED_ENABLED or "leadership" not in fields:
+        return []
+    outcome = company.research_outcomes.get("leadership")
+    if not isinstance(outcome, dict) or outcome.get("status") != "accepted_and_mapped":
+        return []   # a field rejected as a whole is accept_model_reported's job
+    redirects = redirects or {}
+    held = _leader_names(company)
+    held |= {_claim_name(item.get("claim")) for item in outcome.get("unconfirmed_people") or []}
+    missing = []
+    for person in research._normalize_leadership(data.get("leadership")):
+        page = _resolve(person.get("source_url"), redirects)
+        if person["name"].casefold() in held or not _is_url(page) or research._is_grounding_redirect(page):
+            continue
+        missing.append(person)
+        held.add(person["name"].casefold())
+    if not missing:
+        return []
+    before = dict(outcome)
+    keys_before = {item.get("evidence_key") for item in company.research_evidence if isinstance(item, dict)}
+    research._apply_firmographics(
+        company, {"leadership": missing}, source=MODEL_REPORTED,
+        allowed_source_urls={p["source_url"] for p in missing},
+        searched_fields={"leadership"}, grounding_redirects=redirects, grounding_available=True,
+    )
+    added = [
+        item for item in company.research_evidence
+        if isinstance(item, dict) and item.get("field") == "leadership"
+        and item.get("evidence_key") not in keys_before
+    ]
+    for item in added:
+        item["confidence"] = "low"
+        item["model_reported"] = True
+        company.research_evidence.remove(item)
+    names = [str(item["claim"].get("name")) for item in added]
+    company.research_outcomes["leadership"] = {
+        **before,
+        **({"unconfirmed_people": [*(before.get("unconfirmed_people") or []), *added]} if added else {}),
+    }
+    grounding = company.research_outcomes.get("_grounding")
+    if names and isinstance(grounding, dict) and isinstance(grounding.get("rejected_fields"), dict):
+        grounding["rejected_fields"].pop("leadership", None)
+    return names
+
+
+def _claim_name(claim: Any) -> str:
+    if isinstance(claim, dict) and isinstance(claim.get("leadership"), dict):
+        claim = claim["leadership"]
+    return " ".join(str((claim or {}).get("name") or "").split()).casefold() if isinstance(claim, dict) else ""
+
+
+def _leader_names(company: Any) -> set[str]:
+    return {
+        _claim_name(item.get("claim")) for item in company.research_evidence
+        if isinstance(item, dict) and item.get("field") == "leadership"
+    } - {""}
+
+
+def drop_confirmed_unconfirmed(company: Any) -> None:
+    """A held-back name the company's page now lists is settled by that page."""
+    outcome = company.research_outcomes.get("leadership")
+    if not isinstance(outcome, dict) or not outcome.get("unconfirmed_people"):
+        return
+    shown = _leader_names(company)
+    waiting = [i for i in outcome["unconfirmed_people"] if _claim_name(i.get("claim")) not in shown]
+    confirmed = [str((i.get("claim") or {}).get("name")) for i in outcome["unconfirmed_people"]
+                 if _claim_name(i.get("claim")) in shown]
+    if confirmed:
+        outcome["confirmed_by_site"] = sorted({*(outcome.get("confirmed_by_site") or []), *confirmed})
+    if waiting:
+        outcome["unconfirmed_people"] = waiting
+    else:
+        outcome.pop("unconfirmed_people")
+
+
+# Reading the page a held-back name cites costs no model request, so it is on by
+# default. RESEARCH_CONFIRM_PEOPLE=false leaves such names held.
+CONFIRM_PEOPLE = os.environ.get("RESEARCH_CONFIRM_PEOPLE", "true").lower() not in {"0", "false", "no"}
+MAX_PEOPLE_PAGES = 10
+_SECOND_LEVEL = frozenset({"co", "com", "org", "net", "ac", "gov", "edu"})
+
+
+def _publisher(url: Any) -> str:
+    """The registrable domain of a link: two pages of one site are one source."""
+    host = research._url_host(url) if isinstance(url, str) else None
+    labels = (host or "").split(".")
+    if len(labels) > 2 and labels[-2] in _SECOND_LEVEL and len(labels[-1]) == 2:
+        return ".".join(labels[-3:])
+    return ".".join(labels[-2:])
+
+
+def _other_publishers(company: Any, item: dict[str, Any], waiting: list[dict[str, Any]]) -> list[str]:
+    """Links from other publishers that name this person in this office.
+
+    Two publishers corroborate a name only when one of them is authoritative for
+    it: the company itself, a regulator or a press-release wire.
+    """
+    from . import recency
+
+    claim = recency._claim_of(item)
+    person, offices = titles.person_key(claim.get("name")), set(recency.offices_of(claim.get("title")))
+    title = set(titles.parts(claim.get("title")))
+
+    def same_office(other: Any) -> bool:
+        return bool(offices & set(recency.offices_of(other))) or bool(title & set(titles.parts(other)))
+
+    links = [c.get("source_url") for c in recency.changes(company)
+             if c.get("type") == "executive" and titles.person_key(c.get("person")) == person
+             and same_office(c.get("role"))]
+    for other in waiting:
+        found = recency._claim_of(other)
+        if other is not item and titles.person_key(found.get("name")) == person and same_office(found.get("title")):
+            links.append(other.get("source_url"))
+    own = item.get("source_url")
+    others = [u for u in dict.fromkeys(links) if _is_url(u) and _publisher(u) != _publisher(own)]
+    aliases = set(stored_aliases(company))
+    authoritative = any(
+        research._source_quality_tier(u, company.domain, aliases) <= research.SOURCE_TIER_FIRST_PARTY
+        for u in [own, *others] if _is_url(u))
+    return others if others and authoritative else []
+
+
+# A page of the company's own naming this many of its leaders is its leadership
+# page; an executive appointment older than this that the page does not reflect
+# may well have ended.
+_TEAM_PAGE_PEOPLE = 5
+_FRESH_APPOINTMENT_DAYS = 183
+
+
+def _leadership_page(company: Any, documents: Any) -> Optional[str]:
+    """The text of the company's own leadership page, if one was read."""
+    from . import recency
+
+    known = {titles.person_key(recency._claim_of(i).get("name")) for i in recency.leaders(company)}
+    for document in documents or []:
+        text = titles.person_key(" ".join(getattr(document, "blocks", None) or []))
+        if sum(1 for name in known if len(name) > 5 and name in text) >= _TEAM_PAGE_PEOPLE:
+            return text
+    return None
+
+
+def _left_off_the_leadership_page(company: Any, item: dict[str, Any], page: Optional[str], now: datetime) -> bool:
+    """An executive the company's current page omits, with no recent appointment to explain it."""
+    from . import recency
+
+    claim = recency._claim_of(item)
+    person = titles.person_key(claim.get("name"))
+    if page is None or person in page or not recency.offices_of(claim.get("title")):
+        return False
+    dates = [item.get("appointed")] + [
+        c.get("date") for c in recency.changes(company)
+        if c.get("type") == "executive" and titles.person_key(c.get("person")) == person]
+    newest = max((d for d in (recency.date_in(x, now.date()) for x in dates) if d), default=None)
+    return newest is None or (now.date() - newest).days > _FRESH_APPOINTMENT_DAYS
+
+
+async def confirm_held_people(
+    company: Any, *, run_id: Optional[str] = None, documents: Any = None, reader: Any = None,
+    time_budget: float = TIME_BUDGET_SECONDS, now: Optional[datetime] = None,
+) -> list[str]:
+    """Show a held-back leader once something besides the model's list states it.
+
+    A name is held when others in the same answer were grounded and it was not,
+    or when only the follow-up named it. It becomes a leader when the page it
+    cites (or the company's own site) states the name with that office, or when
+    two publishers, one of them authoritative, name it. A reported departure
+    keeps it held, and so does the company's own leadership page leaving out an
+    executive who was not appointed recently. Returns the names shown.
+    """
+    from . import recency
+
+    outcome = company.research_outcomes.get("leadership")
+    waiting = list(outcome.get("unconfirmed_people") or []) if isinstance(outcome, dict) else []
+    if not CONFIRM_PEOPLE or not waiting:
+        return []
+    now = now or datetime.now(timezone.utc)
+    own_reader = reader is None
+    reader = reader or page_confirmation.PageReader()
+    site = _site_pages(documents)
+    shown: list[str] = []
+    try:
+        urls = list(dict.fromkeys(i.get("source_url") for i in waiting if _is_url(i.get("source_url"))))
+        tasks = {url: reader.read(url) for url in urls[:MAX_PEOPLE_PAGES]}
+        if tasks:
+            await asyncio.wait(tasks.values(), timeout=time_budget)
+        pages: dict[str, Any] = {}
+        for url, task in tasks.items():
+            if task.done() and not task.cancelled():
+                pages[url] = task.result()
+            else:
+                task.cancel()
+        subject_for = page_confirmation._subject_for(company, stored_aliases(company))
+        departed = {titles.person_key(c.get("person")) for c in recency.changes(company)
+                    if c.get("type") == "departure"}
+        listed = {titles.person_key(recency._claim_of(i).get("name")) for i in recency.leaders(company)}
+        team = _leadership_page(company, documents)
+        still: list[dict[str, Any]] = []
+        for item in waiting:
+            claim = recency._claim_of(item)
+            person = titles.person_key(claim.get("name"))
+            if person in listed:
+                continue
+            if person in departed or _left_off_the_leadership_page(company, item, team, now):
+                still.append(item)
+                continue
+            cited = pages.get(item.get("source_url"))
+            hits, _miss = _confirm("leadership", [claim], [p for p in (*site, cited) if p], subject_for, now)
+            if hits:
+                _unit, passage, url, _page = hits[0]
+                promoted = {**item, "source_url": url, "excerpt": passage, "confidence": "medium",
+                            "verification_method": PAGE_VERIFIED, "verification_path": PAGE_VERIFIED,
+                            "source_tier": research._source_quality_tier(
+                                url, company.domain, set(stored_aliases(company)))}
+                promoted.pop("model_reported", None)
+            elif others := _other_publishers(company, item, waiting):
+                promoted = {**item, "confidence": "low", "model_reported": True,
+                            "verification_method": MODEL_REPORTED, "corroborated_by": others}
+            else:
+                still.append(item)
+                continue
+            promoted["evidence_key"] = research._evidence_key(
+                "leadership", "company_leadership", claim, promoted.get("source_url"), promoted.get("excerpt"))
+            company.research_evidence.append(promoted)
+            outcome["evidence_keys"] = [*(outcome.get("evidence_keys") or []), promoted["evidence_key"]]
+            listed.add(person)
+            shown.append(str(claim.get("name")))
+        if shown:
+            outcome["confirmed_people"] = sorted({*(outcome.get("confirmed_people") or []), *shown})
+            if outcome.get("status") not in (research_fields.ACCEPTED, "accepted_and_mapped"):
+                outcome["status"] = "accepted_and_mapped"
+        if still:
+            outcome["unconfirmed_people"] = still
+        else:
+            outcome.pop("unconfirmed_people", None)
+    finally:
+        if own_reader:
+            await reader.__aexit__(None, None, None)
+    if shown:
+        log_event("research_people_confirmed", domain=company.domain, run_id=run_id, people=len(shown))
+    return shown
+
+
 def attach(company: Any) -> None:
     """Show each unresolved candidate on its field; drop the ones now settled."""
     pool = registry(company)
@@ -307,13 +579,16 @@ def capture_candidates(
     captured = 0
     for field in fields:
         outcome = company.research_outcomes.get(field)
-        if not isinstance(outcome, dict) or outcome.get("status") != "found_but_rejected":
+        # A field holding a discovery guess reports that instead of "rejected",
+        # but the researched answer is still worth keeping.
+        if not isinstance(outcome, dict) or outcome.get("status") not in ("found_but_rejected", _HINT):
             continue
         candidate = _candidate_for(field, data, redirects)
         if candidate is None:
             continue
-        code = outcome.get("reason_code") or research._rejection_code(outcome.get("reason"))
-        candidate.update(reason=outcome.get("reason"), reason_code=code, stage=stage,
+        why = outcome.get("reason")
+        code = outcome.get("reason_code") or research._rejection_code(why)
+        candidate.update(reason=why, reason_code=code, stage=stage,
                          captured_at=_now(), verification=None)
         held = pool.get(field)
         if reground.is_reground_stage(stage) and isinstance(held, dict):

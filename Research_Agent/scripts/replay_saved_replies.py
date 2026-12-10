@@ -1,6 +1,7 @@
 """Replay saved Gemini replies offline and measure what each one yields.
 
     python scripts/replay_saved_replies.py --job <job_id> --out data/replay/final_test.json
+    python scripts/replay_saved_replies.py --fixture data/replay/<run>/fixture.json --out data/replay/<run>/after.json
     python scripts/replay_saved_replies.py --job <job_id> --recover --out data/replay/final_test_recovered.json
 
 The raw replies of a cloud job are kept in ``agent_job_checkpoints`` under
@@ -23,6 +24,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import sys
 from collections import Counter
 from pathlib import Path
@@ -30,6 +32,12 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "src"), str(ROOT / "scripts")]
+
+if "--fixture" in sys.argv:
+    # A fixture replay needs no credentials; blank them so nothing can reach a database or a provider.
+    for _name in ("RESEARCH_SUPABASE_URL", "RESEARCH_SUPABASE_SERVICE_KEY", "GEMINI_API_KEY",
+                  "HUNTER_API_KEY", "OUTREACH_API_BASE"):
+        os.environ[_name] = ""
 
 from csg import diagnostics  # noqa: E402
 
@@ -71,6 +79,53 @@ class ReadOnly:
 def _rebuild(saved: dict[str, Any]) -> Any:
     from google.genai import types
     return types.GenerateContentResponse.model_validate(saved)
+
+
+def _cache_redirects(path: Path) -> None:
+    """Resolve each grounding redirect once and keep the answer beside the fixture.
+
+    Redirect links expire, so without this two replays of the same replies could
+    disagree only because a link stopped resolving between them.
+    """
+    cache: dict[str, Any] = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    real = research._resolve_grounding_redirect
+
+    def cached(client: Any, url: str) -> Any:
+        if url not in cache:
+            cache[url] = real(client, url)
+            path.write_text(json.dumps(cache, indent=1), encoding="utf-8")
+        return cache[url]
+
+    research._resolve_grounding_redirect = cached
+
+
+def _field_values(company: Company) -> dict[str, Any]:
+    """What each field ended up holding, and the people accepted or kept aside."""
+    out: dict[str, Any] = {}
+    for field, outcome in company.research_outcomes.items():
+        if field.startswith("_") or not isinstance(outcome, dict):
+            continue
+        value = outcome.get("value")
+        attribute = research._PROVENANCE_OUTCOME_FIELDS.get(field)
+        if value is None and attribute and getattr(company, attribute, None) is not None:
+            value = getattr(company, attribute).value
+        if value is None and field in ("description", "industry"):
+            value = getattr(company, field, None)
+        if value is None:
+            value = [e.get("claim") for e in company.research_evidence
+                     if isinstance(e, dict) and e.get("field") == field] or None
+        candidate = outcome.get("candidate") or {}
+        out[field] = {"status": outcome.get("status"), "verification": outcome.get("verification"),
+                      "value": value, "reason": outcome.get("reason"),
+                      "candidate_value": candidate.get("value")}
+    return out
+
+
+def _people(company: Company) -> list[dict[str, Any]]:
+    return [{"name": (e.get("claim") or {}).get("name"), "title": (e.get("claim") or {}).get("title"),
+             "grounded": bool(e.get("grounded_statement")), "model_reported": bool(e.get("model_reported")),
+             "source_url": e.get("source_url")}
+            for e in company.research_evidence if isinstance(e, dict) and e.get("field") == "leadership"]
 
 
 def _tracked_fields() -> tuple[str, ...]:
@@ -179,6 +234,7 @@ async def replay_company(domain: str, stored: dict[str, Any], hint: dict[str, An
     return {"domain": domain, "log": log, "statuses": statuses, "candidates": candidates,
             "page_verified_fields": accepted_by_page, "page_verified_audit": audit, "accepted_by_path": dict(by_path),
             "stored_statuses": {f: _status_of((stored.get("research_outcomes") or {}).get(f)) for f in tracked},
+            "values": _field_values(company), "people": _people(company),
             "company": company}
 
 
@@ -201,13 +257,25 @@ def summarise(results: list[dict[str, Any]]) -> dict[str, Any]:
 
 async def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--job", required=True)
+    parser.add_argument("--job")
+    parser.add_argument("--fixture", help="local JSON with checkpoints and company rows; no database access")
     parser.add_argument("--out", required=True)
     parser.add_argument("--recover", action="store_true", help="page-verify rejected claims (public GETs)")
     parser.add_argument("--domains", nargs="*")
     args = parser.parse_args()
-    db = ReadOnly()
-    checkpoints = db.rows("agent_job_checkpoints", job_id=f"eq.{args.job}")
+    if not args.job and not args.fixture:
+        parser.error("give --job or --fixture")
+    fixture: dict[str, Any] = {}
+    db = None
+    if args.fixture:
+        path = Path(args.fixture)
+        fixture = json.loads(path.read_text(encoding="utf-8"))
+        args.job = fixture.get("job_id")
+        _cache_redirects(path.with_name("redirects.json"))
+        checkpoints = fixture["checkpoints"]
+    else:
+        db = ReadOnly()
+        checkpoints = db.rows("agent_job_checkpoints", job_id=f"eq.{args.job}")
     discovery = next((c["payload"] for c in checkpoints if c["checkpoint_key"] == "discovery"), {})
     hints = {c["domain"]: c for c in (discovery.get("candidates") or [])}
     by_domain: dict[str, dict[str, list[dict[str, Any]]]] = {}
@@ -217,7 +285,8 @@ async def main() -> None:
             _, domain, stage = key.split(":", 2)
             by_domain.setdefault(domain, {})[stage] = (row.get("payload") or {}).get("replies") or []
     domains = args.domains or sorted(by_domain)
-    stored = {c["domain"]: c for c in db.rows("companies", domain="in.(" + ",".join(domains) + ")")}
+    rows = fixture["companies"] if args.fixture else db.rows("companies", domain="in.(" + ",".join(domains) + ")")
+    stored = {c["domain"]: c for c in rows}
     results = []
     for domain in domains:
         print(f"replaying {domain} ...", flush=True)

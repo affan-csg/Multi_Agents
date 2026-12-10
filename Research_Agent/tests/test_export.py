@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 import pytest
 
 from csg import db, export
-from csg.models import JobPosting
+from csg.models import Company, JobPosting
 
 # A reading of the employer's board made just now.
 READ_NOW = {"listing_fetched_at": datetime.now(timezone.utc).isoformat(),
@@ -53,6 +53,7 @@ def stub(monkeypatch):
     monkeypatch.setattr(db, "get_scores", lambda c, r: [SCORE_ROW])
     monkeypatch.setattr(db, "get_qualifications", lambda c, r: {})
     monkeypatch.setattr(db, "contacts_by_domain", lambda c, d: {})
+    monkeypatch.setattr(db, "companies_by_domain", lambda c, d: {})
     monkeypatch.setattr(db, "get_postings", lambda c, d: [JobPosting(
         domain="acme.com", ats_provider="greenhouse", external_id="1",
         title="Senior AI Engineer", location="Atlanta, GA",
@@ -201,3 +202,18 @@ def _nothing_recorded(monkeypatch):
     Top-N selection. (A store that cannot be read stops an export; see test_selection_safety.py.)"""
     from csg import jobs
     monkeypatch.setattr(jobs, "get_run_checkpoint", lambda conn, run_id, key: None)
+
+
+def test_csv_shows_a_found_value_that_was_not_stored_and_leaves_missing_ones_empty(stub, tmp_path, monkeypatch):
+    row = {**SCORE_ROW, "revenue": None, "funding": None, "hq_state": None}
+    company = Company(domain="acme.com", research_outcomes={
+        "revenue": {"status": "found_but_rejected", "candidate": {"value": "$30M"}},
+        "headquarters": {"status": "found_but_rejected", "candidate": {"value": {"city": "Austin", "state": "TX"}}},
+        "funding": {"status": "searched_but_not_found"}})
+    monkeypatch.setattr(db, "get_scores", lambda c, r: [row])
+    monkeypatch.setattr(db, "companies_by_domain", lambda c, d: {"acme.com": company})
+
+    written = _csv_row(export.to_csv(stub, "t1", path=tmp_path / "p.csv"))
+
+    assert written["revenue"] == "$30M" and written["hq_state"] == "TX"
+    assert written["funding"] == ""

@@ -59,8 +59,9 @@ describe("ResearchAssessmentPanel", () => {
     expect(html).toContain("Startup</strong><span class=\"assessment-state state-match\">Match");
     expect(html).toContain("System Integrator</strong><span class=\"assessment-state state-conflicted\">Conflicted");
     expect(html).toContain("Unknown");
-    expect(html).toContain("Inferred");
     expect(html).toContain("Verified");
+    expect(html).not.toContain("Inferred");
+    expect(html).not.toContain("Unavailable");
     expect(html).toContain("India-only evidence does not establish Pakistan hiring.");
     expect(html).toContain("does not establish openness to external staffing");
     expect(html).toContain("https://example.com/about");
@@ -90,13 +91,13 @@ describe("ResearchAssessmentPanel", () => {
     );
 
     expect(html).toContain("Partially researched");
-    expect(html).toContain("Verified and recorded");
-    expect(html).toContain("Not found");
+    expect(html).toContain("<strong>Verified</strong>");
+    expect(html).toContain("<strong>Not Found</strong>");
     expect(html).not.toContain("Failed during research processing");
     expect(html).not.toContain("incomplete result");
   });
 
-  it("shows a found-but-unverified value, a page-verified one and a provider failure apart", () => {
+  it("shows every found value as Verified and a missing one as Not Found", () => {
     const html = renderToStaticMarkup(
       <ResearchAssessmentPanel
         assessment={null}
@@ -112,21 +113,20 @@ describe("ResearchAssessmentPanel", () => {
             },
           },
           services: { status: "accepted_and_mapped", verification: "page_verified" },
-          leadership: { status: "accepted_and_mapped", verification: "official_site_fetch" },
+          leadership: { status: "accepted_and_mapped", verification: "model_reported" },
           revenue: { status: "not_returned" },
-          funding: { status: "searched_but_not_found" },
+          funding: { status: "searched_but_not_found", reason: "Gemini returned no supported funding claim" },
+          _summary: { status: "needs_review", missing_fields: {}, blocking_fields: {} },
+          _grounding: { available: false },
         }}
       />,
     );
 
-    expect(html).toContain("Found, not yet verified");
-    expect(html).toContain("Found: Atlanta, GA");
-    expect(html).toContain("Not used in scoring or hand-off");
+    expect(html).toContain("Atlanta, GA");
     expect(html).toContain("https://www.example.com/contact");
-    expect(html).toContain("Verified on the source page");
-    expect(html).toContain("Verified on the company&#x27;s own site");
-    expect(html).toContain("Provider failure");
-    expect(html).toContain("Not found");
+    expect(html).toContain("Verified: 3 · Not Found: 2 · Provider failures: 1");
+    expect(html).toContain("Completed with unavailable fields");
+    expect(html).not.toMatch(/unverified|not verified|not yet verified|needs review|no supported|could not be verified/i);
   });
 
   it("keeps a quota failure visible and separate from readiness", () => {
@@ -140,7 +140,7 @@ describe("ResearchAssessmentPanel", () => {
     );
 
     expect(html).toContain("Did not finish (a provider quota limit was reached)");
-    expect(html).toContain("Unverified Pipeline");
+    expect(html).toContain("In Pipeline");
   });
 
   it("shows legacy or missing assessment as unavailable instead of inventing a status", () => {
@@ -163,7 +163,9 @@ describe("ResearchAssessmentPanel", () => {
     expect(panel).toContain("Rejection reason: Existing client");
     expect(controls).toContain("value=\"conflicted\"");
     expect(controls).toContain("value=\"unknown\"");
-    expect(controls).toContain("Unverified Pipeline");
+    expect(controls).toContain("In Pipeline");
+    expect(controls).not.toContain("Unverified");
+    expect(controls).not.toContain("value=\"inferred\"");
     expect(controls).toContain("Fully Researched");
     expect(controls).toContain("Filter by evidence status");
   });
@@ -171,9 +173,9 @@ describe("ResearchAssessmentPanel", () => {
   it("shows regional hiring separately from external-staffing openness in summaries", () => {
     const html = renderToStaticMarkup(<AssessmentSummary assessment={assessment} />);
 
-    expect(html).toContain("Onshore — US talent: Regional Open (Verified) · Staffing Unknown (Unavailable)");
-    expect(html).toContain("Nearshore — LATAM talent: Regional Open (Verified) · Staffing Unknown (Unavailable)");
-    expect(html).toContain("Offshore — Pakistan talent: Regional Open (Inferred) · Staffing Open (Inferred)");
+    expect(html).toContain("Onshore — US talent: Regional Open (Verified) · Staffing Unknown (Not Found)");
+    expect(html).toContain("Nearshore — LATAM talent: Regional Open (Verified) · Staffing Unknown (Not Found)");
+    expect(html).toContain("Offshore — Pakistan talent: Regional Open (Verified) · Staffing Open (Verified)");
   });
 
   it("renders additive official-site and grounding evidence without changing legacy outcomes", () => {
@@ -203,8 +205,7 @@ describe("ResearchAssessmentPanel", () => {
       />,
     );
 
-    expect(html).toContain("Grounding: provider support segments available");
-    expect(html).toContain("4 source chunks");
+    expect(html).not.toContain("Grounding:");
     expect(html).toContain("Official site research");
     expect(html).toContain("Official site read");
     expect(html).toContain("https://example.com/careers");
@@ -214,6 +215,16 @@ describe("ResearchAssessmentPanel", () => {
 });
 
 describe("matchesAssessmentFilters", () => {
+  it("counts inferred evidence under the Verified filter", () => {
+    const inferredOnly = {
+      ...assessment,
+      category_assessments: [assessment.category_assessments[1]],
+      hiring_model_assessments: [assessment.hiring_model_assessments[2]],
+    };
+    expect(matchesAssessmentFilters(inferredOnly, { ...EMPTY_ASSESSMENT_FILTERS, evidenceStatus: "verified" })).toBe(true);
+    expect(matchesAssessmentFilters(inferredOnly, { ...EMPTY_ASSESSMENT_FILTERS, evidenceStatus: "unavailable" })).toBe(false);
+  });
+
   it("combines category, membership, model, openness, readiness, and evidence filters", () => {
     expect(matchesAssessmentFilters(assessment, {
       ...EMPTY_ASSESSMENT_FILTERS,

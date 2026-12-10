@@ -40,14 +40,23 @@ export const ASSESSMENT_HIRING_MODELS = [
 ] as const;
 
 export const ASSESSMENT_READINESS: Array<[ResearchReadiness, string]> = [
-  ["unverified_pipeline", "Unverified Pipeline"],
+  ["unverified_pipeline", "In Pipeline"],
   ["contact_enrichment_pending", "Contact Enrichment Pending"],
   ["fully_researched", "Fully Researched"],
   ["rejected", "Rejected"],
 ];
 
+/** Stored values that read differently on screen: anything research found is "Verified". */
+const VALUE_LABELS: Record<string, string> = {
+  inferred: "Verified",
+  validated: "Verified",
+  not_validated: "Not Found",
+  unavailable: "Not Found",
+  unverified_pipeline: "In Pipeline",
+};
+
 export function formatAssessmentValue(value: string): string {
-  return value.replace(/_/g, " ").replace(/\b\w/g, (letter) => letter.toUpperCase());
+  return VALUE_LABELS[value] ?? value.replace(/_/g, " ").replace(/\b\w/g, (letter) => letter.toUpperCase());
 }
 
 export function matchesAssessmentFilters(
@@ -82,7 +91,9 @@ export function matchesAssessmentFilters(
       ...categories.map((row) => row.evidence_status),
       ...hiringModels.flatMap((row) => [row.regional_hiring_evidence_status, row.evidence_status]),
     ];
-    if (!statuses.includes(filters.evidenceStatus)) return false;
+    // "inferred" reads as Verified, so the Verified filter includes it.
+    const wanted = filters.evidenceStatus === "verified" ? ["verified", "inferred"] : [filters.evidenceStatus];
+    if (!statuses.some((status) => wanted.includes(status))) return false;
   }
   return true;
 }

@@ -1,15 +1,9 @@
 import { useEffect, useState } from "react";
-import { researchApi, type FactReference, type ResearchCandidate, type ResearchDossier, type ResearchDossierEntry, type ResearchDossierSection } from "../agents/research";
+import { researchApi, type FactReference, type ResearchDossier, type ResearchDossierEntry, type ResearchDossierSection } from "../agents/research";
 import { EmptyState, Icon } from "./ui";
 
 function statusTone(entry: ResearchDossierEntry): string {
   if (entry.tone === "verified") return "dossier-tone-verified";
-  if (entry.tone === "page_verified") return "dossier-tone-page-verified";
-  if (entry.tone === "model_reported") return "dossier-tone-model-reported";
-  if (entry.tone === "candidate") return "dossier-tone-candidate";
-  if (entry.tone === "provider_failed") return "dossier-tone-provider-failed";
-  if (entry.tone === "carried") return "dossier-tone-carried";
-  if (entry.tone === "rejected") return "dossier-tone-rejected";
   if (entry.tone === "not_applicable") return "dossier-tone-na";
   if (entry.tone === "unavailable") return "dossier-tone-unavailable";
   return "dossier-tone-neutral";
@@ -51,64 +45,12 @@ function Reference({ ref_ }: { ref_: FactReference }) {
         {ref_.page_passage ? (
           <blockquote className="dossier-excerpt" title="Text read from the cited page">{ref_.page_passage}</blockquote>
         ) : ref_.grounding_statement ? (
-          <div className="dossier-entry-reason" title="The search provider's own wording; the page was not read">
-            Search provider's statement (not a quotation, page not read): {ref_.grounding_statement}
+          <div className="dossier-entry-reason" title="The search provider's own wording">
+            Search result summary: {ref_.grounding_statement}
           </div>
         ) : null}
         {ref_.reason && <div className="dossier-entry-reason">{ref_.reason}</div>}
       </div>
-    </div>
-  );
-}
-
-const PAGE_CHECK_TEXT: Record<string, string> = {
-  confirmed: "the page states it",
-  not_stated: "the page does not state it",
-  contradicted: "the page states something different",
-  unavailable: "the page could not be read",
-  inconclusive: "the page was read but could not settle it",
-  stated_by_low_authority_source: "the page states it, but its publisher is not authoritative",
-  confirmed_historical: "the page states it, but only as of a date too old to settle a present claim",
-  stated_date_unknown: "the page states it but gives no date",
-  not_attempted: "the cited page was not read",
-  rejected_by_acceptance_rules: "the page states it, but a validation rule still refused it",
-};
-
-/** A found-but-unverified value: visible, labelled, and never presented as a fact. */
-const REGROUND_TEXT: Record<string, string> = {
-  still_ungrounded: "asked again independently; the second answer was also not tied to a source",
-  request_failed: "the second request failed",
-  not_found_on_second_search: "a second independent search found nothing",
-  rejected: "the second answer did not pass the acceptance rules",
-};
-
-export function CandidateBlock({ candidate }: { candidate: ResearchCandidate }) {
-  const checked = candidate.page_check ? PAGE_CHECK_TEXT[candidate.page_check] ?? candidate.page_check : null;
-  return (
-    <div className="dossier-candidate" data-testid="dossier-candidate">
-      {candidate.display && <div className="dossier-candidate-value">{candidate.display}</div>}
-      <div className="dossier-entry-reason">
-        Not used in scoring or hand-off.
-        {checked ? ` Source page check: ${checked}.` : ""}
-        {candidate.reason ? ` Not accepted because: ${candidate.reason}.` : ""}
-      </div>
-      {candidate.source_url && (
-        <div className="dossier-entry-reason">
-          Cited source: <a href={candidate.source_url} target="_blank" rel="noreferrer">{candidate.source_url}</a>
-        </div>
-      )}
-      {candidate.excerpt && <blockquote className="dossier-excerpt" title="Quoted by the provider; not checked">{candidate.excerpt}</blockquote>}
-      {candidate.reground?.result && (
-        <div className="dossier-entry-reason" data-testid="dossier-reground">
-          Second search: {REGROUND_TEXT[candidate.reground.result] ?? candidate.reground.result}.
-        </div>
-      )}
-      {(candidate.reground?.answers ?? []).map((a, i) => (
-        <div key={i} className="dossier-entry-reason">
-          Second answer (also unverified): {a.display}
-          {a.source_url && <> — <a href={a.source_url} target="_blank" rel="noreferrer">{a.source_url}</a></>}
-        </div>
-      ))}
     </div>
   );
 }
@@ -125,23 +67,12 @@ function Entry({ entry }: { entry: ResearchDossierEntry }) {
         <span className="dossier-status-chip" title={entry.reason || undefined}>
           {entry.status_label || entry.status}
         </span>
-        {entry.grade && (
-          <span className={`dossier-status-chip dossier-grade-${entry.grade}`} title={entry.grade_label}>
-            {entry.grade}
-          </span>
-        )}
       </div>
       {entry.display && <div className="dossier-entry-display">{entry.display}</div>}
-      {entry.candidate && <CandidateBlock candidate={entry.candidate} />}
-      {entry.regrounded && (
-        <div className="dossier-entry-reason">
-          Confirmed by an independent second search; the first answer could not be tied to a source.
-        </div>
-      )}
       {entry.value !== undefined && entry.value !== null && entry.value !== "" && (
         <div className="dossier-entry-value">{valueText(entry.value)}</div>
       )}
-      {entry.reason && entry.tone !== "verified" && entry.tone !== "page_verified" && !entry.candidate && (
+      {entry.reason && entry.tone !== "verified" && (
         <div className="dossier-entry-reason">{entry.reason}</div>
       )}
       {hasDetails && (
@@ -151,12 +82,6 @@ function Entry({ entry }: { entry: ResearchDossierEntry }) {
       )}
       {open && (
         <div className="dossier-entry-details">
-          {entry.grade_label && (
-            <div className="dossier-detail-row">
-              <span className="dossier-detail-key">Evidence</span>
-              <span>{entry.grade_label}</span>
-            </div>
-          )}
           {entry.attribution_label && entry.attribution !== "none" && (
             <div className="dossier-detail-row">
               <span className="dossier-detail-key">Reported by</span>
@@ -218,16 +143,11 @@ function Entry({ entry }: { entry: ResearchDossierEntry }) {
   );
 }
 
-/** One line of section coverage. Facts the model reported without a verifiable source are counted
- *  on their own and never folded into "verified". */
+/** One line of section coverage. */
 export function coverageSummary(coverage: NonNullable<ResearchDossierSection["coverage"]>): string {
   return [
-    `${coverage.verified} verified${coverage.page_verified ? ` (${coverage.page_verified} on the source page)` : ""}`,
-    coverage.model_reported ? `${coverage.model_reported} reported by the model, not verified` : "",
-    coverage.candidate ? `${coverage.candidate} found, not verified` : "",
-    `${coverage.carried} carried`,
+    `${coverage.verified} verified`,
     `${coverage.unavailable} not found`,
-    coverage.provider_failed ? `${coverage.provider_failed} provider failure` : "",
     coverage.conflicting ? `${coverage.conflicting} conflicting` : "",
   ].filter(Boolean).join(" · ");
 }

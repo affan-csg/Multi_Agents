@@ -2,12 +2,11 @@
 
 One PDF per company, reproducing everything CompanyDetail.tsx renders for
 that company (Dashboard/src/pages/research/CompanyDetail.tsx): overview +
-firmographics with provenance, ICP score ring + per-dimension breakdown +
+firmographics with their sources, ICP score ring + per-dimension breakdown +
 "why this score" explanation, pain summary + recommended outreach angle,
 contacts with their details, open requisitions, and (unlike the lean Excel
-list) the full provenance -- method/source/confidence -- for every
-researched fact, since that is the "evidence/sources" the product owner
-explicitly asked the PDF to carry.
+list) the source URL and fetch date of every researched fact, since that is
+the "evidence/sources" the product owner explicitly asked the PDF to carry.
 
 Reads exactly what api.company_detail() reads (db.get_company,
 db.get_scores, db.get_postings, db.get_qualification, db.get_contacts) --
@@ -39,7 +38,7 @@ from reportlab.platypus import (
     TableStyle,
 )
 
-from . import db, handoff
+from . import db, found_values, handoff
 from .db import SupabaseConn
 from .models import ProvenanceValue, size_text
 
@@ -65,29 +64,26 @@ def _esc(v: Any) -> str:
     return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
-def _fmt_provenance(pv: Optional[dict[str, Any]] | ProvenanceValue) -> str:
-    """Full provenance -- value + method + source + confidence + fetched_at
-    -- unlike the Excel list view, which unwraps to the bare value only."""
-    if pv is None:
-        return "Unknown"
+def _fmt_provenance(pv: Optional[dict[str, Any]] | ProvenanceValue, found: str = "") -> str:
+    """A researched fact: the value marked Verified, with where and when it was
+    found. ``found`` is a value research returned that is not stored on the
+    company (``found_values``). No value at all reads Not Found."""
     if isinstance(pv, ProvenanceValue):
         pv = pv.model_dump(mode="json")
-    if not isinstance(pv, dict):
-        return _esc(pv)
-    value = pv.get("value")
+    if pv is not None and not isinstance(pv, dict):
+        return f"{_esc(pv)} ({found_values.VERIFIED})"
+    value = (pv or {}).get("value")
     if value is None:
-        return "Unknown"
-    method = pv.get("method") or "unknown"
-    confidence = pv.get("confidence") or "unknown"
-    source = pv.get("source") or "unknown"
-    fetched = pv.get("fetched_at")
+        return f"{_esc(found)} ({found_values.VERIFIED})" if found else found_values.NOT_FOUND
     shown = size_text(pv) if pv.get("range") else value
-    note = ", stated band, not a counted headcount" if pv.get("range") else ""
-    bits = [f"{_esc(shown)} ({method}{note}, {confidence} confidence, source: {_esc(source)}"]
-    if fetched:
-        bits[0] += f", fetched {_esc(str(fetched)[:10])}"
-    bits[0] += ")"
-    return bits[0]
+    bits = [found_values.VERIFIED]
+    if pv.get("range"):
+        bits.append("stated band, not a counted headcount")
+    if pv.get("url"):
+        bits.append(f"source: {_esc(pv['url'])}")
+    if pv.get("fetched_at"):
+        bits.append(f"fetched {_esc(str(pv['fetched_at'])[:10])}")
+    return f"{_esc(shown)} ({', '.join(bits)})"
 
 
 def _section_table(rows: list[tuple[str, str]]) -> Table:
@@ -159,17 +155,18 @@ def _build_story(detail: dict[str, Any], run_id: str) -> list:
 
     # --- Company overview / firmographics -----------------------------
     story.append(Paragraph("Company Overview", _H2))
-    if company.description:
-        story.append(Paragraph(_esc(company.description), _BODY))
+    description = company.description or found_values.text(company, "description")
+    if description:
+        story.append(Paragraph(_esc(description), _BODY))
         story.append(Spacer(1, 6))
     overview_rows = [
         ("Domain", _esc(company.domain)),
-        ("Industry", _esc(company.industry) or "Unknown"),
-        ("Region", _esc(company.region) or "Unknown"),
-        ("HQ State", _esc(company.hq_state) or "Unknown"),
-        ("Employee Count", _fmt_provenance(company.employee_count)),
-        ("Revenue", _fmt_provenance(company.revenue)),
-        ("Funding", _fmt_provenance(company.funding)),
+        ("Industry", _esc(company.industry or found_values.text(company, "industry")) or found_values.NOT_FOUND),
+        ("Region", _esc(company.region) or found_values.NOT_FOUND),
+        ("HQ State", _esc(company.hq_state or found_values.hq_state(company)) or found_values.NOT_FOUND),
+        ("Employee Count", _fmt_provenance(company.employee_count, found_values.text(company, "employee_range"))),
+        ("Revenue", _fmt_provenance(company.revenue, found_values.text(company, "revenue"))),
+        ("Funding", _fmt_provenance(company.funding, found_values.text(company, "funding"))),
         ("ATS Provider", _esc(company.ats_provider) or "Not detected"),
         ("ATS Detected By", _esc(company.ats_detected_by) or "—"),
         ("Careers Page", _esc(company.careers_url) or "—"),

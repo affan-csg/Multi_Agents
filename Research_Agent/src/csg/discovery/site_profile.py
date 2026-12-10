@@ -43,16 +43,18 @@ from urllib.parse import urljoin, urlparse, urlunparse
 
 import httpx
 
-from ..claim_quality import customer_name_problem
+from .. import recency, titles
+from ..claim_quality import customer_name_problem, is_legal_page, offering_problem, usable_items
 from ..models import Company, ProvenanceValue
 from ..nav_labels import is_navigation_label
+from . import page_selection, site_extractors
 from .research import (
     _rejection_code,
     _FIELD_CRITERIA, _claim_is_call_to_action, _evidence_key, _has_malformed_text,
     _text_is_malformed, _text_supports_value, _utc_now_iso,
 )
 
-EXTRACTOR_VERSION = "official_site_v3"
+EXTRACTOR_VERSION = "official_site_v4"
 SOURCE_NAME = "official_site_fetch"
 
 USER_AGENT = (
@@ -65,23 +67,24 @@ REQUEST_TIMEOUT_SECONDS = 12.0
 PER_HOST_DELAY_SECONDS = 1.0
 # Bounded but deeper: the crawl only ever visits same-host HTML, honours
 # robots.txt and per-host delays, and stops at MAX_RESPONSE_SECONDS.
-MAX_PAGES = 20
-MAX_SITEMAP_BYTES = 512_000
-MAX_SITEMAP_DOCS = 4
-MAX_SITEMAP_URLS = 300
+MAX_PAGES = 24
+MAX_SITEMAP_BYTES = 2_000_000
+MAX_SITEMAP_DOCS = 10
+MAX_SITEMAP_URLS = 3000
+# Links to leadership and appointment pages found on the pages just read.
+MAX_FOLLOWED_LINKS = 6
+MAX_PEOPLE = 20
 _SITEMAP_PATHS = ("/sitemap.xml", "/sitemap_index.xml", "/sitemap-index.xml")
 
 # Page types worth visiting, most informative first. A page is classified
 # from its path segments and then its title, so a nav label that says
 # "Who we are" still lands as an About page.
-_PAGE_KIND_ORDER = (
-    "team", "contact", "about", "legal", "customers", "case_studies",
-    "products", "services", "partners", "news", "investors", "pricing", "careers",
-)
+_PAGE_KIND_ORDER = page_selection.KIND_ORDER
 _PAGE_KIND_SEGMENTS: dict[str, tuple[str, ...]] = {
-    "team": ("team", "leadership", "people", "our-team", "management", "founders"),
+    "team": ("team", "leadership", "people", "our-team", "management", "founders", "our-leadership",
+             "leadership-team", "executive-team", "executives", "company-leadership"),
     "contact": ("contact", "contact-us", "locations", "offices"),
-    "about": ("about", "about-us", "company", "who-we-are", "our-story", "story"),
+    "about": ("about", "about-us", "company", "who-we-are", "our-story", "story", "our-company"),
     "customers": ("customers", "clients", "trusted-by", "who-we-serve"),
     "case_studies": ("case-studies", "case-study", "success-stories", "work"),
     "products": ("products", "platform", "solutions", "product"),
@@ -130,7 +133,7 @@ SITE_FIELD_CRITERIA: dict[str, str] = {
     "github_url": "company_github_url",
     "pricing_url": "company_pricing_url",
 }
-MAX_RESPONSE_SECONDS = 60.0
+MAX_RESPONSE_SECONDS = 90.0
 # A rejection for one of these reasons means the claim could not be tied to a
 # source, not that it was wrong. A generic or unknown rejection is not among them.
 _UNGROUNDED_CODES = frozenset({
@@ -141,6 +144,12 @@ _UNGROUNDED_CODES = frozenset({
 _FALLBACK_PATHS = ("/about", "/about-us", "/company", "/contact", "/contact-us", "/team",
                    "/leadership", "/legal", "/terms", "/privacy")
 _FALLBACK_MAX_FAILURES = 3
+# Parts of a company's own site often served separately from a walled home page.
+_FALLBACK_SUBDOMAINS = ("about", "careers", "newsroom", "news", "press", "blog", "investors")
+# Paths whose pages are about other things, however they are named inside.
+_EDITORIAL_ROOTS = frozenset({"blog", "resources", "news", "newsroom", "press", "stories", "collection",
+                              "resourcetype", "articles", "podcast", "events", "webinars", "library", "learn",
+                              "customers", "case-studies", "customer-stories"})
 
 _HTML_CONTENT_TYPES = (
     "text/html", "application/xhtml+xml", "application/xml", "text/xml", "text/plain",
@@ -214,8 +223,8 @@ _HEADING_SERVICES = re.compile(
     re.I,
 )
 
-_TEAM_SEGMENTS = ("team", "leadership", "people", "our-team", "management", "founders")
-_ABOUT_SEGMENTS = ("about", "about-us", "company", "who-we-are", "our-story", "story")
+_TEAM_SEGMENTS = _PAGE_KIND_SEGMENTS["team"]
+_ABOUT_SEGMENTS = _PAGE_KIND_SEGMENTS["about"]
 _CONTACT_SEGMENTS = ("contact", "contact-us", "locations", "offices")
 _CAREERS_SEGMENTS = ("careers", "jobs", "join-us", "work-with-us", "open-positions")
 
@@ -248,6 +257,8 @@ class FetchedPage:
     # part of the page that carries navigation and structured data, and the cap
     # already bounds what was downloaded. `truncated` says so explicitly.
     truncated: bool = False
+    # Every redirect followed to get here, as (status, from, to).
+    redirects: tuple = ()
 
 
 @dataclass
@@ -523,16 +534,10 @@ def _tech_excerpt(html: str, technologies: list[str]) -> str:
 
 
 def _is_person_name(value: str) -> bool:
-    tokens = [token for token in re.split(r"\s+", (value or "").strip()) if token]
-    if not 2 <= len(tokens) <= 3:
+    tokens = (value or "").split()
+    if any(token.strip(",.").lower() in _NON_NAME_WORDS for token in tokens):
         return False
-    for token in tokens:
-        cleaned = token.strip(",.")
-        if not re.fullmatch(r"[A-Z][a-zA-Z'’.-]{1,24}", cleaned):
-            return False
-        if cleaned.lower().strip(".") in _NON_NAME_WORDS:
-            return False
-    return True
+    return site_extractors.is_person_name(value)
 
 
 def _clean_title(value: str) -> str:
@@ -580,11 +585,17 @@ def _is_leadership_line_source(page: "FetchedPage") -> bool:
     ))
 
 
+_SITE_LIST_SEGMENTS = ("locations", "stores", "store", "restaurants", "branches", "clinics", "offices")
+
+
 def _is_hq_source(page: "FetchedPage") -> bool:
     path = urlparse(page.url).path.rstrip("/")
     if not path:
         return True
     segments = [segment.lower() for segment in path.split("/") if segment]
+    # A single store's or branch's own page gives that branch's address.
+    if any(segment in _SITE_LIST_SEGMENTS for segment in segments[:-1]):
+        return False
     return any(
         segment in _ABOUT_SEGMENTS or segment in _CONTACT_SEGMENTS
         for segment in segments
@@ -612,8 +623,18 @@ def _company_tokens(company: Company) -> set[str]:
     }
 
 
+_INDIVIDUAL_ROLE = re.compile(
+    r"\b(?:principal|staff|senior|lead)\s+(?:[\w&]+\s+)?(?:designer|engineer|developer|consultant|scientist|analyst)\b",
+    re.I)
+_HOLDS_OFFICE = re.compile(r"\b(?:chief|founder|co-?founder|head|president|vp|director|officer|ceo|cto)\b", re.I)
+
+
 def _leadership_title_is_invalid(title: str, company: Company) -> bool:
     if not title or _is_nav_or_cta(title) or _LEADERSHIP_FALSE_POSITIVE.search(title):
+        return True
+    if len(title.split()) > 12:
+        return True            # a sentence that mentions a role
+    if _INDIVIDUAL_ROLE.search(title) and not _HOLDS_OFFICE.search(title):
         return True
     # "CEO, Northwind Traders" is a testimonial attribution when Northwind is a
     # third party. A department ("Director, Engineering") or another role
@@ -684,6 +705,13 @@ def _fact(
     if not url or not excerpt or _text_is_malformed(excerpt):
         return None
     if _has_malformed_text(value):
+        return None
+    # Contract wording on a company's own site is still not what it sells.
+    if isinstance(value, list):
+        value = usable_items(field, value, url) if all(isinstance(v, str) for v in value) else value
+        if not value:
+            return None
+    elif isinstance(value, str) and offering_problem(field, value, url):
         return None
     values = value.values() if isinstance(value, dict) else [value]
     if any(
@@ -764,13 +792,14 @@ class SafeSiteFetcher:
 
     async def fetch(self, url: str, *, max_bytes: int = MAX_BYTES, domain: str = "") -> FetchedPage:
         current = url
+        hops: list[tuple[int, str, str]] = []
         for _ in range(MAX_REDIRECTS + 1):
             try:
                 current, hostname, ips = await asyncio.to_thread(
                     _validated_target, current, domain,
                 )
             except UnsafeURLError as exc:
-                return FetchedPage(url=current, error=str(exc))
+                return FetchedPage(url=current, error=str(exc), redirects=tuple(hops))
             host = urlparse(current).netloc.lower()
             parsed = urlparse(current)
             pinned = _url_with_ip(parsed, ips[0])
@@ -795,7 +824,9 @@ class SafeSiteFetcher:
                                 location = response.headers.get("location", "")
                                 if not location:
                                     return FetchedPage(url=current, status=response.status_code)
-                                current = urljoin(current, location)
+                                target = urljoin(current, location)
+                                hops.append((response.status_code, current, target))
+                                current = target
                                 continue
                             content_type = (response.headers.get("content-type") or "").split(";")[0].strip().lower()
                             if content_type and not content_type.startswith(_HTML_CONTENT_TYPES):
@@ -820,7 +851,7 @@ class SafeSiteFetcher:
                                 text = bytes(body).decode("utf-8", errors="replace")
                             return FetchedPage(url=current, status=response.status_code,
                                                body=text, content_type=content_type,
-                                               truncated=truncated)
+                                               truncated=truncated, redirects=tuple(hops))
                         finally:
                             await response.aclose()
                     except (httpx.HTTPError, ValueError) as exc:
@@ -835,7 +866,7 @@ _CHALLENGE_MARKERS = ("just a moment", "attention required", "cf-chl", "captcha"
 # A normal page that embeds a captcha widget or mentions "access denied" in a
 # script is not one, so a marker counts only on a page with almost no text.
 _CHALLENGE_MAX_TEXT = 1500
-_SCRIPTS_AND_STYLES = re.compile(r"(?is)<(script|style|noscript|svg).*?</>")
+_SCRIPTS_AND_STYLES = re.compile(r"(?is)<(script|style|noscript|svg)\b.*?</\1>")
 _TAGS = re.compile(r"(?s)<[^>]+>")
 
 
@@ -925,9 +956,13 @@ def _extract_website(home: FetchedPage, domain: str) -> Optional[SiteFact]:
     )
 
 
-def _extract_headquarters(pages: list[FetchedPage]) -> Optional[SiteFact]:
+def _lists_branches(url: str) -> bool:
+    return any(s.lower() in _SITE_LIST_SEGMENTS for s in urlparse(url).path.split("/") if s)
+
+
+def _extract_headquarters(pages: list[FetchedPage], names: tuple[str, ...] = ()) -> Optional[SiteFact]:
     for page in pages:
-        if not _is_hq_source(page):
+        if not _is_hq_source(page) or _lists_branches(page.url):
             continue
         for node in _walk_json(_json_ld(page.body)):
             if not _is_organization_node(node):
@@ -949,6 +984,21 @@ def _extract_headquarters(pages: list[FetchedPage]) -> Optional[SiteFact]:
                 )
                 if fact:
                     return fact
+    # What the company says in words: "Headquarters: Austin, TX".
+    for page in pages:
+        if not _is_hq_source(page):
+            continue
+        said = site_extractors.headquarters_statement(page.body, names)
+        if said:
+            fact = _fact("headquarters", said[0], page.url, said[1], structured=True)
+            if fact:
+                return fact
+    for page in pages:
+        # An <address> on a locations page, or one of several, is a branch.
+        if not _is_hq_source(page) or _lists_branches(page.url):
+            continue
+        if len({_text(a) for a in re.findall(r"(?is)<address\b[^>]*>(.*?)</address>", page.body)}) > 1:
+            continue
         for match in re.finditer(r"(?is)<address\b[^>]*>(.*?)</address>", page.body):
             address_text = _text(match.group(1))
             city_match = re.search(r"([A-Z][A-Za-z .'-]{2,40}),\s*([A-Z]{2})\b", address_text)
@@ -1029,6 +1079,10 @@ def _people_from_lines(pages: list[FetchedPage], company: Company) -> list[SiteF
             ):
                 continue
             for candidate in lines[index + 1:index + 4]:
+                # "Learn more" ends one person's card; a title beyond it is
+                # someone else's.
+                if _is_nav_or_cta(candidate) or (_is_person_name(candidate) and candidate != line):
+                    break
                 title = _clean_title(candidate)
                 if not title or len(title) > 90 or not _ROLE_RE.search(title):
                     continue
@@ -1048,8 +1102,100 @@ def _people_from_lines(pages: list[FetchedPage], company: Company) -> list[SiteF
     return facts
 
 
+def _is_editorial(url: str) -> bool:
+    """An article, event or customer story: it is about something else."""
+    segments = page_selection.segments(page_selection.without_locale(url))
+    return bool(segments) and segments[0] in _EDITORIAL_ROOTS
+
+
+def _is_people_page(url: str) -> bool:
+    """The home page, or a team or about page."""
+    segments = [s.lower() for s in urlparse(url).path.split("/") if s]
+    if _is_editorial(url):
+        return False
+    return not segments or any(s in _TEAM_SEGMENTS or s in _ABOUT_SEGMENTS for s in segments)
+
+
+def _people_from_sections(pages: list[FetchedPage], company: Company) -> list[SiteFact]:
+    """Name-and-title lists under a leadership heading, or on a team page."""
+    facts: list[SiteFact] = []
+    own = {_squash(company.name or ""), _squash(company.domain.split(".")[0])}
+    for page in pages:
+        if _is_editorial(page.url):
+            continue
+        segments = [s.lower() for s in urlparse(page.url).path.split("/") if s]
+        team_page = any(s in _TEAM_SEGMENTS for s in segments)
+        if segments and not team_page and not any(s in _ABOUT_SEGMENTS for s in segments):
+            continue
+        for name, title, excerpt in site_extractors.people_in_sections(page.body, team_page=team_page):
+            title = _clean_title(title)
+            # "Acme Tools" is a product of Acme, not a person.
+            if (not _is_person_name(name) or _squash(name) in own or _squash(name.split()[0]) in own
+                    or _is_nav_or_cta(name)
+                    or _leadership_title_is_invalid(title, company)):
+                continue
+            fact = _fact("leadership", {"name": name, "title": title}, page.url, excerpt,
+                         structured=True, confidence="medium")
+            if fact:
+                facts.append(fact)
+    return facts
+
+
+def _statement_names(company: Company) -> tuple[str, ...]:
+    """What the company calls itself, including a proven new brand."""
+    rebrand = ((company.research_outcomes or {}).get("_identity") or {}).get("rebrand") or {}
+    names = [company.name or "", company.domain.split(".")[0], str(rebrand.get("new_name") or "")]
+    return tuple(n for n in names if len(n) >= 3)
+
+
+def _extract_statements(pages: list[FetchedPage], company: Company) -> list[SiteFact]:
+    """Founding year, owner, offices and new name, as the company's pages put them."""
+    names = _statement_names(company)
+    facts: list[SiteFact] = []
+    found: set[str] = set()
+
+    def add(field: str, value: Any, url: str, excerpt: str) -> None:
+        if field in found:
+            return
+        fact = _fact(field, value, url, excerpt, structured=True, confidence="medium")
+        if fact:
+            found.add(field)
+            facts.append(fact)
+
+    rebrand = ((company.research_outcomes or {}).get("_identity") or {}).get("rebrand")
+    if isinstance(rebrand, dict) and rebrand.get("new_name") and rebrand.get("statement"):
+        add("trading_name", rebrand["new_name"], rebrand.get("url") or "", rebrand["statement"])
+    for page in pages:
+        if _is_editorial(page.url):
+            continue
+        kind = _page_kind(page.url) if urlparse(page.url).path.strip("/") else "home"
+        if kind in {"home", "about", "team"}:
+            parent = site_extractors.parent_statement(page.body, names)
+            if parent:
+                add("parent_company", parent[0], page.url, parent[1])
+            founded = site_extractors.founded_statement(page.body, names)
+            if founded and founded[0] <= datetime.now(timezone.utc).year:
+                add("founded_year", founded[0], page.url, founded[1])
+        if kind in {"home", "about", "contact", "careers"}:
+            offices = site_extractors.office_list(page.body)
+            if offices:
+                add("locations", offices[0], page.url, offices[1][:1200])
+    for page in pages:
+        if _is_editorial(page.url):
+            continue
+        own_host = normalize_domain(urlparse(page.url).hostname or "")
+        products = site_extractors.product_links(
+            page.body, page.url, lambda host: _host_allowed(host, own_host))
+        if products:
+            add("products", products[0], page.url, products[1])
+            break
+    return facts
+
+
 def _extract_services(pages: list[FetchedPage]) -> Optional[SiteFact]:
     for page in pages:
+        if is_legal_page(page.url):
+            continue
         if any(
             segment.lower() in _CAREERS_SEGMENTS
             for segment in urlparse(page.url).path.split("/") if segment
@@ -1076,6 +1222,8 @@ def _extract_services(pages: list[FetchedPage]) -> Optional[SiteFact]:
             if len(items) < 2:
                 continue
             value = "; ".join(items[:3])[:240]
+            if offering_problem("services", value, page.url):
+                continue
             excerpt = "\n".join([line, *items])
             if all(_source_states(excerpt, item) for item in items[:3]):
                 return SiteFact(
@@ -1101,27 +1249,40 @@ def _extract_careers(html_pages: list[FetchedPage], domain: str) -> dict[str, An
     }
 
 
-def extract_facts(company: Company, domain: str, pages: list[FetchedPage]) -> list[SiteFact]:
-    """Extract every fact the official pages state directly."""
+def extract_facts(
+    company: Company, domain: str, pages: list[FetchedPage], *, has_home: bool = True,
+) -> list[SiteFact]:
+    """Extract every fact the official pages state directly.
+
+    Structured data comes first, so where it and the page text both answer a
+    single-valued field, the structured value is the one applied.
+    """
     if not pages:
         return []
-    home = pages[0]
+    home = pages[0] if has_home else None
     facts: list[SiteFact] = []
     for fact in (
-        _extract_website(home, domain),
-        _extract_description(home),
-        _extract_headquarters(pages),
+        _extract_website(home, domain) if home else None,
+        _extract_description(home) if home else None,
+        _extract_headquarters(pages, _statement_names(company)),
         _extract_services(pages),
     ):
         if fact:
             facts.append(fact)
     facts.extend(_people_from_schema(pages, company))
-    facts.extend(_people_from_lines(pages, company))
+    sectioned = _people_from_sections(pages, company)
+    facts.extend(sectioned)
+    # The looser line reading only covers pages the section reading found
+    # nobody on, and only pages that are about the company's people.
+    covered = {fact.url for fact in sectioned}
+    facts.extend(_people_from_lines(
+        [p for p in pages if p.url not in covered and _is_people_page(p.url)], company))
     for extra in (
         _extract_organization(pages),
         _extract_products(pages),
         _extract_customers(pages, company.name or ""),
-        _extract_profile_links(home, domain),
+        _extract_profile_links(home, domain) if home else [],
+        _extract_statements(pages, company),
     ):
         facts.extend(extra)
     return facts
@@ -1131,7 +1292,11 @@ def _dedupe_facts(facts: list[SiteFact]) -> list[SiteFact]:
     unique: list[SiteFact] = []
     seen: set[tuple] = set()
     for fact in facts:
-        key = (fact.field, json.dumps(fact.value, sort_keys=True, default=str))
+        if fact.field == "leadership" and isinstance(fact.value, dict):
+            # One person once, with the title from the strongest source.
+            key = (fact.field, " ".join(str(fact.value.get("name") or "").split()).casefold())
+        else:
+            key = (fact.field, json.dumps(fact.value, sort_keys=True, default=str))
         if key in seen:
             continue
         seen.add(key)
@@ -1217,9 +1382,10 @@ async def _read_fallback_pages(
 ) -> None:
     """A wall in front of the home page does not always cover the rest of the site.
 
-    A few conventional pages are tried, each only once and only where robots.txt
-    allows. They are kept for confirming claims; no fact is extracted from them,
-    because without the home page there is no page to anchor the extraction.
+    A few conventional pages are tried, then pages the sitemap lists, then the
+    company's other subdomains: each once, only where robots.txt allows, and
+    with the same honest user agent. A refusal is not worked around. What is
+    read is the company's own page, so facts it states are kept.
     """
     failures = 0
     for path in _FALLBACK_PATHS:
@@ -1239,6 +1405,46 @@ async def _read_fallback_pages(
             failures = 0
         else:
             failures += 1
+
+    async def keep(url: str, kind: str) -> bool:
+        page = await fetcher.fetch(url, domain=domain)
+        marker = _challenge_marker(page)
+        ok = page.status == 200 and bool(page.body) and not marker
+        read.metadata["pages"].append({
+            "url": page.url or url, "status": page.status or page.error or "error", "kind": kind,
+            "fallback": True, **({"challenge": marker} if marker else {}),
+        })
+        if ok and page.url not in {p.url for p in read.pages}:
+            read.pages.append(page)
+        return ok
+
+    started = time.monotonic()
+    tried = {(urlparse(p["url"]).path or "/").rstrip("/") for p in read.metadata["pages"]}
+    recency: dict[str, str] = {}
+    listed = await _sitemap_urls(fetcher, f"https://{domain}", domain, recency)
+    read.metadata["sitemap_url_count"] = len(listed)
+    candidates = [(kind, url) for url in listed if (kind := _page_kind(url))]
+    failures = 0
+    for kind, url in page_selection.choose(
+            candidates, home_url=f"https://{domain}", kind_segments=_PAGE_KIND_SEGMENTS, recency=recency):
+        if (failures >= _FALLBACK_MAX_FAILURES or len(read.pages) >= MAX_PAGES // 2
+                or time.monotonic() - started > MAX_RESPONSE_SECONDS / 2):
+            break
+        path = urlparse(url).path or "/"
+        if path.rstrip("/") in tried or not _robots_allows(rules, path):
+            continue
+        tried.add(path.rstrip("/"))
+        failures = 0 if await keep(url, kind) else failures + 1
+    for sub in _FALLBACK_SUBDOMAINS:
+        if time.monotonic() - started > MAX_RESPONSE_SECONDS:
+            break
+        host = f"https://{sub}.{domain}"
+        robots = await fetcher.fetch(host + "/robots.txt", max_bytes=MAX_ROBOTS_BYTES, domain=domain)
+        if robots.error:
+            continue            # no such subdomain, or it cannot be reached
+        if robots.status == 200 and not _robots_allows(_robots_rules(robots.body), "/"):
+            continue
+        await keep(host + "/", _page_kind(host + f"/{sub}") or "other")
     read.metadata["fallback_pages_read"] = len(read.pages)
 
 
@@ -1317,21 +1523,25 @@ async def read_site(
         links = _pick_links(home.body, base_url, crawl_domain)
         read.pages = [home]
         metadata["pages"].append({"url": home.url, "status": home.status, "kind": "home"})
-        sitemap_urls = await _sitemap_urls(fetcher, base_url, crawl_domain)
+        recency: dict[str, str] = {}
+        sitemap_urls = await _sitemap_urls(fetcher, base_url, crawl_domain, recency)
         metadata["sitemap_url_count"] = len(sitemap_urls)
 
         crawl_started = time.monotonic()
-        fetched_paths: set[str] = {urlparse(home.url).path or "/"}
-        for kind, url in _prioritized_pages(home, links, sitemap_urls, crawl_domain):
+        fetched_paths: set[str] = {(urlparse(home.url).path or "/").rstrip("/")}
+        queue = _prioritized_pages(home, links, sitemap_urls, crawl_domain, recency)
+        followed = 0
+        while queue:
+            kind, url = queue.pop(0)
             if len(read.pages) >= MAX_PAGES:
                 break
             if time.monotonic() - crawl_started > MAX_RESPONSE_SECONDS:
                 metadata["crawl_stopped"] = "time_budget"
                 break
             path = urlparse(url).path or "/"
-            if path in fetched_paths:
+            if path.rstrip("/") in fetched_paths:
                 continue
-            fetched_paths.add(path)
+            fetched_paths.add(path.rstrip("/"))
             if not _robots_allows(robots_rules, path):
                 metadata["pages"].append({
                     "url": url, "status": "blocked_by_robots", "kind": kind,
@@ -1346,6 +1556,14 @@ async def read_site(
             # A page that fails costs only itself: earlier pages stay.
             if page.status == 200 and page.body and not marker:
                 read.pages.append(page)
+                if kind in {"about", "team", "news"} and followed < MAX_FOLLOWED_LINKS:
+                    more = [(k, u) for k, u in _linked_from(page, crawl_domain, home.url)
+                            if (urlparse(u).path or "/").rstrip("/") not in fetched_paths]
+                    more = more[:MAX_FOLLOWED_LINKS - followed]
+                    followed += len(more)
+                    queue = [*more, *(item for item in queue if item not in more)]
+        metadata["careers_pages"] = [
+            p["url"] for p in metadata["pages"] if p.get("kind") == "careers" and p.get("status") == 200]
         metadata["status"] = "read"
         return read
     except Exception as exc:  # a site failure must never break enrichment
@@ -1382,7 +1600,15 @@ async def profile_official_site(
     metadata = site.metadata
     retrieved_at = site.retrieved_at
     try:
-        if site.home is None or metadata.get("status") in ("error",):
+        if metadata.get("status") in ("error",):
+            return metadata
+        if site.home is None:
+            # The home page was refused; other pages of the site were not.
+            if site.pages:
+                walled = _dedupe_facts(extract_facts(company, site.crawl_domain, site.pages, has_home=False))
+                applied = _apply_facts(company, walled, retrieved_at=retrieved_at)
+                recency.reconcile(company)
+                metadata["fields"].update({field_name: "accepted" for field_name in applied})
             return metadata
         home, pages, crawl_domain = site.home, site.pages, site.crawl_domain
         facts = _dedupe_facts(extract_facts(company, crawl_domain, pages))
@@ -1401,6 +1627,8 @@ async def profile_official_site(
             "technologies": technologies,
         })
         applied = _apply_facts(company, facts, retrieved_at=retrieved_at)
+        # The company's page may settle who holds an office, or name its owner.
+        recency.reconcile(company)
         _append_informational_evidence(
             company, home.url, careers, technologies, home.body, retrieved_at
         )
@@ -1424,17 +1652,18 @@ async def profile_official_site(
         return metadata
 
 
-def prompt_context(company: Company, read: SiteRead, *, limit: int = 1400) -> str:
+def prompt_context(company: Company, read: SiteRead, *, limit: int = 3000) -> str:
     """What the company's own pages just stated, as aiming context for the model.
 
     It is not a verified claim and the model is told not to cite it: it names
     the people, places and products worth searching for, so the first search is
     aimed instead of generic. Nothing here is stored as a fact.
     """
-    if read is None or read.home is None or not read.pages:
+    if read is None or not read.pages:
         return ""
     try:
-        facts = _dedupe_facts(extract_facts(company, read.crawl_domain, read.pages))
+        facts = _dedupe_facts(extract_facts(
+            company, read.crawl_domain, read.pages, has_home=read.home is not None))
     except Exception:
         return ""
     lines: list[str] = []
@@ -1443,6 +1672,7 @@ def prompt_context(company: Company, read: SiteRead, *, limit: int = 1400) -> st
         return [f.value for f in facts if f.field == field]
 
     for field, label in (("description", "description"), ("legal_name", "legal name"),
+                         ("trading_name", "now trades as"),
                          ("founded_year", "founded"), ("parent_company", "parent company")):
         found = values(field)
         if found:
@@ -1456,7 +1686,7 @@ def prompt_context(company: Company, read: SiteRead, *, limit: int = 1400) -> st
         if isinstance(person, dict) and person.get("name"):
             people.append(f"{person['name']} ({person.get('title') or 'title not stated'})")
     if people:
-        lines.append("- people named on its team pages: " + "; ".join(people[:8]))
+        lines.append("- people named on its team pages: " + "; ".join(people[:10]))
     for field, label, cap in (("products", "products", 8), ("customers", "customers named", 8),
                               ("locations", "locations", 6)):
         found = values(field)
@@ -1491,6 +1721,61 @@ def _value_present(company: Company, field_name: str) -> bool:
     return False
 
 
+def _person_key(claim: Any) -> str:
+    """The name in a leadership claim, however the claim is wrapped."""
+    if isinstance(claim, dict) and isinstance(claim.get("leadership"), dict):
+        claim = claim["leadership"]
+    if not isinstance(claim, dict):
+        return ""
+    return " ".join(str(claim.get("name") or "").split()).casefold()
+
+
+def _name_and_title(claim: Any) -> tuple[str, str]:
+    if isinstance(claim, dict) and isinstance(claim.get("leadership"), dict):
+        claim = claim["leadership"]
+    claim = claim if isinstance(claim, dict) else {}
+    return str(claim.get("name") or ""), str(claim.get("title") or "")
+
+
+def _leaders_held(company: Company) -> dict[str, dict[str, Any]]:
+    return {
+        _person_key(item.get("claim")): item for item in company.research_evidence
+        if isinstance(item, dict) and item.get("field") == "leadership" and _person_key(item.get("claim"))
+    }
+
+
+def _settle_person(company: Company, fact: SiteFact) -> bool:
+    """Whether this person from the company's page should be added.
+
+    Several leaders are several facts: one being known never hides the rest.
+    Where another source already named this person with a different title, the
+    company's own page is current and replaces it; the earlier record is kept
+    on the field's history.
+    """
+    held = _leaders_held(company)
+    name = _person_key(fact.value)
+    existing = held.get(name) or next((
+        item for item in held.values()
+        if titles.same_person(*_name_and_title(item.get("claim")), *_name_and_title(fact.value))), None)
+    if existing is None:
+        return len(held) < MAX_PEOPLE
+    if existing.get("verification_method") == SOURCE_NAME:
+        return False
+    claim = existing.get("claim") or {}
+    claim = claim.get("leadership") if isinstance(claim.get("leadership"), dict) else claim
+    old = " ".join(str(claim.get("title") or "").split()).casefold()
+    new = " ".join(str(fact.value.get("title") or "").split()).casefold()
+    if not new or old == new:
+        return False
+    outcome = company.research_outcomes.get("leadership")
+    if isinstance(outcome, dict):
+        outcome["superseded_people"] = [*(outcome.get("superseded_people") or []), existing]
+        outcome["evidence_keys"] = [k for k in outcome.get("evidence_keys") or []
+                                    if k != existing.get("evidence_key")]
+    company.research_evidence.remove(existing)
+    return True
+
+
 def _apply_facts(company: Company, facts: list[SiteFact], *, retrieved_at: str) -> set[str]:
     applied: set[str] = set()
     for fact in facts:
@@ -1500,7 +1785,10 @@ def _apply_facts(company: Company, facts: list[SiteFact], *, retrieved_at: str) 
         )
         if criterion is None:
             continue
-        if _outcome_is_accepted(company, fact.field) or _value_present(company, fact.field):
+        if fact.field == "leadership" and isinstance(fact.value, dict):
+            if not _settle_person(company, fact):
+                continue
+        elif _outcome_is_accepted(company, fact.field) or _value_present(company, fact.field):
             continue
         rejected = company.research_outcomes.get(fact.field)
         if isinstance(rejected, dict) and rejected.get("status") == "found_but_rejected":
@@ -1554,6 +1842,10 @@ def _apply_facts(company: Company, facts: list[SiteFact], *, retrieved_at: str) 
             acceptance["value"] = fact.value
         previous = company.research_outcomes.get(fact.field)
         if isinstance(previous, dict):
+            if previous.get("status") == "accepted_and_mapped":
+                # Another source settled the field first; adding a person does
+                # not change how the field was established.
+                acceptance = {}
             acceptance = {**previous, **acceptance}
             previous_keys = previous.get("evidence_keys")
             keys = list(previous_keys) if isinstance(previous_keys, list) else []
@@ -1574,6 +1866,9 @@ def _apply_facts(company: Company, facts: list[SiteFact], *, retrieved_at: str) 
         elif fact.field == "description" and not (company.description or "").strip():
             company.description = str(fact.value)
         applied.add(fact.field)
+    if "leadership" in applied:
+        from .. import recovery
+        recovery.drop_confirmed_unconfirmed(company)
     if applied:
         from .. import recovery
         recovery.attach(company)
@@ -1608,7 +1903,10 @@ def _append_informational_evidence(
         excerpt = _tech_excerpt(home_html, technologies)
         if excerpt:
             additions.append({
-                "field": "technology_stack",
+                # What the marketing site is built with, not what the company
+                # builds on: kept apart so it is never shown or handed off as
+                # its technology stack.
+                "field": "website_technology",
                 "claim": {"technologies": technologies},
                 "source_url": home_url,
                 "excerpt": excerpt,
@@ -1646,7 +1944,19 @@ def _sitemap_locations(body: str) -> list[str]:
     ]
 
 
-async def _sitemap_urls(fetcher: Any, base_url: str, domain: str) -> list[str]:
+def _sitemap_dates(body: str) -> dict[str, str]:
+    dates: dict[str, str] = {}
+    for entry in re.findall(r"(?is)<url>(.*?)</url>", body or ""):
+        loc = re.search(r"(?i)<loc>\s*([^<\s]+)\s*</loc>", entry)
+        changed = re.search(r"(?i)<lastmod>\s*(\d{4}-\d{2}-\d{2})", entry)
+        if loc and changed:
+            dates[unescape(loc.group(1)).strip()] = changed.group(1)
+    return dates
+
+
+async def _sitemap_urls(
+    fetcher: Any, base_url: str, domain: str, recency: Optional[dict[str, str]] = None,
+) -> list[str]:
     """Page URLs listed by the site's sitemap, bounded and same-host only.
 
     robots.txt ``Sitemap:`` lines are honoured first (that is where a site
@@ -1656,15 +1966,21 @@ async def _sitemap_urls(fetcher: Any, base_url: str, domain: str) -> list[str]:
     already enforced by the caller for the pages themselves.
     """
     roots: list[str] = []
-    robots_body = ""
-    robots = await fetcher.fetch(base_url.rstrip("/") + "/robots.txt", max_bytes=MAX_ROBOTS_BYTES, domain=domain)
-    if robots.status == 200 and robots.body:
-        robots_body = robots.body
-    for line in robots_body.splitlines():
-        if line.lower().startswith("sitemap:"):
-            roots.append(line.split(":", 1)[1].strip())
-    for path in _SITEMAP_PATHS:
-        roots.append(base_url.rstrip("/") + path)
+    parsed_base = urlparse(base_url)
+    host = parsed_base.netloc or domain
+    # The bare domain and the www host are often served differently, and only
+    # one of them may carry the map.
+    other = host[4:] if host.startswith("www.") else f"www.{host}" if host == domain else ""
+    origins = [f"{parsed_base.scheme or 'https'}://{h}" for h in (host, other) if h]
+    for origin in origins:
+        robots = await fetcher.fetch(origin + "/robots.txt", max_bytes=MAX_ROBOTS_BYTES, domain=domain)
+        if robots.status == 200 and robots.body:
+            roots.extend(line.split(":", 1)[1].strip() for line in robots.body.splitlines()
+                         if line.lower().startswith("sitemap:"))
+        if roots:
+            break
+    for origin in origins:
+        roots.extend(origin + path for path in _SITEMAP_PATHS)
 
     urls: list[str] = []
     documents_fetched = 0
@@ -1681,8 +1997,12 @@ async def _sitemap_urls(fetcher: Any, base_url: str, domain: str) -> list[str]:
             continue
         locations = _sitemap_locations(page.body)
         is_index = "sitemapindex" in page.body.lower()
+        if recency is not None:
+            recency.update(_sitemap_dates(page.body))
+        if is_index:
+            locations = page_selection.order_child_sitemaps(locations)
         for loc in locations:
-            if len(urls) >= MAX_SITEMAP_URLS or documents_fetched >= MAX_SITEMAP_DOCS:
+            if len(urls) >= MAX_SITEMAP_URLS or (is_index and documents_fetched >= MAX_SITEMAP_DOCS):
                 break
             parsed = urlparse(loc)
             if parsed.scheme not in ("http", "https") or not _host_allowed(
@@ -1697,7 +2017,10 @@ async def _sitemap_urls(fetcher: Any, base_url: str, domain: str) -> list[str]:
                 child = await fetcher.fetch(loc, max_bytes=MAX_SITEMAP_BYTES, domain=domain)
                 documents_fetched += 1
                 if child.status == 200 and child.body:
-                    urls.extend(_sitemap_locations(child.body))
+                    if recency is not None:
+                        recency.update(_sitemap_dates(child.body))
+                    # No one part may crowd out the others.
+                    urls.extend(_sitemap_locations(child.body)[:MAX_SITEMAP_URLS // 3])
                 continue
             urls.append(loc)
     # Dedupe preserving order; the crawler re-checks robots per page.
@@ -1715,6 +2038,12 @@ async def _sitemap_urls(fetcher: Any, base_url: str, domain: str) -> list[str]:
 def _page_kind(url: str, title: str = "") -> Optional[str]:
     """Which page archetype a URL (and its title) belongs to."""
     segments = [segment.lower() for segment in urlparse(url).path.split("/") if segment]
+    if page_selection.is_notable_news(url):
+        return "news"
+    plain = page_selection.segments(page_selection.without_locale(url))
+    if len(plain) > 1 and plain[0] in _EDITORIAL_ROOTS - {"customers", "case-studies"}:
+        # "/blog/topics/founders" is an article, not the team page.
+        return "news" if plain[0] in _PAGE_KIND_SEGMENTS["news"] else None
     for kind in _PAGE_KIND_ORDER:
         if any(segment in _PAGE_KIND_SEGMENTS[kind] for segment in segments):
             return kind
@@ -1754,53 +2083,40 @@ def _prioritized_pages(
     nav_links: dict[str, str],
     sitemap_urls: list[str],
     domain: str,
+    recency: Optional[dict[str, str]] = None,
 ) -> list[tuple[str, str]]:
-    """Candidate pages for this crawl, best evidence first.
-
-    Ordering is deliberate: leadership and contact pages carry facts no other
-    source can give, then customers/products/services feed the expanded field
-    registry, and the generic About/standard paths are the fallback. Every
-    candidate is deduped by path, so a sitemap entry and a nav link never cost
-    two fetches of the same page.
-    """
-    ranked: dict[str, tuple[int, str]] = {}
+    """Candidate pages for this crawl, best evidence first (see page_selection)."""
+    candidates: list[tuple[str, str]] = [(kind, url) for kind, url in nav_links.items()]
     present_kinds = set(nav_links)
-
-    def offer(kind: str, url: str) -> None:
-        path = (urlparse(url).path or "/").rstrip("/") or "/"
-        if path == "/":
-            return
-        rank = (
-            _PAGE_KIND_ORDER.index(kind)
-            if kind in _PAGE_KIND_ORDER else len(_PAGE_KIND_ORDER)
-        )
-        existing = ranked.get(path)
-        if existing is None or rank < existing[0]:
-            ranked[path] = (rank, url)
-
-    for kind, url in nav_links.items():
-        offer(kind, url)
     for url, anchor in _internal_links(home.body, home.url, domain):
         kind = _page_kind(url, anchor)
         if kind:
             present_kinds.add(kind)
-            offer(kind, url)
+            candidates.append((kind, url))
     for url in sitemap_urls:
         kind = _page_kind(url)
         if kind:
-            offer(kind, url)
+            candidates.append((kind, url))
     for kind in ("about", "team", "contact"):
-        if kind in present_kinds:
+        if kind in present_kinds or any(k == kind for k, _u in candidates):
             continue
         # One conventional path per missing kind: a guess is worth a single
         # request, not five that all 404.
-        for path in _STANDARD_PATHS[kind][:1]:
-            offer(kind, home.url.rstrip("/") + path)
-    ordered = sorted(ranked.items(), key=lambda item: (item[1][0], item[0]))
-    return [
-        (_page_kind(url) or "other", url)
-        for _path, (_rank, url) in ordered
-    ]
+        candidates.append((kind, home.url.rstrip("/") + _STANDARD_PATHS[kind][0]))
+    return page_selection.choose(
+        candidates, home_url=home.url, kind_segments=_PAGE_KIND_SEGMENTS, recency=recency)
+
+
+def _linked_from(page: FetchedPage, domain: str, home_url: str) -> list[tuple[str, str]]:
+    """Leadership and appointment pages linked from a page just read."""
+    found: list[tuple[str, str]] = []
+    for url, anchor in _internal_links(page.body, page.url, domain):
+        kind = _page_kind(url, anchor)
+        if page_selection.is_foreign_copy(url, home_url):
+            continue
+        if kind == "team" or (kind == "news" and page_selection.is_notable_news(url)):
+            found.append((kind, url))
+    return sorted(found, key=lambda item: item[0] != "team")
 
 
 def _organization_nodes(pages: list[FetchedPage]):

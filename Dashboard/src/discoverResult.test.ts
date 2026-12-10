@@ -29,7 +29,8 @@ describe("describeDiscoverResult", () => {
     expect(result.tone).toBe("success");
     expect(result.message).toContain("partially researched");
     expect(result.message).toContain("completed with unavailable fields");
-    expect(result.message).toContain("needs review");
+    expect(result.message).toContain("review.example: completed with unavailable fields");
+    expect(result.message).not.toMatch(/needs? review/);
     // Field-validation text stays in field-level details/diagnostics, never
     // in the run summary (see prompt.txt section 3).
     expect(result.message).not.toContain("Source URL missing");
@@ -95,7 +96,7 @@ describe("describeDiscoverResult", () => {
     expect(result.tone).toBe("error");
     expect(result.message).toContain("4 companies discovered");
     expect(result.message).toContain("4 scored");
-    expect(result.message).toContain("3 need review");
+    expect(result.message).toContain("3 completed with unavailable fields");
     expect(result.message).toContain("request timed out");
     expect(result.message).not.toContain("ungrounded_response");
     expect(result.message).not.toContain("supporting URL");

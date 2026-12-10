@@ -65,7 +65,9 @@ from .usage_tracker import classify_error
 ENRICH_CONCURRENCY = max(1, int(os.environ.get("RESEARCH_ENRICH_CONCURRENCY", "2") or 2))
 
 ProgressFn = Callable[[str, int, int, str], None]
-ENRICH_TIMEOUT_SECONDS = 180.0
+# One grounded request with search and thinking often takes two to three
+# minutes; a shorter limit throws away an answer that was about to arrive.
+ENRICH_TIMEOUT_SECONDS = float(os.environ.get("RESEARCH_ENRICH_TIMEOUT_SECONDS", "300"))
 # Bump when zero-evidence recovery semantics change. A versioned checkpoint
 # may be retried once by a newer worker even if an older worker already
 # recorded an empty needs_review result.
@@ -669,6 +671,9 @@ async def _enrich_all(
                 "employee_count", "revenue", "funding", "classification_evidence",
                 "research_evidence", "research_outcomes", "description", "industry",
                 "hq_state",
+                # Where its jobs were found before: a site that cannot be read
+                # today must not erase that.
+                "careers_url", "ats_provider", "ats_token", "ats_detected_by",
             ):
                 setattr(company, field, getattr(existing, field))
         checkpoint = checkpoint_load(f"enrich:{c.domain}") if checkpoint_load else None

@@ -58,7 +58,7 @@ export function AssessmentFilterControls({
       <label>Evidence
         <select aria-label="Filter by evidence status" value={filters.evidenceStatus} onChange={(e) => update("evidenceStatus", e.target.value as AssessmentFilters["evidenceStatus"])}>
           <option value="">Any evidence status</option>
-          {(["verified", "inferred", "unavailable"] as const).map((value) => <option value={value} key={value}>{formatAssessmentValue(value)}</option>)}
+          {(["verified", "unavailable"] as const).map((value) => <option value={value} key={value}>{formatAssessmentValue(value)}</option>)}
         </select>
       </label>
     </div>

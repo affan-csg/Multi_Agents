@@ -48,6 +48,13 @@ def _observe(url: str, fetched_at: float) -> None:
         current[0].setdefault(url, fetched_at)
 
 
+# A network failure or a refusal says the request failed, not that the page does
+# not exist. It is reused briefly so one run does not hammer the host, never for
+# the whole cache lifetime: one blocked fetch used to hide a careers page for a week.
+_TRANSIENT_STATUSES = frozenset({0, 403})
+_TRANSIENT_TTL_SECONDS = 3600
+
+
 class Fetcher:
     def __init__(
         self,
@@ -95,9 +102,13 @@ class Fetcher:
         if not p.exists() or (time.time() - p.stat().st_mtime) > limit:
             return None
         try:
-            return json.loads(p.read_text(encoding="utf-8"))
+            entry = json.loads(p.read_text(encoding="utf-8"))
         except (json.JSONDecodeError, OSError):
             return None
+        if (isinstance(entry, dict) and entry.get("status") in _TRANSIENT_STATUSES
+                and (time.time() - p.stat().st_mtime) > _TRANSIENT_TTL_SECONDS):
+            return None
+        return entry
 
     def _write_cache(self, key: str, url: str, status: int, body: str,
                      final_url: Optional[str] = None) -> None:

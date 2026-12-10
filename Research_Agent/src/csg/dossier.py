@@ -5,10 +5,11 @@ already persisted -- field outcomes, evidence items, the run summary, the
 reconciliation report, job postings -- and arranges it into sections. It never
 calls a provider, never re-derives a fact, and never fills a gap with a guess:
 
-* every fact carries its own status and, when one exists, the source URL,
-  excerpt, source tier, confidence and retrieval date that back it;
-* a field with no stored value is reported as unavailable/rejected/not
-  applicable with the recorded reason, not silently omitted;
+* every value research returned is shown as Verified (``csg/found_values.py``)
+  with, when they exist, the source URL, excerpt, source tier, confidence and
+  retrieval date that came with it;
+* a field with no value is reported as Not Found (or Not applicable), not
+  silently omitted;
 * conflicting candidates and superseded values are shown next to the value that
   currently stands, so a disagreement stays visible for review.
 
@@ -31,7 +32,7 @@ from datetime import datetime, timezone
 from urllib.parse import urlparse
 from typing import Any, Iterable, Optional
 
-from . import hiring_signals, references, research_fields
+from . import consistency, found_values, hiring_signals, recency, references, research_fields, source_links, titles
 from .models import size_text
 from .discovery import research
 from .models import Company
@@ -57,7 +58,7 @@ _SECTIONS: tuple[tuple[str, str, str], ...] = (
     (SECTION_HIRING, "Hiring & workforce",
      "Size, open roles, hiring signals and service-delivery evidence."),
     (SECTION_QUALITY, "Research quality & evidence",
-     "What was verified, what was carried forward, what failed, and which sources were used."),
+     "What was found, what was not, and which sources were used."),
 )
 
 # field -> (section, label). Ordered as a reader should read them.
@@ -116,48 +117,6 @@ FIELD_CATALOG: dict[str, tuple[str, str]] = {
     "pricing_url": (SECTION_HIRING, "Pricing page"),
 }
 
-STATUS_LABELS = {
-    "accepted_and_mapped": "Verified",
-    "carried_forward": "Carried forward from an earlier run",
-    "discovery_hint_unverified": "Unverified discovery hint",
-    "found_but_rejected": "Found, but refused by validation",
-    "searched_but_not_found": "Not found — searched, no supported value",
-    "not_returned": "Provider failure — no answer received",
-    "not_searched": "Not researched",
-    "not_applicable": "Not applicable",
-    "site_unreachable": "Unavailable — official site could not be read",
-    "stored_legacy": "Stored from an earlier research model",
-}
-# Verified in different ways: kept apart so a reader can tell which is which.
-LABEL_PAGE_VERIFIED = "Verified on the source page"
-LABEL_OWN_SITE = "Verified on the company's own site"
-LABEL_CANDIDATE = "Found — not yet verified"
-# Accepted on the first answer: the model gave a value and a source URL, but the search
-# grounding did not tie the one to the other. Shown, never called verified.
-LABEL_MODEL_REPORTED = "Reported by the model — not verified"
-LABEL_REFUSED = "Found — refused by validation"
-LABEL_PROVIDER_FAILED = "Provider failure — research did not finish"
-
-STATUS_TONES = {
-    "accepted_and_mapped": "verified",
-    "carried_forward": "carried",
-    "discovery_hint_unverified": "hint",
-    "found_but_rejected": "rejected",
-    "searched_but_not_found": "unavailable",
-    "not_returned": "provider_failed",
-    "not_searched": "unavailable",
-    "not_applicable": "not_applicable",
-    "site_unreachable": "unavailable",
-    "stored_legacy": "carried",
-}
-
-# A rejection for these reasons means the claim could not be tied to a source,
-# not that it was wrong; the value is still worth a reviewer's time.
-_UNVERIFIED_CODES = frozenset({
-    "grounding_unavailable", "url_not_in_grounding", "segment_does_not_state_claim",
-    "claim_not_in_excerpt", "validation_failed", "rejected",
-})
-
 TIER_LABELS = {
     1: "Tier 1 — the company itself",
     2: "Tier 2 — first-party disclosure",
@@ -165,16 +124,19 @@ TIER_LABELS = {
     4: "Tier 4 — unclassified source",
 }
 
-_VERIFIED = {"accepted_and_mapped", "stored_legacy"}
-_SUCCESS_STATUSES = {"accepted_and_mapped", "carried_forward", "stored_legacy"}
+# A field in one of these states keeps its value in evidence when no outcome or
+# company attribute holds it.
+_STORED = {"accepted_and_mapped", "carried_forward", "stored_legacy"}
+# tone -> label. These three are the only states a reader sees.
+_TONE_LABELS = {
+    "verified": found_values.VERIFIED,
+    "unavailable": found_values.NOT_FOUND,
+    "not_applicable": found_values.NOT_APPLICABLE,
+}
 
 
 def _now(generated_at: Optional[datetime]) -> str:
     return (generated_at or datetime.now(timezone.utc)).isoformat()
-
-
-def _status_label(status: str) -> str:
-    return STATUS_LABELS.get(status, status.replace("_", " ").capitalize())
 
 
 def _display(value: Any) -> Optional[str]:
@@ -308,59 +270,14 @@ def _conflicts(outcome: dict[str, Any]) -> list[dict[str, Any]]:
     return rendered
 
 
-def _evidence_path(outcome: dict[str, Any]) -> str:
-    """How an accepted field was established: by the search provider's grounding,
-    by reading the page it cites, or by reading the company's own site."""
-    verification = outcome.get("verification")
-    if verification == "page_verified":
-        return "page_verified"
-    if verification == "official_site_fetch":
-        return "official_site"
-    if verification == "model_reported":
-        return "model_reported"
-    return "grounded"
-
-
-def _candidate_view(outcome: dict[str, Any]) -> Optional[dict[str, Any]]:
-    """A value that was found and not accepted, as a reviewer should see it."""
-    found = outcome.get("candidate")
-    if not isinstance(found, dict) or found.get("value") in (None, "", [], {}):
-        return None
-    check = found.get("verification") if isinstance(found.get("verification"), dict) else {}
-    again = outcome.get("reground") if isinstance(outcome.get("reground"), dict) else {}
-    second = [
-        {"display": _display(a.get("value")), "source_url": a.get("source_url"), "excerpt": a.get("excerpt")}
-        for a in (found.get("second_attempts") or [])
-        if isinstance(a, dict) and a.get("value") not in (None, "", [], {})
-    ]
-    return {
-        **({"reground": {"result": again.get("result"), "answers": second}} if again or second else {}),
-        "value": found.get("value"),
-        "display": _display(found.get("value")),
-        "source_url": found.get("source_url"),
-        "excerpt": found.get("excerpt"),
-        "reason": found.get("reason") or outcome.get("reason"),
-        "reason_code": found.get("reason_code") or outcome.get("reason_code") or "",
-        "page_check": check.get("result"),
-        "page_check_reason": check.get("reason"),
-        "checked_at": check.get("checked_at") or found.get("captured_at"),
-    }
-
-
-def _provider_failed(company: Company) -> bool:
-    """A stage never got its answer, so fields it owed are not researched, not absent."""
-    summary = company.research_outcomes.get("_summary")
-    summary = summary if isinstance(summary, dict) else {}
-    return bool(summary.get("failure_reason") or summary.get("stage_failures"))
-
-
 def _field_entry(company: Company, field: str) -> Optional[dict[str, Any]]:
-    """One dossier fact, with the evidence that supports it."""
+    """One dossier fact, with the evidence that came with it."""
     section, label = FIELD_CATALOG[field]
     outcome = company.research_outcomes.get(field)
     outcome = outcome if isinstance(outcome, dict) else {}
     status = str(outcome.get("status") or "")
     payload = _core_payload(company, field)
+    found = found_values.candidate(outcome) or {}
 
     value = outcome.get("value")
     if value in (None, "", [], {}):
@@ -368,10 +285,12 @@ def _field_entry(company: Company, field: str) -> Optional[dict[str, Any]]:
     if value not in (None, "", [], {}) and not status:
         # A stored value with no outcome row predates per-field outcomes.
         status = "stored_legacy"
+    if value in (None, "", [], {}):
+        value = found.get("value")
 
     evidence = _evidence_items(company, field)
     best = _best_evidence(evidence)
-    if value in (None, "", [], {}) and best is not None and status in _VERIFIED:
+    if value in (None, "", [], {}) and best is not None and status in _STORED:
         value = _claim_for(best, field)
     display = _display(value)
     if field == "employee_range" and company.employee_count is not None:
@@ -379,30 +298,29 @@ def _field_entry(company: Company, field: str) -> Optional[dict[str, Any]]:
         shown = size_text(company.employee_count)
         if shown:
             display = f"{shown} employees" + (" (stated band)" if company.employee_count.range else "")
+    # A newer funding event, a new owner or a differing live count is shown
+    # beside the stored value, which stays as it was.
+    display = recency.display_note(company, field, display)
+    display = consistency.display_note(company, field, display)
 
-    if not display and status not in {"not_applicable"}:
-        if status:
-            label_text, tone = _status_label(status), STATUS_TONES.get(status, "unavailable")
-            candidate = _candidate_view(outcome)
-            if candidate is not None:
-                # Found, not accepted: shown beside the verified facts, never as one of them.
-                recoverable = candidate["reason_code"] in _UNVERIFIED_CODES
-                label_text = LABEL_CANDIDATE if recoverable else LABEL_REFUSED
-                tone = "candidate"
-            elif status == "not_searched" and _provider_failed(company):
-                label_text, tone = LABEL_PROVIDER_FAILED, "provider_failed"
-            return {
-                "field": field, "label": label, "section": section,
-                "status": status, "status_label": label_text,
-                "tone": tone,
-                "value": None, "display": None, "reason": outcome.get("reason"),
-                "source_url": None, "excerpt": None, "source_tier": None,
-                "source_tier_label": None, "confidence": None, "retrieved_at": None,
-                "evidence_count": len(evidence), "claims": [], "conflicts": [],
-                "superseded": [], "conflict": False,
-                **({"candidate": candidate} if candidate is not None else {}),
-            }
+    if status == "not_applicable":
+        tone = "not_applicable"
+    elif display:
+        tone = "verified"
+    elif status:
+        tone = "unavailable"
+    else:
         return None
+    if tone == "unavailable":
+        return {
+            "field": field, "label": label, "section": section,
+            "status": status, "status_label": _TONE_LABELS[tone], "tone": tone,
+            "value": None, "display": None, "reason": None,
+            "source_url": None, "excerpt": None, "source_tier": None,
+            "source_tier_label": None, "confidence": None, "retrieved_at": None,
+            "evidence_count": len(evidence), "claims": [], "conflicts": [],
+            "superseded": [], "conflict": False,
+        }
 
     tier = outcome.get("source_tier")
     if not isinstance(tier, int):
@@ -410,34 +328,38 @@ def _field_entry(company: Company, field: str) -> Optional[dict[str, Any]]:
     confidence = outcome.get("confidence") or (best or {}).get("confidence") or payload.get("confidence")
     source_url = (
         outcome.get("source_url") or (best or {}).get("source_url") or payload.get("url")
+        or found.get("source_url")
     )
-    excerpt = (best or {}).get("excerpt") or outcome.get("excerpt")
+    excerpt = (best or {}).get("excerpt") or outcome.get("excerpt") or found.get("excerpt")
+    # A cited page that is gone is replaced by another source for the same field.
+    # With no other, the value and its address stay, and the reader is told.
+    gone = source_links.dead(company)
+    broken = source_url in gone
+    if broken:
+        other = _best_evidence([item for item in evidence
+                                if item.get("source_url") and item["source_url"] not in gone])
+        if other is not None:
+            source_url, excerpt, broken = other["source_url"], other.get("excerpt"), False
+        elif display and field != "official_website":
+            display = f"{display} · the cited page no longer opens"
     retrieved_at = (
         outcome.get("checked_at") or (best or {}).get("retrieved_at") or payload.get("fetched_at")
+        or found.get("captured_at")
     )
     conflicts = _conflicts(outcome)
-    cited = (references.field_references(company.model_dump(mode="json"), field)
-             if status in {"accepted_and_mapped", "carried_forward"} else {})
-    path = _evidence_path(outcome) if status == "accepted_and_mapped" else None
     return {
-        **cited,
+        **(_citations(company, field) if status in {"accepted_and_mapped", "carried_forward"} else {}),
         "field": field,
         "label": label,
         "section": section,
         "status": status or "stored_legacy",
-        "status_label": {
-            "page_verified": LABEL_PAGE_VERIFIED, "official_site": LABEL_OWN_SITE,
-            "model_reported": LABEL_MODEL_REPORTED,
-        }.get(path or "", _status_label(status or "stored_legacy")),
-        "evidence_path": path,
-        **({"regrounded": True} if isinstance(outcome.get("regrounded"), dict) else {}),
-        "tone": "page_verified" if path in ("page_verified", "official_site")
-        else "model_reported" if path == "model_reported"
-        else STATUS_TONES.get(status or "stored_legacy", "carried"),
+        "status_label": _TONE_LABELS[tone],
+        "tone": tone,
         "value": value,
         "display": display,
-        "reason": outcome.get("reason") or payload.get("source"),
+        "reason": outcome.get("reason") if tone == "not_applicable" else None,
         "source_url": source_url,
+        "source_link_broken": broken,
         "excerpt": excerpt,
         "source_tier": tier,
         "source_tier_label": TIER_LABELS.get(tier) if isinstance(tier, int) else None,
@@ -449,6 +371,26 @@ def _field_entry(company: Company, field: str) -> Optional[dict[str, Any]]:
         "superseded": outcome.get("superseded") or [],
         "conflict": bool(conflicts),
     }
+
+
+def _citations(company: Company, field: str) -> dict[str, Any]:
+    """Who published a fact and where, without grading how well it was checked."""
+    cited = references.field_references(company.model_dump(mode="json"), field)
+    gone = source_links.dead(company)
+    return {
+        "attribution": cited["attribution"],
+        "attribution_label": cited["attribution_label"],
+        # Pages that still open come first.
+        "references": [
+            {**ref, "reason": "This page no longer opens" if ref.get("url") in gone else None}
+            for ref in sorted(cited["references"], key=lambda r: r.get("url") in gone)
+        ],
+    }
+
+
+def _person_entry(name: str, title: str) -> tuple[str, tuple[str, ...]]:
+    """One person in one role, however either is spelled."""
+    return titles.person_key(name), tuple(sorted(titles.parts(title)))
 
 
 def _people(company: Company, field: str = "leadership") -> list[dict[str, Any]]:
@@ -471,11 +413,15 @@ def _people(company: Company, field: str = "leadership") -> list[dict[str, Any]]
             title = str(candidate.get("title") or "").strip()
             if not name:
                 continue
-            key = (name.casefold(), title.casefold())
+            key = _person_entry(name, title)
             if key in seen:
                 continue
             seen.add(key)
             tier = item.get("source_tier")
+            # Someone announced but not yet in the job is never listed as current.
+            incoming = field == "leadership" and not recency.has_started(item)
+            if incoming:
+                title = f"{title} (starts {item['starts']})".strip()
             people.append({
                 "name": name,
                 "title": title or None,
@@ -487,8 +433,54 @@ def _people(company: Company, field: str = "leadership") -> list[dict[str, Any]]
                 "source_tier_label": TIER_LABELS.get(tier) if isinstance(tier, int) else None,
                 "confidence": item.get("confidence"),
                 "retrieved_at": item.get("retrieved_at"),
+                "appointed": item.get("appointed"),
+                **({"status": "incoming", "starts": item["starts"]} if incoming else {}),
             })
+    found = found_values.candidate(company.research_outcomes.get(field)) or {}
+    for candidate in found.get("people") or []:
+        name = str(candidate.get("name") or "").strip()
+        title = str(candidate.get("title") or "").strip()
+        if not name or _person_entry(name, title) in seen:
+            continue
+        seen.add(_person_entry(name, title))
+        people.append({
+            "name": name, "title": title or None, "bio": None, "profile_url": None,
+            "source_url": candidate.get("source_url"), "excerpt": candidate.get("excerpt"),
+            "source_tier": None, "source_tier_label": None, "confidence": None,
+            "retrieved_at": found.get("captured_at"),
+        })
+    gone = source_links.dead(company)
+    people = _one_per_person(people, gone)
+    for person in people:
+        if person.get("source_url") in gone:
+            person["source_link_broken"] = True
     return people
+
+
+def _one_per_person(people: list[dict[str, Any]], gone: frozenset[str]) -> list[dict[str, Any]]:
+    """One entry for each person, however many sources named them and however
+    they spelled the name. The best-ranked source's spelling and citation lead,
+    a page that still opens before one that does not; a role only another
+    source gives is added to the title."""
+    merged: list[dict[str, Any]] = []
+    for person in people:
+        index = next((
+            i for i, held in enumerate(merged)
+            if held.get("status") == person.get("status")
+            and titles.same_person(held["name"], held["title"], person["name"], person["title"])), None)
+        if index is None:
+            merged.append(person)
+            continue
+        first, second = merged[index], person
+        if ((second.get("source_url") in gone, second.get("source_tier") or 9)
+                < (first.get("source_url") in gone, first.get("source_tier") or 9)):
+            first, second = second, first
+        keep = dict(first)
+        keep["title"] = titles.combined_title(first["title"] or "", second["title"] or "") or None
+        for field in ("bio", "profile_url", "appointed"):
+            keep[field] = first.get(field) or second.get(field)
+        merged[index] = keep
+    return merged
 
 
 def _practice_areas(postings: Iterable[Any]) -> list[dict[str, Any]]:
@@ -525,7 +517,7 @@ def _section_entries(
                 "label": "Executives",
                 "section": SECTION_LEADERSHIP,
                 "status": "accepted_and_mapped",
-                "status_label": _status_label("accepted_and_mapped"),
+                "status_label": found_values.VERIFIED,
                 "tone": "verified",
                 "value": people,
                 "display": f"{len(people)} named executive(s)",
@@ -542,23 +534,6 @@ def _section_entries(
                 "claims": [], "conflicts": [], "superseded": [], "conflict": False,
                 "people": people,
             })
-    if section == SECTION_LEADERSHIP:
-        candidate = _candidate_view(company.research_outcomes.get("leadership") or {})
-        if candidate is not None:
-            entries.insert(1 if _people(company) else 0, {
-                "field": "leadership_candidates",
-                "label": "Executives named, not yet verified",
-                "section": SECTION_LEADERSHIP,
-                "status": "found_but_rejected",
-                "status_label": LABEL_CANDIDATE if candidate["reason_code"] in _UNVERIFIED_CODES else LABEL_REFUSED,
-                "tone": "candidate",
-                "value": None, "display": None, "reason": candidate["reason"],
-                "source_url": candidate["source_url"], "excerpt": candidate["excerpt"],
-                "source_tier": None, "source_tier_label": None, "confidence": None,
-                "retrieved_at": candidate["checked_at"], "evidence_count": 0,
-                "claims": [], "conflicts": [], "superseded": [], "conflict": False,
-                "candidate": candidate,
-            })
     if section == SECTION_HIRING:
         areas = _practice_areas(postings)
         if areas:
@@ -567,8 +542,8 @@ def _section_entries(
                 "label": "Practice areas in open roles",
                 "section": SECTION_HIRING,
                 "status": "accepted_and_mapped",
-                "status_label": "Derived from stored job postings",
-                "tone": "carried",
+                "status_label": found_values.VERIFIED,
+                "tone": "verified",
                 "value": areas,
                 "display": ", ".join(f"{item['area']} ({item['open_roles']})" for item in areas),
                 "reason": "counted from job postings already stored for this company",
@@ -581,96 +556,38 @@ def _section_entries(
 
 
 def _coverage(entries: list[dict[str, Any]]) -> dict[str, int]:
-    coverage = {
-        "considered": len(entries), "verified": 0, "page_verified": 0, "model_reported": 0,
-        "carried": 0, "candidate": 0, "rejected": 0, "unavailable": 0, "provider_failed": 0,
-        "not_applicable": 0, "conflicting": 0,
+    return {
+        "considered": len(entries),
+        **{tone: sum(1 for e in entries if e.get("tone") == tone) for tone in _TONE_LABELS},
+        "conflicting": sum(1 for e in entries if e.get("conflict")),
     }
-    for entry in entries:
-        tone = entry.get("tone")
-        if tone == "model_reported":
-            coverage["model_reported"] += 1      # accepted, but never counted as verified
-        elif tone == "verified":
-            coverage["verified"] += 1
-        elif tone == "page_verified":
-            coverage["page_verified"] += 1
-            coverage["verified"] += 1            # still verified; the key says how
-        elif tone == "carried":
-            coverage["carried"] += 1
-        elif tone == "candidate":
-            coverage["candidate"] += 1
-        elif tone == "rejected":
-            coverage["rejected"] += 1
-        elif tone == "provider_failed":
-            coverage["provider_failed"] += 1
-        elif tone == "not_applicable":
-            coverage["not_applicable"] += 1
-        elif tone == "unavailable":
-            coverage["unavailable"] += 1
-        if entry.get("conflict"):
-            coverage["conflicting"] += 1
-    return coverage
 
 
 def _quality_section(company: Company) -> dict[str, Any]:
-    """Every recorded status, grouped, so nothing silently disappears."""
+    """Every researched field, grouped, so nothing silently disappears."""
     groups: dict[str, list[dict[str, Any]]] = {}
-    for field, (section, label) in FIELD_CATALOG.items():
-        outcome = company.research_outcomes.get(field)
-        outcome = outcome if isinstance(outcome, dict) else {}
-        status = str(outcome.get("status") or "")
-        payload = _core_payload(company, field)
-        if not status and payload.get("value") in (None, "", [], {}):
+    entries: list[dict[str, Any]] = []
+    for field in FIELD_CATALOG:
+        entry = _field_entry(company, field)
+        if entry is None:
             continue
-        if not status:
-            status = "stored_legacy"
-        evidence = _evidence_items(company, field)
-        best = _best_evidence(evidence)
-        tier = outcome.get("source_tier")
-        if not isinstance(tier, int):
-            tier = (best or {}).get("source_tier")
-        groups.setdefault(status, []).append({
-            "field": field,
-            "label": label,
-            "section": section,
-            "reason": outcome.get("reason") or payload.get("source"),
-            "source_url": outcome.get("source_url") or (best or {}).get("source_url"),
-            "source_tier": tier,
-            "source_tier_label": TIER_LABELS.get(tier) if isinstance(tier, int) else None,
-            "evidence_count": len(evidence),
-            "conflict": bool(outcome.get("conflicts")),
-            "model_reported": outcome.get("verification") == "model_reported",
+        entries.append(entry)
+        groups.setdefault(entry["tone"], []).append({
+            key: entry.get(key) for key in (
+                "field", "label", "section", "reason", "source_url", "source_tier",
+                "source_tier_label", "evidence_count", "conflict",
+            )
         })
-    model_reported = sum(1 for f in groups.get("accepted_and_mapped", []) if f.get("model_reported"))
     return {
         "id": SECTION_QUALITY,
         "title": dict((s[0], s[1]) for s in _SECTIONS)[SECTION_QUALITY],
         "subtitle": dict((s[0], s[2]) for s in _SECTIONS)[SECTION_QUALITY],
         "entries": [],
         "groups": [
-            {
-                "status": status,
-                "label": _status_label(status),
-                "tone": STATUS_TONES.get(status, "unavailable"),
-                "fields": fields,
-            }
-            for status, fields in sorted(groups.items(), key=lambda item: item[0])
+            {"status": tone, "label": label, "tone": tone, "fields": groups[tone]}
+            for tone, label in _TONE_LABELS.items() if tone in groups
         ],
-        "coverage": {
-            "considered": sum(len(fields) for fields in groups.values()),
-            "verified": len(groups.get("accepted_and_mapped", [])) - model_reported,
-            "model_reported": model_reported,
-            "carried": len(groups.get("carried_forward", [])) + len(groups.get("stored_legacy", [])),
-            "rejected": len(groups.get("found_but_rejected", [])),
-            "not_applicable": len(groups.get("not_applicable", [])),
-            "unavailable": sum(
-                len(groups.get(status, [])) for status in (
-                    "searched_but_not_found", "not_returned", "not_searched",
-                    "site_unreachable", "discovery_hint_unverified",
-                )
-            ),
-            "conflicting": sum(1 for fields in groups.values() for f in fields if f["conflict"]),
-        },
+        "coverage": _coverage(entries),
     }
 
 

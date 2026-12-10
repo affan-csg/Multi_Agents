@@ -193,7 +193,7 @@ def test_every_fact_keeps_its_evidence_and_source_quality():
     assert all(source["url"] for source in result["sources"])
 
 
-def test_unavailable_rejected_and_not_applicable_fields_are_explained():
+def test_missing_and_not_applicable_fields_are_told_apart():
     company = _researched_company()
 
     result = dossier.build_dossier(company)
@@ -207,8 +207,9 @@ def test_unavailable_rejected_and_not_applicable_fields_are_explained():
     assert financials["arr"]["tone"] == "unavailable"
     leadership = {entry["field"]: entry for entry in result["sections"][2]["entries"]}
     assert leadership["founders"]["status"] == "found_but_rejected"
-    assert leadership["founders"]["tone"] == "rejected"
-    assert "grounding" in leadership["founders"]["reason"]
+    # Refused with no value kept: there is nothing to show.
+    assert leadership["founders"]["status_label"] == "Not Found"
+    assert leadership["founders"]["display"] is None and leadership["founders"]["reason"] is None
 
 
 def test_leadership_people_keep_bio_and_profile_url():
@@ -271,17 +272,14 @@ def test_practice_areas_are_counted_from_stored_postings():
     assert hiring["practice_areas"]["reason"].startswith("counted from job postings")
 
 
-def test_quality_section_groups_every_recorded_status():
+def test_quality_section_groups_every_researched_field():
     company = _researched_company()
 
     result = dossier.build_dossier(company)
 
     groups = {group["status"]: group for group in result["sections"][5]["groups"]}
-    assert "accepted_and_mapped" in groups
-    assert "not_applicable" in groups
-    assert "found_but_rejected" in groups
-    assert "carried_forward" in groups
-    assert "legal_name" in [field["field"] for field in groups["accepted_and_mapped"]["fields"]]
+    assert [g["label"] for g in groups.values()] == ["Verified", "Not Found", "Not applicable"]
+    assert "legal_name" in [field["field"] for field in groups["verified"]["fields"]]
     assert result["quality"]["evidence_items"] == len(company.research_evidence)
     assert result["quality"]["site_status"] == "ok"
 
@@ -302,7 +300,7 @@ def test_a_company_with_no_research_yields_no_invented_facts():
             assert entry["status"]
 
 
-def test_stored_values_without_outcome_rows_are_labelled_legacy():
+def test_stored_values_without_outcome_rows_are_shown_as_verified():
     company = Company(
         domain="legacy.example", name="Legacy",
         revenue=ProvenanceValue(value="$5M", source="manual_entry", method="reported"),
@@ -313,7 +311,7 @@ def test_stored_values_without_outcome_rows_are_labelled_legacy():
     financials = {entry["field"]: entry for entry in result["sections"][3]["entries"]}
     assert financials["revenue"]["status"] == "stored_legacy"
     assert financials["revenue"]["display"] == "$5M"
-    assert "earlier research model" in financials["revenue"]["status_label"]
+    assert financials["revenue"]["status_label"] == "Verified"
 
 
 def test_limitations_come_only_from_recorded_conditions():

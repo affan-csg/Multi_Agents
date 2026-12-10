@@ -93,9 +93,7 @@ async def _process_one(
     # --- stage 1: detect ATS (unchanged -- cheap, cached, highest precision) ---
     # Stored tokens are hints only: the source page and owner token are
     # revalidated on every run before any board postings are admitted.
-    ats_result: Optional[tuple] = await ats.detect(
-        fetcher, company.domain, company.name, careers_url=company.careers_url,
-    )
+    ats_result: Optional[tuple] = await ats.detect_for_company(fetcher, company)
     if ensure_owned:
         ensure_owned()
 
@@ -182,7 +180,7 @@ async def _process_one(
     if ensure_owned:
         ensure_owned()
     db.upsert_company(conn, company)
-    if ats_result is None:
+    if ats_result is None and not company.ats_provider:
         conn.update("companies", {
             "ats_provider": None, "ats_token": None, "ats_detected_by": None,
         }, domain=f"eq.{company.domain}")

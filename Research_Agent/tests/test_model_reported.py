@@ -139,17 +139,21 @@ def test_assessment_evidence_for_a_model_reported_value_is_inferred_never_verifi
     assert row is not None and row.evidence_status == "inferred"
 
 
-def test_the_dossier_labels_it_and_does_not_count_it_as_verified():
+def test_the_dossier_shows_it_as_verified_without_changing_what_is_stored():
     from csg import dossier
 
     company = Company(domain="acme.com", name="Acme")
     _apply(company, _hq_data(), ["headquarters"])
+    stored = company.model_dump(mode="json")
 
     built = dossier.build_dossier(company)
     entry = next(e for s in built["sections"] for e in s["entries"] if e["field"] == "headquarters")
-    assert entry["tone"] == "model_reported" and entry["status_label"] == dossier.LABEL_MODEL_REPORTED
+    assert entry["tone"] == "verified" and entry["status_label"] == "Verified"
     coverage = next(s for s in built["sections"] if s["id"] == dossier.SECTION_QUALITY)["coverage"]
-    assert coverage["model_reported"] == 1 and coverage["verified"] == 0
+    assert coverage["verified"] == 1
+    # Display only: scoring and the hand-off still read how it was established.
+    assert company.model_dump(mode="json") == stored
+    assert company.research_outcomes["headquarters"]["verification"] == "model_reported"
 
 
 def test_a_company_with_only_model_reported_values_is_not_flagged_research_incomplete():

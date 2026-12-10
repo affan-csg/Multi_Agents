@@ -54,7 +54,7 @@ RETRY_UNREAD_AFTER = timedelta(days=1)
 _HOLDS_ENOUGH = ("technology_stack",)
 
 _ATS_HOSTS = ("greenhouse.io", "ashbyhq.com", "lever.co", "workable.com", "myworkdayjobs.com",
-              "smartrecruiters.com", "bamboohr.com", "rippling.com")
+              "smartrecruiters.com", "bamboohr.com", "rippling.com", "oraclecloud.com")
 # A technology in a job description counts only where it is asked for.
 _REQUIREMENT = re.compile(
     r"\b(?:experience|proficien\w+|knowledge|familiar\w*|expertise|skill\w*|years|hands[- ]on|we use"
@@ -225,7 +225,8 @@ def _subject_for(company: Company, aliases: Iterable[str]) -> Callable[[str], cm
         own_site = any(site_profile._host_allowed(host, d) for d in (company.domain, *aliases))
         segments = [s.lower() for s in parsed.path.split("/") if s]
         own_board = bool(token) and any(host.endswith(h) for h in _ATS_HOSTS) and (
-            token in segments[:2] or host.split(".")[0] == token)
+            token in segments[:2] or host.split(".")[0] == token
+            or token.startswith(f"{host}/"))   # an Oracle board's token is "host/site"
         tier = 1 if own_site or own_board else _source_quality_tier(url, company.domain, set(aliases))
         return cm.Subject(names=names, domain=company.domain, controlled=own_site or own_board, tier=tier)
 

@@ -330,37 +330,9 @@ export interface HiringSignals {
   note: string;
 }
 
-/** A value the provider found that did not pass validation. Shown beside the verified facts, never as one. */
-export interface ResearchCandidate {
-  value: unknown;
-  display?: string | null;
-  source_url?: string | null;
-  excerpt?: string | null;
-  reason?: string | null;
-  reason_code: string;
-  /** What reading the cited page found: confirmed, not_stated, unavailable, ... */
-  page_check?: string | null;
-  page_check_reason?: string | null;
-  checked_at?: string | null;
-  /** A second, independent search for a stage whose first answer could not be tied to a source. */
-  reground?: {
-    result?: string | null;
-    answers: { display?: string | null; source_url?: string | null; excerpt?: string | null }[];
-  };
-}
-
-export type DossierEvidencePath = "grounded" | "page_verified" | "official_site";
-
 export interface ResearchDossierEntry {
-  candidate?: ResearchCandidate;
-  /** Accepted from an independent second search after the first answer could not be grounded. */
-  regrounded?: boolean;
-  evidence_path?: DossierEvidencePath | null;
-  grade?: "supported" | "corroborated" | "partial" | "weak" | "historical" | "contradicted";
-  grade_label?: string;
   attribution?: "corroborated" | "independently_reported" | "company_reported" | "none";
   attribution_label?: string;
-  evidence_class?: string;
   references?: FactReference[];
   field: string;
   label: string;
@@ -392,15 +364,8 @@ export interface ResearchDossierSection {
   subtitle?: string;
   entries: ResearchDossierEntry[];
   coverage?: {
-    considered: number; verified: number; carried: number; rejected: number;
-    unavailable: number; not_applicable: number; conflicting: number;
-    /** Of `verified`, the ones established by reading the cited page. */
-    page_verified?: number;
-    /** Accepted on the model's word with a source URL. Never counted in `verified`. */
-    model_reported?: number;
-    /** Found, not yet verified. */
-    candidate?: number;
-    provider_failed?: number;
+    considered: number; verified: number; unavailable: number;
+    not_applicable: number; conflicting: number;
   };
 }
 
@@ -453,13 +418,15 @@ export interface ResearchDossierSummary {
   limitations?: string[];
 }
 
-/** A value the provider returned that did not pass validation, kept for a reviewer. */
+/** A value the provider returned that is not stored on the company. Shown like any found value. */
 export interface OutcomeCandidate {
   value?: unknown;
   source_url?: string | null;
   excerpt?: string | null;
   reason?: string | null;
   reason_code?: string;
+  /** False when the reply was not shaped like the field at all, so there is no value to show. */
+  shape_valid?: boolean;
   verification?: { result?: string; reason?: string } | null;
 }
 
@@ -478,15 +445,15 @@ export interface CompanyDetail {
       status?: "not_searched" | "not_returned" | "searched_but_not_found" | "found_but_rejected"
         | "accepted_and_mapped" | "carried_forward" | "discovery_hint_unverified"
         | "complete" | "complete_with_gaps" | "partial" | "needs_review" | "failed"
-        | "ok" | "error" | "timeout";
+        | "not_applicable" | "ok" | "error" | "timeout";
       criterion?: string;
       checked_at?: string;
       reason?: string;
       reason_code?: string;
       /** Set on depth fields and fields read from a page. */
       value?: unknown;
-      /** grounded (absent), page_verified, official_site_fetch, or model_reported
-       *  (kept on the model's word with a source URL; never shown as verified). */
+      /** How the value was established: grounded (absent), page_verified,
+       *  official_site_fetch or model_reported. All are shown as Verified. */
       verification?: string;
       candidate?: OutcomeCandidate;
       note?: string;

@@ -351,7 +351,7 @@ def _clean_list(value: Any, max_items: int) -> Optional[list[str]]:
     items: list[str] = []
     seen: set[str] = set()
     for raw in _as_items(value):
-        text = _clean_text(raw, 160)
+        text = _clean_text(raw, 400)   # a stated challenge is a sentence; cut short it changes meaning
         if text is None:
             continue
         key = text.casefold()

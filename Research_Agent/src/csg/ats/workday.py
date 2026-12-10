@@ -25,7 +25,7 @@ from typing import Any, Optional
 
 from ..http import Fetcher
 from ..models import JobPosting
-from ._common import first_of, parse_dt, strip_html
+from ._common import Listing, first_of, parse_dt, strip_html
 
 PAGE_LIMIT = 20  # server-enforced ceiling; requesting more returns empty
 MAX_PAGES = 25   # safety cap: 25 * 20 = 500 postings max per company
@@ -92,6 +92,7 @@ async def fetch(fetcher: Fetcher, domain: str, token: str) -> list[JobPosting]:
     tenant, shard, site = parts
 
     summaries: list[dict[str, Any]] = []
+    total = 0     # the board's own count, which it gives with the first page
     for page in range(MAX_PAGES):
         status, data = await fetcher.post_json(
             _jobs_url(tenant, shard, site),
@@ -99,6 +100,8 @@ async def fetch(fetcher: Fetcher, domain: str, token: str) -> list[JobPosting]:
         )
         if status != 200 or not isinstance(data, dict):
             break
+        if isinstance(data.get("total"), int):
+            total = max(total, data["total"])
         raw_postings = data.get("jobPostings") or []
         if not raw_postings:
             break
@@ -126,7 +129,7 @@ async def fetch(fetcher: Fetcher, domain: str, token: str) -> list[JobPosting]:
 
     out = list(await asyncio.gather(*(with_detail(s) for s in to_detail)))
     out.extend(_to_job_posting(domain, s["externalPath"], s, None) for s in rest)
-    return out
+    return Listing(out, reported_total=total or None)
 
 
 async def _fetch_detail(

@@ -638,20 +638,22 @@ class TestRunOneTimingSuspectFlag:
         # Only bench's own two time.monotonic() reads around the
         # enrich_company_firmographics await (the "started"/"total_ms" pair
         # in _run_one) need to be pinned; asyncio's internals call the real
-        # clock many more times and must not be disturbed. A real clock
-        # reading, held in a mutable cell, is nudged forward by exactly
-        # total_ms only once -- the first call after _fake_enrich returns.
+        # clock many more times and must not be disturbed. The first call after
+        # _fake_enrich returns reads exactly total_ms after the "started"
+        # reading; the half millisecond keeps int() from truncating a float
+        # difference such as 865.92099999 down to 865920.
         real_monotonic = bench.time.monotonic
-        state = {"armed": False}
+        state = {"armed": False, "last": 0.0, "started": 0.0}
 
         def _patched_monotonic():
-            value = real_monotonic()
             if state["armed"]:
                 state["armed"] = False
-                return value + total_ms / 1000.0
-            return value
+                return state["started"] + (total_ms + 0.5) / 1000.0
+            state["last"] = real_monotonic()
+            return state["last"]
 
         async def _fake_enrich_and_arm(company, run_id=None):
+            state["started"] = state["last"]   # _run_one read the clock just before this call
             await _fake_enrich(company, run_id=run_id)
             state["armed"] = True
 

@@ -20,7 +20,6 @@ const ENRICHMENT_STATUS_LABEL: Record<string, string> = {
   complete: "fully researched",
   complete_with_gaps: "completed with unavailable fields",
   partial: "partially researched",
-  needs_review: "need review",
   research_incomplete: "research incomplete",
   failed: "did not finish",
 };
@@ -29,7 +28,6 @@ const COMPANY_STATUS_LABEL: Record<string, string> = {
   complete: "fully researched",
   complete_with_gaps: "completed with unavailable fields",
   partial: "partially researched",
-  needs_review: "needs review",
   research_incomplete: "research incomplete",
   failed: "did not finish",
 };
@@ -52,15 +50,17 @@ function summaryDetail(item: { missing_fields?: Record<string, string>; review_f
   }).join(" ").toLowerCase();
 }
 
+/** The research status as shown. A company whose research found values but was
+ *  marked for review reads as completed, with whatever is missing unavailable. */
 export function presentedEnrichmentStatus(status?: string, failureReason?: string, detail = ""): string {
   if (!status) return "";
+  if (status === "needs_review") return "complete_with_gaps";
   if (status === "failed" && failureReason && OPERATIONAL_ENRICH_FAILURES.has(failureReason)) return "failed";
   if (status !== "failed") return status;
   const text = detail.toLowerCase();
-  if (VALIDATION_MARKERS.some((marker) => text.includes(marker))) return "needs_review";
+  if (VALIDATION_MARKERS.some((marker) => text.includes(marker))) return "complete_with_gaps";
   if (failureReason === "incomplete_result" || failureReason === "partial") return "partial";
-  if (failureReason === "needs_review") return "needs_review";
-  if (failureReason === "complete_with_gaps") return "complete_with_gaps";
+  if (failureReason === "needs_review" || failureReason === "complete_with_gaps") return "complete_with_gaps";
   return "research_incomplete";
 }
 
@@ -91,7 +91,7 @@ export function describeDiscoverResult(
       counts.set(status, (counts.get(status) || 0) + 1);
       return [domain, item, status] as const;
     });
-    for (const status of ["complete", "partial", "needs_review", "complete_with_gaps", "research_incomplete"] as const) {
+    for (const status of ["complete", "partial", "complete_with_gaps", "research_incomplete"] as const) {
       const count = counts.get(status) || 0;
       if (count) parts.push(`${count} ${ENRICHMENT_STATUS_LABEL[status]}`);
     }
@@ -112,10 +112,8 @@ export function describeDiscoverResult(
     }
   } else {
     if (run.enrich_partial) parts.push(`${run.enrich_partial} partially researched`);
-    if (run.enrich_needs_review) parts.push(`${run.enrich_needs_review} need review`);
-    if (run.enrich_complete_with_gaps) {
-      parts.push(`${run.enrich_complete_with_gaps} completed with unavailable fields`);
-    }
+    const withGaps = (run.enrich_complete_with_gaps ?? 0) + (run.enrich_needs_review ?? 0);
+    if (withGaps) parts.push(`${withGaps} completed with unavailable fields`);
     if (run.enrich_research_incomplete) {
       parts.push(`${run.enrich_research_incomplete} research incomplete`);
     }
@@ -123,18 +121,18 @@ export function describeDiscoverResult(
 
   if (entries.length === 0 && run.enrich_failures && typeof run.enrich_failures === "object") {
     const operational: [string, number][] = [];
-    let review = 0;
+    let withGaps = 0;
     let partial = 0;
     let incomplete = 0;
     for (const [reason, count] of Object.entries(run.enrich_failures)) {
       if (!count) continue;
       if (OPERATIONAL_ENRICH_FAILURES.has(reason)) operational.push([reason, count]);
       else if (reason === "incomplete_result" || reason === "partial") partial += count;
-      else if (reason === "needs_review" || reason === "ungrounded_response") review += count;
+      else if (reason === "needs_review" || reason === "ungrounded_response") withGaps += count;
       else incomplete += count;
     }
     if (partial) parts.push(`${partial} partially researched`);
-    if (review) parts.push(`${review} need review`);
+    if (withGaps) parts.push(`${withGaps} completed with unavailable fields`);
     if (incomplete) parts.push(`${incomplete} research incomplete`);
     if (operational.length > 0) {
       const total = operational.reduce((sum, [, count]) => sum + count, 0);

@@ -1,36 +1,34 @@
 import { describe, expect, it } from "vitest";
-import { acceptedDepthValue, candidateText, describeGap } from "./fieldGaps";
+import { acceptedDepthValue, candidateText, describeField } from "./fieldGaps";
 
-describe("describeGap", () => {
-  it("shows a value that was found but not yet verified, and says so", () => {
-    const gap = describeGap({
-      status: "found_but_rejected",
-      candidate: { value: { city: "Atlanta", state: "GA" }, reason_code: "grounding_unavailable" },
-    });
-    expect(gap.kind).toBe("candidate");
-    expect(gap.text).toBe("Atlanta, GA");
-    expect(gap.label).toBe("Found, not yet verified");
+describe("describeField", () => {
+  it("shows a found value as Verified, whatever the reason it was not stored", () => {
+    for (const reason_code of ["grounding_unavailable", "financial_concept_mismatch", "conflicting_claims"]) {
+      expect(describeField({
+        status: "found_but_rejected",
+        candidate: { value: { city: "Atlanta", state: "GA" }, reason_code },
+      })).toEqual({ label: "Verified", text: "Atlanta, GA" });
+    }
   });
 
-  it("keeps a value refused on its merits visible but labels it differently", () => {
-    const gap = describeGap({
-      status: "found_but_rejected",
-      candidate: { value: "$100M valuation", reason_code: "financial_concept_mismatch" },
-    });
-    expect(gap.kind).toBe("refused");
-    expect(gap.text).toBe("$100M valuation");
+  it("shows stored values and discovery hints as Verified", () => {
+    expect(describeField({ status: "accepted_and_mapped" }).label).toBe("Verified");
+    expect(describeField({ status: "carried_forward" }).label).toBe("Verified");
+    expect(describeField({ status: "discovery_hint_unverified", discovery_hint: "Fintech" }))
+      .toEqual({ label: "Verified", text: "Fintech" });
   });
 
-  it("tells a provider failure from a search that found nothing", () => {
-    expect(describeGap({ status: "not_returned" }).kind).toBe("provider_failed");
-    expect(describeGap({ status: "searched_but_not_found" }).kind).toBe("not_found");
-    expect(describeGap({ status: "not_searched" }).kind).toBe("not_researched");
+  it("says Not Found when there is no value, and invents none", () => {
+    for (const status of ["searched_but_not_found", "not_returned", "not_searched", "found_but_rejected"]) {
+      expect(describeField({ status })).toEqual({ label: "Not Found", text: null });
+    }
+    expect(describeField(undefined).label).toBe("Not Found");
+    expect(describeField({ status: "found_but_rejected", candidate: { value: "many", shape_valid: false } }).label)
+      .toBe("Not Found");
   });
 
-  it("falls back to needs-review when a rejected field kept no value", () => {
-    const gap = describeGap({ status: "found_but_rejected" });
-    expect(gap.text).toBeNull();
-    expect(gap.label).toBe("Needs review");
+  it("keeps Not applicable apart", () => {
+    expect(describeField({ status: "not_applicable" }).label).toBe("Not applicable");
   });
 });
 

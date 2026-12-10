@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import contextvars
 import hashlib
+import re
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any, Callable, Iterator, Optional
@@ -39,8 +40,17 @@ def use(journal: Optional["ReplyJournal"]) -> Iterator[None]:
         _current.reset(token)
 
 
+# A prompt states today's date and dated search terms. Resuming the next day
+# (for example after a daily quota stop) asks the same question, so those do not
+# make it a new one that has to be bought again.
+_DATED = re.compile(r"today is \d{4}-\d{2}-\d{2}|since (?:[A-Z][a-z]+ )?20\d\d")
+_DATED_LINE = re.compile(r"^- (?:Searches worth running|The company's own website could not be read).*$", re.M)
+
+
 def _digest(prompt: str) -> str:
-    return hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+    text = _DATED.sub("<date>", prompt)
+    text = _DATED_LINE.sub(lambda line: re.sub(r"\b20\d\d\b", "<year>", line.group(0)), text)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def _dump(response: Any) -> Optional[dict[str, Any]]:

@@ -30,9 +30,11 @@ from typing import Any, Optional
 
 from ..http import Fetcher
 from ..models import JobPosting
-from ._common import first_of, parse_dt, strip_html
+from ._common import Listing, first_of, parse_dt, strip_html
 
 BASE = "https://api.smartrecruiters.com/v1/companies"
+PAGE_LIMIT = 100
+MAX_PAGES = 100     # 10,000 openings; past this the listing is reported as incomplete
 
 # A company with 1000+ open reqs would mean 1000+ sequential detail calls --
 # same mitigation Workday's adapter uses: cap how many get a detail fetch,
@@ -43,7 +45,7 @@ DETAIL_CONCURRENCY = 8
 
 
 def _list_url(token: str) -> str:
-    return f"{BASE}/{token}/postings?limit=100"
+    return f"{BASE}/{token}/postings?limit={PAGE_LIMIT}"
 
 
 def _detail_url(token: str, posting_id: str) -> str:
@@ -88,7 +90,17 @@ async def fetch(fetcher: Fetcher, domain: str, token: str) -> list[JobPosting]:
     status, data = await fetcher.get_json(_list_url(token))
     if status != 200 or not isinstance(data, dict):
         return []
-    summaries = [j for j in (data.get("content") or []) if isinstance(j, dict) and j.get("id")]
+    total = data.get("totalFound") if isinstance(data.get("totalFound"), int) else 0
+    page = data.get("content") or []
+    summaries = [j for j in page if isinstance(j, dict) and j.get("id")]
+    offset = len(page)
+    for _next in range(MAX_PAGES - 1):
+        if not page or offset >= total:
+            break
+        status, data = await fetcher.get_json(f"{_list_url(token)}&offset={offset}")
+        page = data.get("content") or [] if status == 200 and isinstance(data, dict) else []
+        summaries.extend(j for j in page if isinstance(j, dict) and j.get("id"))
+        offset += len(page)
 
     to_detail, rest = summaries[:MAX_DETAIL_FETCHES], summaries[MAX_DETAIL_FETCHES:]
     sem = asyncio.Semaphore(DETAIL_CONCURRENCY)
@@ -105,7 +117,7 @@ async def fetch(fetcher: Fetcher, domain: str, token: str) -> list[JobPosting]:
         out.append(_to_job_posting(domain, job, detail))
     for job in rest:
         out.append(_to_job_posting(domain, job, None))
-    return out
+    return Listing(out, reported_total=total or None)
 
 
 def _to_job_posting(domain: str, job: dict[str, Any], detail: Optional[dict[str, Any]]) -> JobPosting:

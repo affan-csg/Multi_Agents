@@ -518,7 +518,7 @@ def load_assessment(conn: db.SupabaseConn, domain: str) -> Optional[dict[str, An
 
 def load_postings(conn: db.SupabaseConn,
                   domain: str) -> tuple[list[JobPosting], dict[tuple[str, str], Any]]:
-    rows = conn.select("job_postings", domain=f"eq.{domain}")
+    rows = db.select_postings(conn, domain=f"eq.{domain}")
     postings = [db._row_to_posting(r) for r in rows]
     seen = {(p.source, p.external_id): r.get("last_seen") for p, r in zip(postings, rows)}
     return postings, seen

@@ -80,10 +80,15 @@ def build(postings: Iterable[JobPosting], as_of: datetime) -> Optional[dict[str,
     long_open = sorted(
         ((p.age_days(as_of), p) for p in postings if p.posted_at and (p.age_days(as_of) or 0) > LONG_OPEN_DAYS),
         key=lambda item: -item[0])
+    # A board only partly read: the figures here are a floor, and say so.
+    board_total = max(
+        (((p.raw or {}).get("_csg_validation") or {}).get("board_total") or 0 for p in postings), default=0)
     return {
         "source": "validated current job postings",
         "as_of": as_of.isoformat(),
+        **({"incomplete": True, "board_total": board_total} if board_total else {}),
         "open_roles": len(postings),
+        "titles": list(dict.fromkeys(" ".join(p.title.split()) for p in (*technical, *postings) if p.title))[:12],
         "technical_roles": len(technical),
         "practice_areas": dict(areas.most_common()),
         "departments": dict(Counter(p.department for p in postings if p.department).most_common(8)),

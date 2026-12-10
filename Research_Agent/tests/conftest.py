@@ -212,3 +212,26 @@ def disable_reground(monkeypatch):
     from csg import reground
 
     monkeypatch.setattr(reground, "ENABLED", False)
+
+
+# The planned follow-up question (csg/coverage.py) adds a provider request and
+# search instructions to every prompt, so the older suites that count requests
+# keep the pipeline they were written for. tests/test_completeness.py turns it
+# on explicitly.
+
+@pytest.fixture(autouse=True)
+def disable_coverage_gap(monkeypatch):
+    from csg import coverage
+
+    monkeypatch.setattr(coverage, "ENABLED", False)
+    monkeypatch.setattr(coverage, "SPLIT", False)
+
+
+# A stage with no usable answer is asked once more, which changes request counts
+# in the older suites too. tests/test_nothing_lost.py turns it on explicitly.
+
+@pytest.fixture(autouse=True)
+def disable_stage_retry(monkeypatch):
+    from csg.discovery import research
+
+    monkeypatch.setattr(research, "STAGE_RETRIES", 0)

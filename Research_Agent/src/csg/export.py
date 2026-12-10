@@ -12,7 +12,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
-from . import db, snapshots, handoff
+from . import db, found_values, snapshots, handoff
 from .config import RUNTIME_ROOT, ensure_runtime_dir
 from .db import SupabaseConn
 from .models import Prospect, provenance_value, size_cell
@@ -71,6 +71,7 @@ def to_csv(conn: SupabaseConn, run_id: str, path: Path | None = None,
     rows = _rows(conn, run_id, tiers)
     qualifications = db.get_qualifications(conn, run_id)
     contacts_by_domain = db.contacts_by_domain(conn, [r["domain"] for r in rows])
+    companies_by_domain = db.companies_by_domain(conn, [r["domain"] for r in rows])
     chosen = handoff.advancement(conn, run_id, strict=True)   # unreadable raises; none is None
 
     with open(path, "w", newline="", encoding="utf-8") as fh:
@@ -82,6 +83,7 @@ def to_csv(conn: SupabaseConn, run_id: str, path: Path | None = None,
             qual = qualifications.get(r["domain"])
             people = _handoff_contacts(conn, run_id, r, qual, contacts_by_domain, chosen)
             delivery = m.get("delivery_fit_counts") or {}
+            company = companies_by_domain.get(r["domain"])
             w.writerow({
                 "tier": r["tier"],
                 "score": r["score"],
@@ -90,11 +92,11 @@ def to_csv(conn: SupabaseConn, run_id: str, path: Path | None = None,
                 "region": r.get("region") or "",
                 # Provenance envelopes are unwrapped to their value for the
                 # spreadsheet; full provenance stays in the JSONL export.
-                "employee_count": size_cell(r.get("employee_count")),
-                "revenue": provenance_value(r.get("revenue")) or "",
-                "funding": provenance_value(r.get("funding")) or "",
-                "industry": r.get("industry") or "",
-                "hq_state": r.get("hq_state") or "",
+                "employee_count": size_cell(r.get("employee_count")) or found_values.text(company, "employee_range"),
+                "revenue": provenance_value(r.get("revenue")) or found_values.text(company, "revenue"),
+                "funding": provenance_value(r.get("funding")) or found_values.text(company, "funding"),
+                "industry": r.get("industry") or found_values.text(company, "industry"),
+                "hq_state": r.get("hq_state") or found_values.hq_state(company),
                 "hiring_need": d.get("Hiring Need", ""),
                 "fill_pain": d.get("Fill Pain", ""),
                 "firmographic_fit": d.get("Firmographic Fit", ""),

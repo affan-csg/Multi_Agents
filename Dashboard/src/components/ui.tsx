@@ -101,6 +101,7 @@ const ATS_COLORS: Record<string, string> = {
   workable: "#2d9cdb",
   bamboohr: "#7dc242",
   rippling: "#c94f7c",
+  oracle: "#c74634",
 };
 
 export function AtsBadge({ provider }: { provider: string | null }) {

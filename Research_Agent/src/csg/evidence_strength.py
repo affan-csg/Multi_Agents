@@ -232,13 +232,23 @@ def _evidence_atoms(item: dict[str, Any], field_name: str) -> set[str]:
     return _claim_atoms(claim)
 
 
+def ungrounded(item: dict[str, Any]) -> bool:
+    """The model's word alone: no grounding, and no page read has confirmed it.
+
+    Such a claim is never one of the sources that corroborate a value, whatever
+    website it cites.
+    """
+    return bool(item.get("model_reported")) and (
+        (item.get("page_check") or {}).get("result") != PAGE_CONFIRMED_RESULT)
+
+
 def independent_support(company: dict[str, Any], field_name: str, outcome: dict[str, Any],
                         evidence: list[dict[str, Any]]) -> dict[str, Any]:
     """Which independent publishers state each accepted value."""
     eligible = [
         (item, group) for item in evidence
         if isinstance(tier := item_tier(item, company), int) and tier <= 3
-        and not page_refuted(item)
+        and not page_refuted(item) and not ungrounded(item)
         and (group := independence_group(item.get("source_url"), company))
     ]
     if "value" in outcome:
@@ -379,7 +389,7 @@ def claim_grades(company: dict[str, Any], field_name: str, outcome: dict[str, An
         live = [e for e, result in zip(asserting, results) if result not in PAGE_REFUTED_RESULTS]
         publishers = {
             group for e in live
-            if not _stale_for(e, atom, field_name)
+            if not _stale_for(e, atom, field_name) and not ungrounded(e)
             and isinstance(tier := item_tier(e, company), int) and tier <= 3
             and (group := independence_group(e.get("source_url"), company))
         }

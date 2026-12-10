@@ -114,7 +114,7 @@ def field_references(company: dict[str, Any], field: str) -> dict[str, Any]:
     grade, label = grade_of(strength)
     evidence = [e for e in evidence_strength._field_evidence(company, field, outcome)
                 if not e.get("informational") or e.get("verification_method") == "official_site_fetch"]
-    refs, seen = [], set()
+    refs, seen, ungrounded = [], set(), []
     for item in evidence:
         ref = _item_reference(company, field, item)
         key = (ref["url"], ref["page_passage"] or ref["grounding_statement"])
@@ -122,13 +122,16 @@ def field_references(company: dict[str, Any], field: str) -> dict[str, Any]:
             continue
         seen.add(key)
         refs.append(ref)
+        if evidence_strength.ungrounded(item):
+            ungrounded.append(ref)
     # Strongest first: a page that was read, then the better publisher.
     refs.sort(key=lambda r: (not r["page_read"], r["tier"] if isinstance(r["tier"], int) else 9))
     reporters = {r["reported_by"] for r in refs}
     independent = [r for r in refs if r["reported_by"] == REPORTED_BY["independent"]]
     # Distinct *voices*, not hosts: every company database counts as one, and a link that did not
     # resolve to a publisher counts as none.
-    voices = {r["independence_group"] for r in independent if r["independence_group"]}
+    voices = {r["independence_group"] for r in independent
+              if r["independence_group"] and r not in ungrounded}
     if grade == "corroborated" or len(voices) >= 2:
         attribution = "corroborated"
     elif independent:

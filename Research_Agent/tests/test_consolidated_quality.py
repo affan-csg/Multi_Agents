@@ -314,12 +314,13 @@ def test_an_unread_unconfirmed_fact_shows_no_quotation_at_all():
     assert ref["page_passage"] is None and ref["grounding_statement"] is None
 
 
-def test_the_dossier_carries_grade_and_references():
+def test_the_dossier_carries_references_and_no_grade():
     from csg import dossier
     company = Company.model_validate(_company_for_references())
     entry = next(e for s in dossier.build_dossier(company)["sections"] for e in s["entries"]
                  if e["field"] == "funding")
-    assert entry["grade"] == "supported" and entry["references"][0]["url"].startswith("https://www.securityweek")
+    assert entry["status_label"] == "Verified" and "grade" not in entry
+    assert entry["references"][0]["url"].startswith("https://www.securityweek")
 
 
 # --- 6. the one gap call asks for what the profile stage lost -------------------------

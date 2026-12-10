@@ -20,7 +20,7 @@ import time as _time
 import unicodedata
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
-from typing import Any, Callable, Iterable, Optional
+from typing import Any, Awaitable, Callable, Iterable, Optional
 
 import httpx
 
@@ -38,9 +38,10 @@ from ..diagnostics import log_event
 from ..usage_tracker import gemini_token_details, track
 from .. import headcount, source_authority
 from ..aliases import resolve_identity, stored_aliases
-from . import reply_journal
+from . import grounding_trace, reply_journal
 from .. import claim_quality, evidence_strength, reconciliation
 from .. import research_fields
+from .. import consistency, coverage, recency, source_links, titles
 
 _GEMINI_MODEL = "gemini-3.8-flash"
 
@@ -104,16 +105,14 @@ _ENRICH_RETRY_DELAY_CAP_SECONDS = 30.0
 # That is a provider-side hiccup on this one call, not a property of the
 # enterprise client surface or this stage's prompt: the same company's other
 # stages in the same run routinely do get grounding. One retry on the same
-# key is worth it before the stage is demoted to needs_review.
-# A reply that came back without grounding used to be bought again whole. The
-# values it carried are now kept as candidates and confirmed on the pages they
-# cite (csg/recovery.py), and what is still unresolved is asked again as a
-# targeted gap-fill question, so the blind full retry is off by default.
-_EMPTY_GROUNDING_RETRIES = int(os.environ.get("RESEARCH_EMPTY_GROUNDING_RETRIES", "0") or 0)
-# Confirm rejected values on the pages they cite. On unless switched off.
+# key is worth it before the stage is demoted to needs_review. The retry is used
+# only if it brings grounding, and whatever only the first answer said is still
+# kept, as model_reported (_keep_first_answer).
+_EMPTY_GROUNDING_RETRIES = int(os.environ.get("RESEARCH_EMPTY_GROUNDING_RETRIES", "1") or 0)
 # Read the company's own pages before the model is asked: they aim its searches
 # and are the first place a rejected claim is confirmed (csg/recovery.py).
 SITE_FIRST = os.environ.get("RESEARCH_SITE_FIRST", "true").lower() not in {"0", "false", "no"}
+# Confirm rejected values on the pages they cite. On unless switched off.
 PAGE_RECOVERY = os.environ.get("RESEARCH_PAGE_RECOVERY", "true").lower() not in {"0", "false", "no"}
 _EMPTY_GROUNDING_RETRY_DELAY = 2.0
 
@@ -644,8 +643,35 @@ def _grounding_candidate_chunks(
     ]
 
 
+_HEADCOUNT_CLAIMS = frozenset({"employee_count", "employee_range"})
+_PEOPLE_WORD = re.compile(r"employ|staff|headcount|people|person|team|workforce|workers|members|\bsize\b")
+_MONEY_BEFORE = re.compile(r"(?:[$€£¥]|\busd)\s*$")
+_NOT_PEOPLE_AFTER = re.compile(
+    r"\+?\s*(?:%|percent\b|(?:million|billion|thousand|bn|mn|m|b)\b"
+    r"|(?:customers|users|clients|companies|organi[sz]ations|stores|countries|dollars)\b)")
+
+
+def _states_headcount(value: Any, text: str) -> bool:
+    """True when the text gives this number as a number of people.
+
+    "$300 million in ARR" contains 300 and says nothing about 300 employees.
+    """
+    haystack = _support_text(text)
+    if not _PEOPLE_WORD.search(haystack):
+        return False
+    for number in re.findall(r"\d+", _support_text(str(value))):
+        uses = list(re.finditer(rf"(?<![\d.]){number}(?!\d|\.\d)", haystack))
+        if uses and all(_MONEY_BEFORE.search(haystack[:m.start()]) or _NOT_PEOPLE_AFTER.match(haystack, m.end())
+                        for m in uses):
+            return False
+    return True
+
+
 def _claim_matches_excerpt(claim: dict[str, Any], excerpt: str) -> bool:
     """Every value in `claim` must be stated by the same supporting text."""
+    if claim and set(claim) <= _HEADCOUNT_CLAIMS and not all(
+            _states_headcount(value, excerpt) for value in claim.values()):
+        return False
     values: list[str] = []
 
     def collect(value: Any) -> None:
@@ -667,7 +693,13 @@ def _claim_matches_excerpt(claim: dict[str, Any], excerpt: str) -> bool:
             or _CLAIM_ALIAS_REVERSE_INDEX.get(normalized)
             or (value,)
         )
-        return any(_text_supports_value(alternative, excerpt) for alternative in alternatives)
+        if any(_text_supports_value(alternative, excerpt) for alternative in alternatives):
+            return True
+        # The same words spelled differently: "Co-CEO" for "Co-Chief Executive
+        # Officer", a nickname inside a name, two offices in the other order.
+        text = titles.canonical(titles.without_nicknames(excerpt))
+        return all(_text_supports_value(part, text)
+                   for part in titles.parts(titles.without_nicknames(value)))
 
     return bool(values) and all(supported(value) for value in values)
 
@@ -947,6 +979,7 @@ def stored_enrichment_is_terminal(
     Every other terminal status describes a *result* of one request model, so
     when the caller passes the version it is running under, a summary written
     by that same model and still holding blocked/review fields is re-openable.
+    A summary written under any other version stays terminal.
     Fields the provider searched for and reported absent (``missing_fields``)
     are a finished answer and never re-open it. A summary with no recorded
     version keeps its historical meaning, so old rows are not re-researched in
@@ -964,8 +997,9 @@ def stored_enrichment_is_terminal(
             return True
         # ``missing_fields`` alone never re-opens research: a field the provider
         # searched for and reported absent (``searched_but_not_found``) is a
-        # finished answer for this request version. A deliberate refresh, or a
-        # new ``ENRICH_REQUEST_VERSION``, still re-researches it.
+        # finished answer for this request version. Only a deliberate refresh
+        # (csg/re_research.py) researches it again. A new ENRICH_REQUEST_VERSION
+        # does not: it would re-buy every stored company on the next discovery.
         return not any(
             summary.get(key) for key in ("blocking_fields", "review_fields")
         )
@@ -1179,23 +1213,68 @@ def _financial_metric_named_in(text: str) -> Optional[str]:
     return None
 
 
+# Between an amount and the label that follows it: "$4.15 billion valuation",
+# "$200M in ARR", "$150 million Series D".
+_AFTER_AMOUNT = re.compile(
+    r"\+?[\s-]*(?:(?:billion|million|trillion|thousand|bn|mn|m|b|k)(?![a-z0-9])\+?)?[\s-]*"
+    r"(?:(?:us dollars?|usd|dollars?)\s+)?(?:(?:in|of)\s+)?(?:annual\s+(?=revenue|sales|turnover))?"
+)
+# A label that introduces the amount: "valued at $4B", "ARR of $200M", "raised $50M".
+# Checked in this order so "annual recurring revenue of" is ARR, not revenue.
+_BEFORE_AMOUNT_TAIL = (
+    r"\s*(?:(?:over|about|approximately|around|nearly|more than|just under|just over|"
+    r"almost|roughly|some|an estimated|a total of|an?|the)\s+)*(?:us)?\s*\$?\s*$"
+)
+_LABEL_BEFORE_AMOUNT = tuple(
+    (kind, re.compile(rf"\b(?:{words}){_BEFORE_AMOUNT_TAIL}"))
+    for kind, words in (
+        ("valuation", r"valuation of|valuation:|valued at"),
+        ("market_cap", r"market cap(?:italization)? of|market cap(?:italization)?:"),
+        ("arr", r"(?:annual recurring revenue|arr)(?: of| reached| is|:)"),
+        ("revenue", r"(?:revenues?|net sales|sales|turnover)(?: of| reached| was| is|:)"),
+        ("funding", r"raised|raising|raises|funding of|round of|investment of"),
+    )
+)
+
+
+def _financial_metric_bound_to(haystack: str, start: int, end: int) -> Optional[str]:
+    """The metric grammatically attached to the amount at ``haystack[start:end]``."""
+    after = _AFTER_AMOUNT.match(haystack, end)
+    position = after.end() if after else end
+    for kind, pattern in _FINANCIAL_METRIC_PATTERNS:
+        if pattern.match(haystack, position):
+            return kind
+    before = haystack[max(0, start - 60):start]
+    for kind, pattern in _LABEL_BEFORE_AMOUNT:
+        if pattern.search(before):
+            return kind
+    return None
+
+
 def _financial_metric_in_context(value: str, context: str) -> Optional[str]:
     """The metric word a supporting sentence ties to this value's number.
 
-    Distances decide: "raised $50M at a $4.85B valuation" labels $50M as
-    funding and $4.85B as valuation, in the same sentence. Only the marker
-    closest to the value's own number counts.
+    "raised $50M at a $4.85B valuation" labels $50M as funding and $4.85B as
+    valuation, in the same sentence. A label attached to the amount (right after
+    it, or introducing it) decides. Only when nothing is attached does the
+    nearest metric word count.
     """
     if not context:
         return None
     haystack = _support_text(context)
+    numbers = _FINANCIAL_NUMBER.findall(_support_text(value))
+    for number in numbers:
+        for match in re.finditer(rf"(?<![\d.]){re.escape(number)}(?![\d])", haystack):
+            bound = _financial_metric_bound_to(haystack, match.start(), match.end())
+            if bound:
+                return bound
     markers: list[tuple[int, int, str]] = []
     for kind, pattern in _FINANCIAL_METRIC_PATTERNS:
         markers.extend((match.start(), match.end(), kind) for match in pattern.finditer(haystack))
     if not markers:
         return None
     best: Optional[tuple[float, str]] = None
-    for number in _FINANCIAL_NUMBER.findall(_support_text(value)):
+    for number in numbers:
         pattern = rf"(?<![\d.]){re.escape(number)}(?![\d])"
         for match in re.finditer(pattern, haystack):
             for start, end, kind in markers:
@@ -1215,6 +1294,8 @@ def _financial_value_is_valid(
     if not conflicting or value in (None, ""):
         return True, ""
     text = str(value)
+    if field in ("funding", "total_funding") and (problem := claim_quality.acquisition_not_funding(text)):
+        return False, problem
     named = _financial_metric_named_in(text)
     kind = named or _financial_metric_in_context(text, context)
     if kind is None:
@@ -1425,7 +1506,7 @@ THIS REQUEST'S SCOPE
 {known_facts}
 
 STEP 1 - FINDINGS (prose, first)
-Start your answer with a "FINDINGS" section written in plain prose. Write one short sentence per field, before any JSON. Each sentence must:
+Start your answer with a "FINDINGS" section written in plain prose, before any JSON. Write one short sentence per fact: one for each single-value field, and for a list a separate sentence for EACH item (each leader, product, customer, partner, news item, initiative or challenge), with the source URL that states that item. Each sentence must:
 - be written so it can be copied verbatim (minus the trailing source URL) into the matching JSON value, including names, places, numbers, dates and category labels (for example, if the JSON says "Austin, TX", write "Austin, TX" in the sentence, not "Austin, Texas");
 - end with the source URL in parentheses;
 - exist only when a search result supports it. When nothing supports a field, write "No verified information found for <field>." instead of guessing.
@@ -1442,6 +1523,9 @@ Official website: Acme's official website is https://acme.com (https://acme.com)
 Company type: Acme is a privately held company (https://acme.com/about).
 Services: Acme provides software implementation services (https://acme.com/services).
 Leadership: A. Example is the CEO of Acme (https://acme.com/team).
+Leadership: B. Sample is the Chief Technology Officer of Acme (https://acme.com/team).
+Recent news: Opened Denver office (March 2026) (https://acme.com/news/denver).
+Recent news: Launched Acme Insights (January 2026) (https://acme.com/news/insights).
 Hiring and service fit: Acme lists engineering roles on its careers page (https://acme.com/careers).
 Description: Acme provides workflow software for operations teams (https://acme.com/about).
 
@@ -1491,7 +1575,7 @@ _FIELD_RULES: dict[str, str] = {
     ),
     "leadership": (
         "- Leadership must use one consistent schema: each item is an object with exactly name and title (plus source_url and excerpt). Every leadership item needs both a name and a title; omit items missing either.\n"
-        "- Look specifically for the people who buy or approve technology staffing: CEO, CTO, CIO, CISO, CHRO or Chief People Officer, VP or Head of Engineering, and Head of Talent Acquisition or Recruiting. Read the company's leadership, team or about page first, then search each role still missing by company name and role. Include a role only when a source names the person in that role now; omit it otherwise.\n"
+        "- Look specifically for the people who buy or approve technology staffing: CEO, CTO, CIO, CISO, CHRO or Chief People Officer, VP or Head of Engineering, and Head of Talent Acquisition or Recruiting. Also name the CFO, COO, Chief Product Officer and Chief Revenue Officer when a source does. Read the company's leadership, team or about page first, then search each role still missing by company name and role. Include a role only when a source names the person in that role now; omit it otherwise.\n"
         "- For leadership, include only names and titles explicitly present in a source. Do not claim a person is a validated decision-maker; that requires the existing contact validation flow."
     ),
     "parent_company": (
@@ -1704,6 +1788,34 @@ def _apply_firmographics(
         supports = grounded_supports_for(claim)
         return supports[0] if supports else None
 
+    def itemwise_support(
+        field: str, items: list[Any], url: Any,
+    ) -> Optional[tuple[int, int, str, str]]:
+        """Support for a list whose items sit in different provider segments.
+
+        Every item must be stated, on its own, by a segment of the source this
+        field cites. One unstated item means no support for the list.
+        """
+        chunks = candidate_chunks(url)
+        used: list[str] = []
+        first_chunk = ""
+        for entry in items:
+            found = next((
+                (chunk, segment)
+                for chunk in chunks
+                for segment in (grounding_supports or {}).get(chunk, [])
+                if isinstance(segment, str) and not _text_is_malformed(segment)
+                and _claim_matches_excerpt({field: entry}, segment)
+            ), None)
+            if found is None:
+                return None
+            first_chunk = first_chunk or found[0]
+            if found[1] not in used:
+                used.append(found[1])
+        if not first_chunk:
+            return None
+        return (tier_for(first_chunk), 0, first_chunk, " ... ".join(used))
+
     def grounding_supports_claim(url: Any, claim: dict[str, Any]) -> bool:
         for chunk in candidate_chunks(url):
             segments = (grounding_supports or {}).get(chunk, [])
@@ -1870,6 +1982,10 @@ def _apply_firmographics(
             return False
         if source == "gemini_grounded_search" and not grounding_available:
             rejection_reasons[outcome_field] = _GROUNDING_UNAVAILABLE_REASON
+            return False
+        if problem := claim_quality.offering_problem(
+                outcome_field, str(value), str(data.get(f"{source_field}_source_url") or "")):
+            rejection_reasons[outcome_field] = problem
             return False
         if field in _FINANCIAL_FIELD_CONFLICTS:
             # Revenue and funding must not be stored from a claim that names a
@@ -2207,9 +2323,22 @@ def _apply_firmographics(
     for field, (value, source_url) in field_sources.items():
         if value in (None, "", [], {}):
             continue
-        if field in _EVIDENCE_ONLY_FIELDS and any(
-            isinstance(item, dict) and item.get("field") == field
-            for item in research_evidence
+        supplied = [
+            item for item in research_evidence
+            if isinstance(item, dict) and item.get("field") == field
+        ] if field in _EVIDENCE_ONLY_FIELDS else []
+        if supplied and not (
+            field == "hiring_service_fit"
+            # The evidence list only reworded the value into fragments that say
+            # nothing on their own; the full statement is judged by every rule.
+            and claim_quality.hiring_fit_problem(str(value)) is None
+            and all(
+                claim_quality.hiring_fit_problem(
+                    " ".join(str(v) for v in (item.get("claim") or {}).values())
+                    if isinstance(item.get("claim"), dict) else ""
+                )
+                for item in supplied
+            )
         ):
             # These fields are accepted claim-by-claim from research_evidence;
             # when the model supplied those claims, a bare top-level string is
@@ -2278,18 +2407,28 @@ def _apply_firmographics(
             "source_tier": tier_for(person_url),
         })
     claims_by_field: dict[str, set[str]] = {}
-    for field, (value, _source_url) in field_sources.items():
+    # Which page each claim cites, to tell a rewording from a disagreement.
+    claim_sources: dict[tuple[str, str], str] = {}
+
+    def note_claim(field: str, claim: Any, url: Any) -> None:
+        key = json.dumps(claim, sort_keys=True, default=str)
+        claims_by_field.setdefault(field, set()).add(key)
+        page = _normalize_grounding_url(stored_source(url))
+        if page:
+            claim_sources.setdefault((field, key), page)
+
+    for field, (value, source_url) in field_sources.items():
         if field not in _EVIDENCE_CONFLICT_FIELDS:
             continue
         if value not in (None, "", [], {}):
-            claims_by_field.setdefault(field, set()).add(json.dumps({field: value}, sort_keys=True, default=str))
+            note_claim(field, {field: value}, source_url)
     for item in research_evidence:
         if not isinstance(item, dict):
             continue
         field = str(item.get("field") or "").strip()
         claim = item.get("claim")
         if field in _EVIDENCE_CONFLICT_FIELDS and isinstance(claim, dict):
-            claims_by_field.setdefault(field, set()).add(json.dumps(claim, sort_keys=True, default=str))
+            note_claim(field, claim, item.get("source_url"))
     for person in leadership:
         claim = {key: person[key] for key in ("name", "title") if person.get(key)}
         if claim:
@@ -2298,6 +2437,10 @@ def _apply_firmographics(
     multi_value_fields = {"leadership", "services"}
     for field, claims in claims_by_field.items():
         if len(claims) < 2 or field in multi_value_fields:
+            continue
+        # A company can be hiring in two functions at once: separate statements
+        # disagree only when one says it is hiring and another that it is not.
+        if field == "hiring_service_fit" and not claim_quality.hiring_contradiction(claims):
             continue
         if field == "employee_range":
             bounds = [
@@ -2311,6 +2454,11 @@ def _apply_firmographics(
                 for right in comparable[index + 1:]
             ):
                 conflicting_fields.add(field)
+            continue
+        if field in claim_quality.FREE_TEXT_FIELDS and claim_quality.all_same_statement(
+            [(json.loads(claim), claim_sources.get((field, claim))) for claim in sorted(claims)],
+            ignore=(company.name or "", company.domain.split(".")[0]),
+        ):
             continue
         conflicting_fields.add(field)
     if "employee_range" in conflicting_fields:
@@ -2479,6 +2627,10 @@ def _apply_firmographics(
                 continue
             if any(_claim_is_call_to_action(str(value)) for value in claim.values()):
                 rejection_reasons[field] = "claim is a call to action, not a description of the company"
+                continue
+            if problem := claim_quality.offering_problem(
+                    field, " ".join(str(v) for v in claim.values()), stored_source(source_url)):
+                rejection_reasons[field] = problem
                 continue
             if field == "hiring_service_fit":
                 problem = claim_quality.hiring_fit_problem(" ".join(str(v) for v in claim.values()))
@@ -2714,6 +2866,7 @@ def _apply_firmographics(
             "fact_source_is_valid": fact_source_is_valid,
             "fact_source_rejection_reason": fact_source_rejection_reason,
             "best_grounded_support": best_grounded_support,
+            "itemwise_support": itemwise_support,
             "stored_source": stored_source,
             "tier_for": tier_for,
             "tiered_confidence": tiered_confidence,
@@ -2750,12 +2903,24 @@ _GROWTH_SIGNAL_INDICATOR_WORDS = (
 )
 
 
+# Growth stated as a change in something that measures the company ("grown its
+# customer base from 7,500 to 14,000", "headcount rose 20%"), or as buying
+# another business. "Increases visibility" says nothing about the company.
+_MEASURE = (r"(?:employees?|headcount|staff|workforce|team|customers?|clients|users|revenue|arr|sales|bookings"
+            r"|stores|locations|offices|clinics|plants|sites|job postings|open roles|valuation|members|patients)")
+_CHANGE = (r"(?:grew|grown|grows|increas(?:e|ed|es|ing)|rose|risen|rising|climb(?:s|ed|ing)?|doubl(?:e|ed|es|ing)"
+           r"|tripl(?:e|ed|es|ing)|surpass(?:es|ed|ing)?|reach(?:es|ed|ing)|crossed|added)")
+_GROWTH_PHRASE = re.compile(
+    rf"\b{_CHANGE}\b[^.]{{0,60}}\b{_MEASURE}\b|\b{_MEASURE}\b[^.]{{0,60}}\b{_CHANGE}\b"
+    r"|\b(?:to acquire|acquires|has acquired|acquisition of)\b", re.I)
+
+
 def _growth_signal_has_explicit_indicator(text) -> bool:
     """A growth signal must state growth, not merely describe the company."""
     if not isinstance(text, str) or not text.strip():
         return False
     lowered = text.lower()
-    return any(word in lowered for word in _GROWTH_SIGNAL_INDICATOR_WORDS)
+    return any(word in lowered for word in _GROWTH_SIGNAL_INDICATOR_WORDS) or bool(_GROWTH_PHRASE.search(text))
 
 
 def _apply_depth_fields(
@@ -2818,6 +2983,23 @@ def _apply_depth_fields(
                 _depth_reject(company, spec, "no item is shaped like a named customer organisation", hooks)
                 continue
             value = names
+        cited = str(data.get(f"{spec.name}_source_url") or "")
+        if spec.name in claim_quality.DESCRIBES_THE_BUSINESS:
+            if isinstance(value, list):
+                kept = claim_quality.usable_items(spec.name, value, cited)
+                problem = None if kept else claim_quality.offering_problem(spec.name, str(value[0]), cited)
+                value = kept
+            else:
+                problem = claim_quality.offering_problem(spec.name, str(value), cited)
+            if problem:
+                _depth_reject(company, spec, problem, hooks)
+                continue
+        if spec.name == "funding_rounds" and isinstance(value, list):
+            rounds = [v for v in value if not claim_quality.acquisition_not_funding(str(v))]
+            if not rounds:
+                _depth_reject(company, spec, claim_quality.acquisition_not_funding(str(value[0])), hooks)
+                continue
+            value = rounds
         if spec.name == "growth_signals":
             excerpt_text = str(data.get("growth_signals_excerpt") or "")
             if isinstance(value, (list, tuple)):
@@ -2859,6 +3041,8 @@ def _apply_depth_fields(
                 _depth_reject(company, spec, _GROUNDING_UNAVAILABLE_REASON, hooks)
                 continue
             support = hooks["best_grounded_support"](claim)
+            if support is None and isinstance(value, list) and len(value) > 1:
+                support = hooks["itemwise_support"](spec.name, value, source_url)
             if support is None:
                 _depth_reject(
                     company, spec,
@@ -3060,13 +3244,15 @@ def _extract_gemini_grounding_supports(response: Any) -> dict[str, list[str]]:
 # that cites the real URL be tied back to the chunk that actually grounded it.
 _GROUNDING_REDIRECT_HOSTS = ("vertexaisearch.cloud.google.com",)
 _GROUNDING_RESOLVE_TIMEOUT_SECONDS = 6.0
-_GROUNDING_RESOLVE_MAX_URLS = 12
+# An ungrounded reply can cite dozens of redirect links in its JSON; a limit of
+# 12 left the rest stored as links that stop working.
+_GROUNDING_RESOLVE_MAX_URLS = 48
 # These are plain HEAD requests to Google's redirector, not provider calls: the
 # shared Gemini queue is untouched. A small bounded pool and a per-process cache
 # only shorten how long one enrichment waits here, which the outer enrichment
 # timeout would otherwise bill to an already-completed Gemini response.
 _GROUNDING_RESOLVE_MAX_WORKERS = 4
-_GROUNDING_RESOLVE_BUDGET_SECONDS = 20.0
+_GROUNDING_RESOLVE_BUDGET_SECONDS = 30.0
 _GROUNDING_REDIRECT_CACHE_MAX = 512
 _GROUNDING_REDIRECT_CACHE: dict[str, str] = {}
 _GROUNDING_REDIRECT_CACHE_LOCK = threading.Lock()
@@ -3094,6 +3280,60 @@ def _cache_grounding_redirect(canonical: str, final: str) -> None:
         _GROUNDING_REDIRECT_CACHE[canonical] = final
 
 
+# Redirect links Google's redirector answered "not found" for: the reply wrote
+# them wrongly or cut them off. Temporary failures are never recorded here.
+_DEAD_REDIRECTS: set[str] = set()
+# A cut-off link is matched to a whole one only when this much of it agrees --
+# the redirector's own prefix is about 65 characters.
+_MIN_SHARED_LINK_CHARS = 130
+
+
+def _remember_dead_redirect(url: str) -> None:
+    with _GROUNDING_REDIRECT_CACHE_LOCK:
+        if len(_DEAD_REDIRECTS) >= _GROUNDING_REDIRECT_CACHE_MAX:
+            _DEAD_REDIRECTS.clear()
+        _DEAD_REDIRECTS.add(_normalize_grounding_url(url) or url)
+
+
+def _repair_cited_links(data: Any, redirects: dict[str, str]) -> Any:
+    """Make every cited link openable, or remove it.
+
+    The model copies long redirect links into its answer by hand and sometimes
+    cuts one short. A cut-off link that matches exactly one resolved link is
+    mapped to that page; one the redirector says does not exist is removed, so
+    the value is treated like any other value without a source. A link that only
+    failed to resolve for now is left as it is.
+    """
+    def repaired(url: str) -> Optional[str]:
+        canonical = _normalize_grounding_url(url)
+        if canonical is None or not _is_grounding_redirect(url) or canonical in redirects:
+            return url
+        pages = {
+            final for key, final in redirects.items()
+            if _is_grounding_redirect(key) and min(len(key), len(canonical)) >= _MIN_SHARED_LINK_CHARS
+            and (key.startswith(canonical) or canonical.startswith(key))
+        }
+        if len(pages) == 1:
+            redirects[canonical] = next(iter(pages))
+            return url
+        return None if canonical in _DEAD_REDIRECTS else url
+
+    def walk(node: Any) -> Any:
+        if isinstance(node, dict):
+            out = {}
+            for key, value in node.items():
+                if isinstance(value, str) and (key == "source_url" or str(key).endswith("_source_url")):
+                    out[key] = repaired(value)
+                else:
+                    out[key] = walk(value)
+            return out
+        if isinstance(node, list):
+            return [walk(item) for item in node]
+        return node
+
+    return walk(data)
+
+
 def _resolve_grounding_redirect(client: httpx.Client, url: str) -> Optional[str]:
     """One redirect hop to the real page URL, or None when it cannot be read."""
     try:
@@ -3102,6 +3342,8 @@ def _resolve_grounding_redirect(client: httpx.Client, url: str) -> Optional[str]
             response = client.get(url)
         location = response.headers.get("location")
         if not isinstance(location, str) or not location.strip():
+            if response.status_code in (404, 410):
+                _remember_dead_redirect(url)
             return None
         # A relative Location is resolved against the redirector URL rather
         # than stored as an unusable path fragment.
@@ -3683,6 +3925,7 @@ async def _interpret_response(
     grounding_redirects = await asyncio.to_thread(
         _resolve_cited_redirects, data, grounding_redirects,
     )
+    data = _repair_cited_links(data, grounding_redirects)
     log_event(
         "gemini_response_processing",
         domain=company.domain,
@@ -3703,6 +3946,9 @@ async def _interpret_response(
         **({"retry_error": retry_error} if retry_error else {}),
         "attempts_used": attempts_used,
         "data": data,
+        "trace": grounding_trace.build(
+            response, raw_text, grounding_redirects, _normalize_grounding_url,
+        ),
         "grounding_urls": grounding_urls,
         "grounding_supports": grounding_supports,
         "grounding_redirects": grounding_redirects,
@@ -3834,6 +4080,7 @@ async def _fetch_stage(
                             await _close_client(client)
 
         response = None
+        first_response = None   # the ungrounded answer a grounded retry improved on
         last_exc: Exception | None = None
         for attempt in pool.attempts():
             attempts_used += 1
@@ -3873,7 +4120,8 @@ async def _fetch_stage(
                     if retry_error not in _OPERATIONAL_ENRICHMENT_REASONS:
                         retry_error = "request_error"
                     break
-                response = retried_response
+                if _extract_gemini_grounding_supports(retried_response):
+                    first_response, response = response, retried_response
             break
         if response is None:
             if isinstance(last_exc, (GeminiQuotaBlocked, GeminiRetryLater)):
@@ -3898,10 +4146,25 @@ async def _fetch_stage(
                 ),
             }
 
-        return await _interpret_response(
-            company, stage, response, run_id=run_id, replies=replies,
-            retry_error=retry_error, attempts_used=attempts_used,
-        )
+        async def _interpret(reply: Any) -> dict[str, Any]:
+            return await _interpret_response(
+                company, stage, reply, run_id=run_id, replies=replies,
+                retry_error=retry_error, attempts_used=attempts_used,
+            )
+
+        if first_response is None:
+            return await _interpret(response)
+        try:
+            retried = await _interpret(response)
+        except json.JSONDecodeError:
+            retried = None
+        if retried is None or retried["failed"]:
+            return await _interpret(first_response)   # an unreadable retry costs nothing
+        try:
+            first = await _interpret(first_response)
+        except json.JSONDecodeError:
+            return retried
+        return retried if first["failed"] else {**retried, "first_answer": first}
 
     except json.JSONDecodeError as e:
         print(
@@ -4019,6 +4282,11 @@ def _apply_fetched(
             return fetched["result"]
 
         data = fetched["data"]
+        changes = None
+        if stage in _FOLLOW_UP_STAGES and coverage.ENABLED and isinstance(data, dict):
+            changes = data.get("recent_changes")
+            data = _without_settled_fields(
+                company, {k: v for k, v in data.items() if k != "recent_changes"}, stage_fields)
         grounding_urls = fetched["grounding_urls"]
         grounding_supports = fetched["grounding_supports"]
         grounding_redirects = fetched["grounding_redirects"]
@@ -4082,6 +4350,11 @@ def _apply_fetched(
                 stages.append(stage)
             grounding_state["unavailable_stages"] = stages
             company.research_outcomes["_grounding"] = grounding_state
+        if fetched.get("trace"):
+            company.research_outcomes[grounding_trace.KEY] = {
+                **(company.research_outcomes.get(grounding_trace.KEY) or {}),
+                stage: fetched["trace"],
+            }
         _apply_firmographics(
             company, data, source="gemini_grounded_search", allowed_source_urls=grounding_urls,
             strict_response=True, grounding_supports=grounding_supports,
@@ -4108,6 +4381,14 @@ def _apply_fetched(
         # A value the model reported with a source URL is kept on the first
         # answer, labelled model_reported, instead of being asked about again.
         recovery.accept_model_reported(company, data, stage_fields, grounding_redirects)
+        # The same rule one level down: a person grounding did not cover is kept
+        # on the model's word when others in the same list were grounded.
+        recovery.accept_unsupported_people(company, data, stage_fields, grounding_redirects)
+        if changes:
+            recency.apply_changes(
+                company, changes, supports=grounding_supports, redirects=grounding_redirects)
+        if fetched.get("first_answer"):
+            _keep_first_answer(company, stage, stage_fields, data, changes, fetched["first_answer"])
         if response_grounding_reason and not recovery.MODEL_REPORTED_ENABLED:
             return _stage_result("ungrounded_response", attempts_used, set(grounding_rejections))
         if response_grounding_reason:
@@ -4141,6 +4422,73 @@ def _apply_fetched(
             ) else "request_error",
             fetched.get("attempts_used", 0), set(),
         )
+
+
+def _keep_first_answer(
+    company: Company, stage: str, stage_fields: tuple[str, ...], data: dict[str, Any],
+    changes: Any, first: dict[str, Any],
+) -> None:
+    """Keep what only the first, ungrounded answer said, after its grounded retry.
+
+    A field the retry did not get accepted (blank, or refused) is taken from the
+    first answer by the ordinary ungrounded route (model_reported or candidate,
+    never grounded), under the same judgement rules. A leader only the first
+    answer named is held with their source. Where the retry's value is accepted
+    and the first differs, the first is stored beside it.
+    """
+    from .. import recovery
+
+    def is_accepted(outcome: Any) -> bool:
+        return isinstance(outcome, dict) and outcome.get("status") in _STAGE_ACCEPTED_STATUSES
+
+    original, redirects = first["data"], first["grounding_redirects"]
+    first_changes: Any = None
+    if stage in _FOLLOW_UP_STAGES and coverage.ENABLED:
+        first_changes = original.get("recent_changes")
+        original = _without_settled_fields(
+            company, {k: v for k, v in original.items() if k != "recent_changes"}, stage_fields)
+
+    # Fields to take from the first answer, each with the retry's refused answer if it gave one.
+    open_fields: dict[str, Any] = {}
+    for field in stage_fields:
+        theirs = recovery._candidate_for(field, original, redirects)
+        if theirs is None:
+            continue
+        ours = recovery._candidate_for(field, data, redirects)
+        outcome = company.research_outcomes.get(field)
+        if not is_accepted(outcome):
+            open_fields[field] = dict(outcome) if ours is not None and isinstance(outcome, dict) else None
+        elif ours is None or ours["value"] != theirs["value"]:
+            outcome["first_answer"] = {
+                **{k: theirs.get(k) for k in ("value", "source_url", "excerpt")},
+                "verification": recovery.MODEL_REPORTED, "stage": stage,
+            }
+
+    if open_fields:
+        _apply_firmographics(
+            company, original, source="gemini_grounded_search", allowed_source_urls=set(),
+            strict_response=True, grounding_supports={}, grounding_redirects=redirects,
+            grounding_available=False, searched_fields=set(open_fields), stage=stage,
+        )
+        recovery.capture_candidates(company, original, tuple(open_fields), redirects, stage=stage)
+        recovery.accept_model_reported(company, original, tuple(open_fields), redirects)
+        for field, retried in open_fields.items():
+            if retried is None or is_accepted(company.research_outcomes.get(field)):
+                continue
+            # The first answer fared no better: the retry's own answer stays on record.
+            company.research_outcomes[field] = retried
+            if isinstance(retried.get("candidate"), dict):
+                recovery.registry(company)[field] = retried["candidate"]
+    recovery.accept_unsupported_people(company, original, stage_fields, redirects)
+
+    def subject(change: dict[str, Any]) -> tuple[Any, Any]:
+        return change.get("type"), change.get("person") or change.get("statement")
+
+    reported = {subject(c) for c in changes or [] if isinstance(c, dict)}
+    if isinstance(first_changes, list):
+        recency.apply_changes(company, [
+            c for c in first_changes if isinstance(c, dict) and subject(c) not in reported
+        ], redirects=redirects)
 
 
 async def _enrich_stage(
@@ -4191,6 +4539,10 @@ _STAGE_FIELDS: dict[str, tuple[str, ...]] = {
 }
 _STAGE_ORDER: tuple[str, ...] = ("identity", "financials", "profile", "market")
 GAP_FILL_STAGE = "gap_fill"
+# The follow-up about people, asked on its own so its searches are not shared
+# with ownership, funding and the missing fields (csg/coverage.py).
+PEOPLE_STAGE = "gap_people"
+_FOLLOW_UP_STAGES = (PEOPLE_STAGE, GAP_FILL_STAGE)
 
 # Inverted lookup: which staged family a field belongs to, so a call's field
 # list can be checked for spanning more than one family (see
@@ -4239,6 +4591,13 @@ SAFE_PARALLEL_STAGE_STAGGER_SECONDS = float(
 )
 
 
+# A stage whose answer was lost in passing is asked again before the next one
+# starts, so later stages can build on it. Rate and quota limits are the queue's
+# to handle, and a request that was refused outright would be refused again.
+STAGE_RETRIES = int(os.environ.get("RESEARCH_STAGE_RETRIES", "1"))
+_RETRYABLE_STAGE_REASONS = frozenset({"timeout", "connection_error", "parse_error", "empty_response"})
+
+
 def _stage_outcomes_intact(company: Company, stage: str) -> bool:
     """Whether the stage's own results are still on the company.
 
@@ -4248,8 +4607,12 @@ def _stage_outcomes_intact(company: Company, stage: str) -> bool:
     facts would only hide the loss; research it again instead.
     """
     outcomes = company.research_outcomes
+    if stage == PEOPLE_STAGE:
+        return bool(outcomes.get(coverage.PEOPLE_KEY))
     if stage == GAP_FILL_STAGE:
-        return bool(_gap_attempts(company))
+        # A follow-up that asked only about recent changes records no field
+        # attempt; its own record shows it was asked.
+        return bool(_gap_attempts(company) or outcomes.get(coverage.KEY))
     fields = _STAGE_FIELDS.get(stage, ())
     return bool(fields) and all(
         isinstance(outcomes.get(field), dict)
@@ -4283,7 +4646,7 @@ def completed_enrichment_stages(company: Company) -> list[str]:
         if isinstance(item, dict) and not item.get("reason")
     }
     return [
-        stage for stage in (*_STAGE_ORDER, GAP_FILL_STAGE)
+        stage for stage in (*_STAGE_ORDER, *_FOLLOW_UP_STAGES)
         if stage in done and stage not in ungrounded
         and _stage_outcomes_intact(company, stage)
     ]
@@ -4321,17 +4684,59 @@ def _stage_scope_text(fields: tuple[str, ...]) -> str:
     )
     if any(field in research_fields.DEPTH_FIELDS_BY_NAME for field in fields):
         scope += (
-            " For the depth fields: return a short value, or a list where the"
-            " label says named items, and never an estimate. Keep reported"
+            " For the depth fields: return a short value, or a list for a list"
+            " field, and never an estimate. Keep reported"
             " revenue, ARR, total funding, valuation and market capitalization"
             " as separate fields with the source's own currency and period"
             " wording. Omit a depth field that does not apply to this company."
+        )
+    lists = [
+        field for field in fields
+        if field == "leadership" or (
+            (spec := research_fields.spec_for(field)) and spec.value_type in ("list_text", "people"))
+    ]
+    if lists:
+        scope += (
+            f" These are lists: {', '.join(lists)}. Return every item your sources support, each as its own"
+            " entry, searching further when you have only one. Never add an item no source states."
         )
     return scope
 
 
 # What the company's own site just stated, set by the enrichment that read it.
 _site_context: contextvars.ContextVar[str] = contextvars.ContextVar("research_site_context", default="")
+# Whether that read worked: a blocked site changes where the model should look.
+_site_status: contextvars.ContextVar[str] = contextvars.ContextVar("research_site_status", default="")
+# Earlier findings a later stage can build its searches on.
+_CARRIED_FACTS = ("trading_name", "parent_company", "founded_year", "founders", "total_funding", "funding_rounds",
+                  "valuation", "products")
+
+
+def _carried_findings(company: Company) -> list[str]:
+    lines: list[str] = []
+    for field in _CARRIED_FACTS:
+        outcome = company.research_outcomes.get(field)
+        if not isinstance(outcome, dict) or outcome.get("status") not in _STAGE_ACCEPTED_STATUSES:
+            continue
+        value = outcome.get("value")
+        if value in (None, "", [], {}):
+            continue
+        text = value if isinstance(value, str) else json.dumps(value, default=str)
+        lines.append(f"- {field}: {text[:200]}")
+    people = [recency._claim_of(item) for item in recency.leaders(company)][:12]
+    if people:
+        lines.append("- leaders found so far: "
+                     + "; ".join(f"{p.get('name')} ({p.get('title')})" for p in people))
+    return lines
+
+
+def _stage_context(company: Company, stage: str, known: Optional[str] = None) -> str:
+    """This stage's search instructions, then what is already known."""
+    known = _known_facts_text(company) if known is None else known
+    if not coverage.ENABLED:
+        return known
+    rules = coverage.search_rules(company, stage, site_status=_site_status.get())
+    return "\n".join(part for part in (rules, known) if part)
 
 
 def _known_facts_text(company: Company) -> str:
@@ -4348,6 +4753,8 @@ def _known_facts_text(company: Company) -> str:
         value = getattr(company, field, None)
         if isinstance(value, str) and value.strip():
             lines.append(f"- {field}: {value.strip()[:160]}")
+    if coverage.ENABLED:
+        lines.extend(_carried_findings(company))
     verified = (
         "ALREADY VERIFIED IN THIS RUN (context only -- do not re-research or cite"
         " these; return only the fields in scope):\n" + "\n".join(lines)
@@ -4447,6 +4854,45 @@ def _render_prompt(
             " sentence and its URL are the evidence. Keep each JSON value to the findings wording.\n"
         )
     return prompt
+
+
+def _render_gap_prompt(domain: str, name: str, fields: tuple[str, ...], context: str) -> str:
+    """The follow-up prompt: the missing fields, plus dated recent changes."""
+    scope = _stage_scope_text(fields) if fields else ""
+    scope += " The recent_changes array is also in scope: every item needs its own source_url."
+    body = ",\n".join(part for part in (
+        _core_schema(fields) if fields else "",
+        research_fields.schema_lines(fields).lstrip(",\n"),
+        coverage.changes_schema(),
+    ) if part)
+    return _PROMPT_TEMPLATE.format(
+        domain=domain, name=name, stage_scope=scope.strip(), known_facts=context,
+        core_schema=body, depth_schema="", field_rules=_field_rules_text(fields) if fields else "",
+    ).replace("exact supporting excerpt", "exact supporting excerpt (at most 25 words)")
+
+
+def _without_settled_fields(company: Company, data: dict[str, Any], asked: tuple[str, ...]) -> dict[str, Any]:
+    """Drop anything the follow-up volunteered about a field already settled.
+
+    Only a question it was asked may change a field: an unprompted second
+    answer about an accepted one could otherwise replace or reject it.
+    """
+    settled = {
+        field for field, outcome in company.research_outcomes.items()
+        if not field.startswith("_") and field not in asked and isinstance(outcome, dict)
+        and outcome.get("status") in _STAGE_ACCEPTED_STATUSES
+    }
+    keys: set[str] = set()
+    for field in settled:
+        names = {field, *_EVIDENCE_EXCERPT_ALIASES.get(field, ())}
+        keys |= {f"{n}{suffix}" for n in names for suffix in ("", "_source_url", "_excerpt")}
+    kept = {key: value for key, value in data.items() if key not in keys}
+    for container in ("research_evidence", "classification_evidence"):
+        if isinstance(kept.get(container), list):
+            kept[container] = [
+                item for item in kept[container]
+                if not (isinstance(item, dict) and item.get("field") in settled)]
+    return kept
 
 
 def _merge_missing_response_keys(
@@ -4885,6 +5331,7 @@ async def _read_own_site(company: Company) -> list[Any]:
         read = await site_profile.read_site(company)
         if read is None:
             return []
+        _site_status.set(str(read.metadata.get("status") or ""))
         site_profile.stash_read(company.domain, read)
         context = site_profile.prompt_context(company, read)
         if context:
@@ -4932,6 +5379,7 @@ async def enrich_company_firmographics(
     # Who the company is, before any source is graded: one read of its home page.
     await resolve_identity(company)
     _site_context.set("")
+    _site_status.set("")
     site_documents: list[Any] = []
     if SITE_FIRST:
         site_documents = await _read_own_site(company)
@@ -4949,7 +5397,7 @@ async def enrich_company_firmographics(
     failures: dict[str, str] = {}
     first_failure: Optional[str] = None
     name = company.name or company.domain.split(".")[0]
-    order = (*_STAGE_ORDER, GAP_FILL_STAGE)
+    order = (*_STAGE_ORDER, *_FOLLOW_UP_STAGES)
     resumed = {stage for stage in (resume_stages or ()) if stage in order}
     # Metrics of the attempt being resumed: a reused stage keeps the calls and
     # time it actually spent then, so the record still adds up.
@@ -5007,18 +5455,40 @@ async def enrich_company_firmographics(
 
     async def run_stage(stage: str, fields: tuple[str, ...]) -> bool:
         stage_started = _time.monotonic()
-        context = _known_facts_text(company)
+        context = _stage_context(company, stage)
         if stage == GAP_FILL_STAGE:
             context = _gap_questions_text(fields) + context
         prompt = _render_prompt(company.domain, name, fields, context)
-        result = await _enrich_stage(
-            company, stage, fields, prompt,
-            pool=pool, run_id=run_id,
-            timeout_seconds=timeout_seconds,
-            late_grace_seconds=late_grace_seconds,
-        )
+
+        async def ask() -> dict[str, Any]:
+            return await _enrich_stage(
+                company, stage, fields, prompt,
+                pool=pool, run_id=run_id,
+                timeout_seconds=timeout_seconds,
+                late_grace_seconds=late_grace_seconds,
+            )
+
+        result = await ask_with_retry(stage, ask)
         await recover(stage)
         return _record_stage_result(stage, result, stage_started)
+
+    async def ask_with_retry(
+        stage: str, ask: Callable[[], Awaitable[dict[str, Any]]],
+    ) -> dict[str, Any]:
+        """Ask, and ask once more when the answer was lost in passing."""
+        result = await ask()
+        for _retry in range(STAGE_RETRIES):
+            if result["reason"] not in _RETRYABLE_STAGE_REASONS:
+                break
+            journal = reply_journal.current()
+            if journal:
+                journal.settle(stage)  # an unusable saved reply must not be read again
+            log_event("research_stage_retry", domain=company.domain, run_id=run_id,
+                      stage=stage, reason=result["reason"])
+            print(f"  [WARN] {stage} research for {company.domain} got {result['reason']}; asking once more")
+            again = await ask()
+            result = {**again, "calls": result["calls"] + again["calls"]}
+        return result
 
     async def _await_batch_cancelling_on_failure(tasks: list[asyncio.Task]) -> None:
         """Await a batch of concurrent stage fetches, but stop early once the
@@ -5119,7 +5589,7 @@ async def enrich_company_firmographics(
         """
         context = _known_facts_text(company)
         prompts = {
-            stage: _render_prompt(company.domain, name, fields, context)
+            stage: _render_prompt(company.domain, name, fields, _stage_context(company, stage, context))
             for stage, fields in stages
         }
         stage_started = _time.monotonic()
@@ -5246,9 +5716,8 @@ async def enrich_company_firmographics(
             # financials has only been *fetched* here, never applied until
             # the final loop below -- but identity's facts, applied above,
             # are already present for both).
-            context = _known_facts_text(company)
             fields = by_stage[stage]
-            prompt = _render_prompt(company.domain, name, fields, context)
+            prompt = _render_prompt(company.domain, name, fields, _stage_context(company, stage))
             tasks[stage] = asyncio.ensure_future(
                 _fetch_stage(
                     company, stage, fields, prompt,
@@ -5262,6 +5731,18 @@ async def enrich_company_firmographics(
         pending_raise = _resolve_stage_tasks(tasks, order, by_stage, stage_started)
         if pending_raise is not None:
             raise pending_raise
+
+    async def run_coverage_gap(chosen: coverage.Plan, stage: str = GAP_FILL_STAGE) -> bool:
+        stage_started = _time.monotonic()
+        context = (coverage.question_block(company, chosen)
+                   + _stage_context(company, stage))
+        prompt = _render_gap_prompt(company.domain, name, chosen.fields, context)
+        result = await ask_with_retry(stage, lambda: _enrich_stage(
+            company, stage, chosen.fields, prompt, pool=pool, run_id=run_id,
+            timeout_seconds=timeout_seconds, late_grace_seconds=late_grace_seconds,
+        ))
+        await recover(stage)
+        return _record_stage_result(stage, result, stage_started)
 
     reground_metrics: list[dict[str, Any]] = []
 
@@ -5305,9 +5786,11 @@ async def enrich_company_firmographics(
     pending_stages = [
         (stage, _STAGE_FIELDS[stage]) for stage in _STAGE_ORDER if stage not in resumed
     ]
-    # A finished gap call is only worth repeating if a stage is being redone.
+    # A finished follow-up is only worth repeating if a stage is being redone.
     gap_done = GAP_FILL_STAGE in resumed and not pending_stages
-    for stage in (*_STAGE_ORDER, *((GAP_FILL_STAGE,) if gap_done else ())):
+    people_done = PEOPLE_STAGE in resumed and not pending_stages
+    finished = (*((PEOPLE_STAGE,) if people_done else ()), *((GAP_FILL_STAGE,) if gap_done else ()))
+    for stage in (*_STAGE_ORDER, *finished):
         if stage in resumed:
             previous = previous_stage_metrics.get(stage) or {
                 "stage": stage, "calls": 0, "elapsed_ms": 0,
@@ -5326,7 +5809,32 @@ async def enrich_company_firmographics(
     # before deciding what is still worth asking.
     await recover("stages")
     await reground_ungrounded_stages()
-    for _gap_call in range(0 if gap_done else RESEARCH_GAP_CALL_BUDGET + RESEARCH_GAP_RECOVERY_CALLS):
+    gap_calls = 0 if gap_done else RESEARCH_GAP_CALL_BUDGET + RESEARCH_GAP_RECOVERY_CALLS
+    if coverage.ENABLED:
+        # Planned follow-ups for what is missing, old or contradictory: one about
+        # people, one about the business. Not worth asking when no stage got an
+        # answer at all.
+        recency.reconcile(company)
+        answered = len([s for s in failures if s in _STAGE_ORDER]) < len(_STAGE_ORDER)
+        if coverage.SPLIT and not people_done and answered:
+            people = coverage.plan(company, site_status=_site_status.get(), part="people")
+            if people:
+                coverage.record(company, people, completed=False, run_id=run_id, key=coverage.PEOPLE_KEY)
+                completed = await run_coverage_gap(people, PEOPLE_STAGE)
+                coverage.record(company, people, completed=completed, run_id=run_id, key=coverage.PEOPLE_KEY)
+                recency.reconcile(company)
+        chosen = coverage.plan(company, site_status=_site_status.get(),
+                               part="business" if coverage.SPLIT else None)
+        if gap_calls and chosen and answered:
+            _record_gap_attempt(company, chosen.fields)
+            # Recorded before the call, so the checkpoint saved with its reply
+            # already shows it and a resume does not ask again.
+            coverage.record(company, chosen, completed=False, run_id=run_id)
+            completed = await run_coverage_gap(chosen)
+            _record_gap_results(company, chosen.fields, completed=completed)
+            coverage.record(company, chosen, completed=completed, run_id=run_id)
+        gap_calls = 0
+    for _gap_call in range(gap_calls):
         # Calls past the normal budget are for fields whose answer was lost,
         # never for fields the provider searched for and reported absent.
         gaps = _gap_fill_fields(company, lost_only=_gap_call >= RESEARCH_GAP_CALL_BUDGET)
@@ -5340,9 +5848,22 @@ async def enrich_company_firmographics(
 
     from .. import recovery
     recovery.release(company)
+    try:
+        await recovery.confirm_held_people(company, run_id=run_id, documents=site_documents)
+    except Exception as exc:  # a page that cannot be read never costs the research
+        print(f"  [WARN] confirming leaders for {company.domain} stopped: {type(exc).__name__}: {exc}")
+    try:
+        await consistency.date_sources(company)
+    except Exception as exc:
+        print(f"  [WARN] dating sources for {company.domain} stopped: {type(exc).__name__}: {exc}")
+    try:
+        await source_links.check(company)
+    except Exception as exc:
+        print(f"  [WARN] checking source links for {company.domain} stopped: {type(exc).__name__}: {exc}")
     # Phase 5: reconcile every source that spoke about a field before the
     # summary is written, so the recorded values and the conflicts agree.
     report = reconciliation.reconcile_company(company)
+    recency.reconcile(company)
     summary = _write_enrichment_state(
         company, stages=stages_run, calls=calls,
         elapsed_ms=int((_time.monotonic() - started) * 1000),

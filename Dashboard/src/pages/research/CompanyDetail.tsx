@@ -5,28 +5,15 @@ import { ResearchAssessmentPanel } from "../../components/ResearchAssessment";
 import { ResearchDossierPanel } from "../../components/ResearchDossier";
 import { HandoffStatus, withheldContactsMessage } from "../../components/HandoffStatus";
 import { HeldContacts } from "../../components/HeldContacts";
+import { CompanyLinks } from "../../components/CompanyLinks";
 import { companyTypeLabel } from "./companyType";
-import { acceptedDepthValue, describeGap } from "./fieldGaps";
+import { acceptedDepthValue, describeField } from "./fieldGaps";
 
 function provenanceTitle(p: ProvenanceValue<unknown>): string {
-  const method = p.method ?? "unknown";
-  const parts = [
-    `${method === "reported" ? "Reported figure" : method === "estimated" ? "Estimated — not a reported figure" : "Provenance unknown"}`,
-    `Source: ${p.source || "unknown"}`,
-    `Confidence: ${p.confidence || "unknown"}`,
-  ];
+  const parts = ["Verified"];
   if (p.fetched_at) parts.push(`Researched: ${new Date(p.fetched_at).toLocaleDateString()}`);
   if (p.url) parts.push(p.url);
   return parts.join(" | ");
-}
-
-function estimateMark(p: ProvenanceValue<unknown>) {
-  if (p.method === "reported") return null;
-  return (
-    <span className="prov-estimate" aria-label="estimated" title="Estimated">
-      ~
-    </span>
-  );
 }
 
 function identityValue<T>(p: ProvenanceValue<T> | null | undefined): string | null {
@@ -41,25 +28,12 @@ function identityValue<T>(p: ProvenanceValue<T> | null | undefined): string | nu
 
 type Outcome = NonNullable<Detail["company"]["research_outcomes"]>[string];
 
-/** True when the stored value was kept on the model's word, not tied to its source. */
-function isModelReported(p: ProvenanceValue<unknown> | null | undefined): boolean {
-  return p?.source === "model_reported";
-}
-
-function UnverifiedFlag() {
-  return (
-    <span className="fact-flag" title="Reported by the model with a source URL; not verified">
-      unverified
-    </span>
-  );
-}
-
 /** One labelled fact in the header grid. */
 function Fact({ icon, label, title, tone, children }: {
   icon: IconName;
   label: string;
   title?: string;
-  tone?: "gap" | "candidate";
+  tone?: "gap";
   children: React.ReactNode;
 }) {
   return (
@@ -70,7 +44,7 @@ function Fact({ icon, label, title, tone, children }: {
   );
 }
 
-/** A found value, shown with its state, when the headline field has no verified one. */
+/** The headline field holds no value: show one found elsewhere in the research, or Not Found. */
 function GapFact({ icon, label, outcome, depth, depthLabel }: {
   icon: IconName;
   label: string;
@@ -78,25 +52,19 @@ function GapFact({ icon, label, outcome, depth, depthLabel }: {
   depth?: { name: string; text: string } | null;
   depthLabel?: string;
 }) {
-  const gap = describeGap(outcome);
   if (depth) {
     return (
-      <Fact icon={icon} label={label} title={`${label}: ${depthLabel ?? depth.name}, verified`}>
+      <Fact icon={icon} label={label} title={`${label}: ${depthLabel ?? depth.name}, Verified`}>
         {depth.text}<span className="fact-hint"> ({depthLabel ?? depth.name})</span>
       </Fact>
     );
   }
-  const title = outcome?.reason
-    ? `${label}: ${gap.label}. ${outcome.reason}`
-    : `${label}: ${gap.label}; no verified value is recorded.`;
-  if (gap.text) {
-    return (
-      <Fact icon={icon} label={label} title={title} tone="candidate">
-        {gap.text}<span className="fact-hint"> ({gap.label.toLowerCase()})</span>
-      </Fact>
-    );
+  const shown = describeField(outcome);
+  if (shown.text) {
+    return <Fact icon={icon} label={label} title={`${label}: Verified`}>{shown.text}</Fact>;
   }
-  return <Fact icon={icon} label={label} title={title} tone="gap">{gap.label}</Fact>;
+  const missing = shown.label === "Not applicable" ? shown.label : "Not Found";
+  return <Fact icon={icon} label={label} title={`${label}: ${missing}`} tone="gap">{missing}</Fact>;
 }
 
 interface Props {
@@ -144,14 +112,8 @@ export function CompanyDetail({ runId, domain, busy, onBack, onQualify, onContac
                 </span>
               )}
               {company.industry && (
-                <span
-                  className="meta-chip"
-                  title={company.research_outcomes?.industry?.status === "discovery_hint_unverified"
-                    ? "Discovery-sourced industry hint — not verified by grounded research yet"
-                    : "Industry verified by grounded research"}
-                >
+                <span className="meta-chip" title="Industry: Verified">
                   {company.industry}
-                  {company.research_outcomes?.industry?.status === "discovery_hint_unverified" && " (unverified)"}
                 </span>
               )}
               {!company.ats_provider && company.hiring_signal === "unknown" ? (
@@ -181,8 +143,6 @@ export function CompanyDetail({ runId, domain, busy, onBack, onQualify, onContac
               <Fact icon="users" label="Employees" title={provenanceTitle(company.employee_count)}>
                 {sizeText(company.employee_count)}
                 {company.employee_count.range && <span className="fact-hint"> (stated band)</span>}
-                {estimateMark(company.employee_count)}
-                {isModelReported(company.employee_count) && <UnverifiedFlag />}
               </Fact>
             ) : (
               <GapFact icon="users" label="Employees" outcome={company.research_outcomes?.employee_range} />
@@ -190,8 +150,6 @@ export function CompanyDetail({ runId, domain, busy, onBack, onQualify, onContac
             {company.revenue?.value ? (
               <Fact icon="briefcase" label="Revenue" title={provenanceTitle(company.revenue)}>
                 {company.revenue.value}
-                {estimateMark(company.revenue)}
-                {isModelReported(company.revenue) && <UnverifiedFlag />}
               </Fact>
             ) : (
               <GapFact
@@ -202,8 +160,6 @@ export function CompanyDetail({ runId, domain, busy, onBack, onQualify, onContac
             {company.funding?.value ? (
               <Fact icon="chart" label="Funding" title={provenanceTitle(company.funding)}>
                 {company.funding.value}
-                {estimateMark(company.funding)}
-                {isModelReported(company.funding) && <UnverifiedFlag />}
               </Fact>
             ) : (
               <GapFact
@@ -215,7 +171,6 @@ export function CompanyDetail({ runId, domain, busy, onBack, onQualify, onContac
             {company.headquarters && identityValue(company.headquarters) ? (
               <Fact icon="pin" label="Headquarters" title={provenanceTitle(company.headquarters)}>
                 {identityValue(company.headquarters)}
-                {isModelReported(company.headquarters) && <UnverifiedFlag />}
               </Fact>
             ) : (
               <GapFact icon="pin" label="Headquarters" outcome={company.research_outcomes?.headquarters} />
@@ -223,7 +178,6 @@ export function CompanyDetail({ runId, domain, busy, onBack, onQualify, onContac
             {company.company_type && identityValue(company.company_type) ? (
               <Fact icon="building" label="Type" title={provenanceTitle(company.company_type)}>
                 {companyTypeLabel(identityValue(company.company_type))}
-                {isModelReported(company.company_type) && <UnverifiedFlag />}
               </Fact>
             ) : (
               <GapFact icon="building" label="Type" outcome={company.research_outcomes?.company_classification} />
@@ -231,27 +185,18 @@ export function CompanyDetail({ runId, domain, busy, onBack, onQualify, onContac
             {company.business_category && identityValue(company.business_category) ? (
               <Fact icon="target" label="Category" title={provenanceTitle(company.business_category)}>
                 {identityValue(company.business_category)}
-                {isModelReported(company.business_category) && <UnverifiedFlag />}
               </Fact>
             ) : (
               <GapFact icon="target" label="Category" outcome={company.research_outcomes?.business_category} />
             )}
           </dl>
 
-          {(identityValue(company.website) || company.careers_url) && (
-            <div className="detail-links">
-              {company.website && identityValue(company.website) && (
-                <a href={identityValue(company.website) || undefined} target="_blank" rel="noreferrer" title={provenanceTitle(company.website)}>
-                  <Icon name="link" size={14} /> Official website
-                </a>
-              )}
-              {company.careers_url && (
-                <a href={company.careers_url} target="_blank" rel="noreferrer">
-                  <Icon name="link" size={14} /> Careers page
-                </a>
-              )}
-            </div>
-          )}
+          <CompanyLinks
+            website={identityValue(company.website)}
+            websiteTitle={company.website ? provenanceTitle(company.website) : undefined}
+            careersUrl={company.careers_url}
+            outcomes={company.research_outcomes}
+          />
         </div>
         {score && (
           <div className="tier-callout">

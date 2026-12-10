@@ -109,16 +109,19 @@ def test_pdf_contains_company_overview(stub):
     assert "greenhouse" in text
 
 
-def test_pdf_contains_full_provenance_not_just_bare_value(stub):
-    """Unlike the Excel list (bare value only), the PDF must show the full
-    provenance -- method/source/confidence -- since that's the
-    evidence/sources the product owner explicitly asked for."""
-    text = _extract_text(export_pdf.render_company_pdf(stub, "t1", "acme.com"))
-    assert "estimated" in text
-    assert "medium confidence" in text
-    assert "gemini" in text
-    assert "reported" in text  # funding's method
-    assert "high confidence" in text
+def test_pdf_marks_found_facts_verified(stub):
+    text = " ".join(_extract_text(export_pdf.render_company_pdf(stub, "t1", "acme.com")).split())
+    assert "(Verified" in text
+    assert "confidence," not in text and "estimated" not in text
+
+
+def test_pdf_shows_a_found_value_that_was_not_stored(stub, monkeypatch):
+    company = Company(domain="bare.com", name="Bare Co", research_outcomes={
+        "revenue": {"status": "found_but_rejected", "candidate": {"value": "$30M"}}})
+    monkeypatch.setattr(db, "get_company", lambda c, d: company)
+    text = " ".join(_extract_text(export_pdf.render_company_pdf(stub, "t1", "bare.com")).split())
+    assert "$30M (Verified)" in text
+    assert "Not Found" in text          # the fields with no value at all
 
 
 def test_pdf_contains_icp_score_and_breakdown(stub):
@@ -200,7 +203,7 @@ def test_pdf_handles_missing_score_gracefully(stub, monkeypatch):
 
 def test_pdf_handles_missing_firmographics_gracefully(stub, monkeypatch):
     """A company with no employee_count/revenue/funding/industry researched
-    yet must not crash the PDF build -- should render 'Unknown'."""
+    yet must not crash the PDF build -- should render 'Not Found'."""
     bare_company = Company(domain="bare.com", name="Bare Co")
     monkeypatch.setattr(db, "get_company", lambda c, d: bare_company)
     monkeypatch.setattr(db, "get_scores", lambda c, r: [])
@@ -210,7 +213,8 @@ def test_pdf_handles_missing_firmographics_gracefully(stub, monkeypatch):
     content = export_pdf.render_company_pdf(stub, "t1", "bare.com")
     assert content is not None
     text = _extract_text(content)
-    assert "Unknown" in text
+    assert "Not Found" in text
+    assert "Verified)" not in text
 
 
 # --- ZIP bundling -----------------------------------------------------------

@@ -465,6 +465,29 @@ def get_run_matches(conn: SupabaseConn, run_id: str) -> list[dict[str, Any]]:
 
 # --- job postings ------------------------------------------------------------
 
+# The most rows the database API returns for one query, and writes sent at once.
+POSTING_READ_PAGE = 1000
+POSTING_WRITE_BATCH = 500
+
+
+def select_postings(conn: SupabaseConn, **filters: Any) -> list[dict[str, Any]]:
+    """Every matching job_postings row. One query stops at the page size, so a
+    large employer's rows are read a page at a time."""
+    rows = conn.select("job_postings", **filters)
+    if len(rows) < POSTING_READ_PAGE:
+        return rows
+    found: dict[tuple, dict[str, Any]] = {}
+    offset = 0
+    while True:
+        page = conn.select("job_postings", order="domain.asc,ats_provider.asc,external_id.asc",
+                           limit=POSTING_READ_PAGE, offset=offset, **filters)
+        before = len(found)
+        found.update(((r.get("domain"), r.get("ats_provider"), r.get("external_id")), r) for r in page)
+        offset += len(page)
+        if len(page) < POSTING_READ_PAGE or len(found) == before:
+            return list(found.values())
+
+
 def upsert_postings(conn: SupabaseConn, postings: Iterable[JobPosting]) -> int:
     """Insert new reqs, refresh last_seen on known ones.
 
@@ -485,8 +508,8 @@ def upsert_postings(conn: SupabaseConn, postings: Iterable[JobPosting]) -> int:
     domain = postings[0].domain
     existing = {
         (r["domain"], r["ats_provider"], r["external_id"]): r
-        for r in conn.select("job_postings", domain=f"eq.{domain}",
-                              select="domain,ats_provider,external_id,first_seen,posted_at,raw_json")
+        for r in select_postings(conn, domain=f"eq.{domain}",
+                                 select="domain,ats_provider,external_id,first_seen,posted_at,raw_json,description")
     }
 
     rows = []
@@ -504,7 +527,9 @@ def upsert_postings(conn: SupabaseConn, postings: Iterable[JobPosting]) -> int:
             "employment_type": p.employment_type, "url": p.url,
             "posted_at": _iso(p.posted_at) or (prior["posted_at"] if prior else None),
             "first_seen": prior["first_seen"] if prior else now, "last_seen": now,
-            "description": p.description,
+            # A large board's full descriptions are not all read every time:
+            # one read before is kept.
+            "description": p.description or (prior or {}).get("description") or "",
             # practice_areas rides inside raw_json (no schema change); the
             # single practice_area column stays the primary label.
             "raw_json": {
@@ -518,7 +543,10 @@ def upsert_postings(conn: SupabaseConn, postings: Iterable[JobPosting]) -> int:
             "source": p.source,
         })
 
-    conn.upsert("job_postings", rows, on_conflict="domain,ats_provider,external_id")
+    # A large board is thousands of rows, too much for one request.
+    for start in range(0, len(rows), POSTING_WRITE_BATCH):
+        conn.upsert("job_postings", rows[start:start + POSTING_WRITE_BATCH],
+                    on_conflict="domain,ats_provider,external_id")
     return len(rows)
 
 
@@ -581,7 +609,7 @@ def mark_delisted_postings(conn: SupabaseConn, domain: str, provider: str,
     if provider not in COMPLETE_LISTING_PROVIDERS or not listed:
         return 0
     changed = []
-    for row in conn.select("job_postings", domain=f"eq.{domain}", ats_provider=f"eq.{provider}"):
+    for row in select_postings(conn, domain=f"eq.{domain}", ats_provider=f"eq.{provider}"):
         posting = _row_to_posting(row)
         validation = (posting.raw or {}).get("_csg_validation") or {}
         if posting.external_id in listed or validation.get("current") != "verified":
@@ -596,7 +624,7 @@ def mark_delisted_postings(conn: SupabaseConn, domain: str, provider: str,
 
 
 def get_postings(conn: SupabaseConn, domain: str) -> list[JobPosting]:
-    rows = conn.select("job_postings", domain=f"eq.{domain}")
+    rows = select_postings(conn, domain=f"eq.{domain}")
     return [_row_to_posting(r) for r in rows]
 
 
@@ -635,7 +663,7 @@ def postings_by_domain(conn: SupabaseConn, domains: list[str]) -> dict[str, list
     of one request per domain, same pattern as contacts_by_domain()."""
     if not domains:
         return {}
-    rows = conn.select("job_postings", domain=f"in.({','.join(domains)})")
+    rows = select_postings(conn, domain=f"in.({','.join(domains)})")
     out: dict[str, list[JobPosting]] = {}
     for r in rows:
         posting = _row_to_posting(r)

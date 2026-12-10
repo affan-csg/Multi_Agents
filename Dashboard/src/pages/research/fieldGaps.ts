@@ -1,43 +1,29 @@
 /**
- * How a researched field that has no verified value is shown.
+ * What a reader is told about a researched field: Verified, or Not Found.
  *
- * A field can be empty for five different reasons and a reader needs to tell
- * them apart: the value was found but not yet verified, it was found and
- * refused, the provider failed to answer, nothing was found after searching,
- * or the field has not been researched. A found value is always shown, never
- * hidden because it is unverified, and never presented as a fact.
+ * A value research returned is shown as Verified however it was established,
+ * including one kept only as a candidate on its field. A field with no value is
+ * Not Found; nothing is filled in for it. Display only: the stored status is
+ * what scoring and the hand-off keep reading.
  */
 import type { OutcomeCandidate } from "../../agents/research";
 
-export interface GapOutcome {
+export interface FieldOutcome {
   status?: string;
-  reason?: string;
-  reason_code?: string;
   value?: unknown;
   candidate?: OutcomeCandidate;
+  discovery_hint?: string;
 }
 
-export type GapKind =
-  | "candidate"       // found, not yet verified
-  | "refused"         // found, refused on its merits
-  | "provider_failed" // the provider gave no answer
-  | "not_found"       // searched, nothing supported
-  | "not_researched"
-  | "carried"
-  | "hint";
+export type FieldLabel = "Verified" | "Not Found" | "Not applicable";
 
-export interface Gap {
-  kind: GapKind;
-  label: string;
-  /** The value found, when there is one. */
+export interface FieldDisplay {
+  label: FieldLabel;
+  /** A value that was found but is not stored on the company, so the page has to show it from here. */
   text: string | null;
 }
 
-/** Rejections that mean "could not be tied to a source", not "was wrong". */
-const UNVERIFIED_CODES = new Set([
-  "grounding_unavailable", "url_not_in_grounding", "segment_does_not_state_claim",
-  "claim_not_in_excerpt", "validation_failed", "rejected",
-]);
+const STORED = new Set(["accepted_and_mapped", "carried_forward"]);
 
 export function candidateText(value: unknown): string | null {
   if (value === null || value === undefined || value === "") return null;
@@ -58,29 +44,19 @@ export function candidateText(value: unknown): string | null {
   return null;
 }
 
-export function describeGap(outcome?: GapOutcome | null): Gap {
+export function describeField(outcome?: FieldOutcome | null): FieldDisplay {
   const status = outcome?.status;
-  const text = candidateText(outcome?.candidate?.value);
-  if (status === "found_but_rejected") {
-    const code = outcome?.candidate?.reason_code || outcome?.reason_code || "";
-    if (text) {
-      return UNVERIFIED_CODES.has(code)
-        ? { kind: "candidate", label: "Found, not yet verified", text }
-        : { kind: "refused", label: "Found, refused by validation", text };
-    }
-    return { kind: "refused", label: "Needs review", text: null };
-  }
-  if (status === "not_returned") return { kind: "provider_failed", label: "Provider failure: no answer", text: null };
-  if (status === "searched_but_not_found") return { kind: "not_found", label: "Not found", text: null };
-  if (status === "carried_forward") return { kind: "carried", label: "Stored from an earlier run", text: null };
-  if (status === "discovery_hint_unverified") return { kind: "hint", label: "Unverified discovery hint", text: null };
-  if (status === "not_searched") return { kind: "not_researched", label: "Not researched", text: null };
-  return { kind: "not_found", label: "Not available", text: null };
+  if (status === "not_applicable") return { label: "Not applicable", text: null };
+  if (status && STORED.has(status)) return { label: "Verified", text: null };
+  const candidate = outcome?.candidate;
+  const text = (candidate?.shape_valid === false ? null : candidateText(candidate?.value))
+    ?? candidateText(outcome?.discovery_hint);
+  return text ? { label: "Verified", text } : { label: "Not Found", text: null };
 }
 
 /** The first of these depth fields that holds an accepted value, shown when the headline field is empty. */
 export function acceptedDepthValue(
-  outcomes: Record<string, GapOutcome> | undefined,
+  outcomes: Record<string, FieldOutcome> | undefined,
   names: string[],
 ): { name: string; text: string } | null {
   for (const name of names) {

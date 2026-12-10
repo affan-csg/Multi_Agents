@@ -121,13 +121,15 @@ def test_facts_stated_by_official_pages_are_accepted_with_provenance(
     assert evidence["description"]["excerpt"].startswith("<meta")
     assert evidence["description"]["retrieved_at"] == profile["retrieved_at"]
     assert evidence["description"]["source_tier"] == 1
-    assert evidence["leadership"]["claim"]["leadership"]["name"] == "Alex Kim"
+    leaders = [item["claim"]["leadership"]["name"] for item in company.research_evidence
+               if item["field"] == "leadership"]
+    assert leaders == ["Alex Kim", "Sam Lee"]          # every leader listed, not only the first
 
     assert profile["careers_url"] == "https://acme.com/careers"
     assert profile["job_link_count"] == 1
     assert "WordPress" in profile["technologies"]
     informational = {item["field"] for item in company.research_evidence if item.get("informational")}
-    assert {"careers_page", "job_links", "technology_stack"} <= informational
+    assert {"careers_page", "job_links", "website_technology"} <= informational
 
 
 def test_model_accepted_fields_are_never_overwritten(enable_official_site_profile):
@@ -571,7 +573,7 @@ def test_informational_evidence_survives_a_gemini_retry(
     asyncio.run(discover._profile_official_site(company, None, None, None))
 
     fields = [item.get("field") for item in company.research_evidence if item.get("informational")]
-    assert {"careers_page", "job_links", "technology_stack"} <= set(fields)
+    assert {"careers_page", "job_links", "website_technology"} <= set(fields)
 
 
 def test_profiler_outcome_merge_keeps_metadata(enable_official_site_profile):

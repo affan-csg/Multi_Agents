@@ -203,10 +203,12 @@ def test_customers_technology_and_profile_links_are_captured():
         "https://www.linkedin.com/company/acme-security/"
     )
     # Technology is a fingerprint of the markup, not a verbatim claim, so it is
-    # stored as informational evidence instead of a ledger value.
+    # stored as informational evidence instead of a ledger value -- and as the
+    # website's tooling, never as the company's technology stack.
+    assert not [i for i in company.research_evidence if i.get("field") == "technology_stack"]
     stack = next(
         item for item in company.research_evidence
-        if item.get("field") == "technology_stack"
+        if item.get("field") == "website_technology"
     )
     assert "WordPress" in stack["claim"]["technologies"]
     assert stack["source_tier"] == 1

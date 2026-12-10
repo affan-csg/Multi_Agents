@@ -29,7 +29,7 @@ from openpyxl.styles import Font
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.worksheet import Worksheet
 
-from . import db, snapshots, handoff
+from . import db, found_values, snapshots, handoff
 from .db import SupabaseConn
 from .models import provenance_value, size_cell
 
@@ -142,12 +142,12 @@ def _sheets_for_run(conn: SupabaseConn, run_id: str) -> tuple[list[dict[str, Any
             "tier": r.get("tier") or "",
             "score": r.get("score"),
             "qualification_status": _tier_label(r.get("tier")),
-            "industry": r.get("industry") or "",
+            "industry": r.get("industry") or found_values.text(company, "industry"),
             "region": r.get("region") or "",
-            "hq_state": r.get("hq_state") or "",
-            "employee_count": size_cell(r.get("employee_count")),
-            "revenue": provenance_value(r.get("revenue")) or "",
-            "funding": provenance_value(r.get("funding")) or "",
+            "hq_state": r.get("hq_state") or found_values.hq_state(company),
+            "employee_count": size_cell(r.get("employee_count")) or found_values.text(company, "employee_range"),
+            "revenue": provenance_value(r.get("revenue")) or found_values.text(company, "revenue"),
+            "funding": provenance_value(r.get("funding")) or found_values.text(company, "funding"),
             "ats_provider": r.get("ats_provider") or "",
             "open_reqs": req_count if isinstance(req_count, (int, float)) else "",
             "hiring_signal": r.get("hiring_signal") or "",

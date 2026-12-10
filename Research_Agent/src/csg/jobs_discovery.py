@@ -53,8 +53,8 @@ from datetime import datetime, timezone
 from typing import Optional
 from urllib.parse import urlparse
 
-from . import ats
-from .aliases import official_aliases
+from . import ats, parent_board, recency
+from .aliases import official_aliases, stored_aliases
 from .ats._common import parse_dt, strip_html
 from .http import Fetcher, observed_fetches
 from .job_links import Anchor, anchors, is_job_link, is_listing_link, read_detail_page, title_from
@@ -384,27 +384,70 @@ def _reading(fetched_at: float | None) -> dict:
     return {"retrieved_at": moment, "listing_fetched_at": moment}
 
 
+def _listing_evidence(listing: list) -> dict:
+    """What the board says it holds, kept on each posting when not all of it was read."""
+    if getattr(listing, "complete", True):
+        return {}
+    return {"board_total": listing.reported_total, "board_read": listing.listed}
+
+
 async def _ats_postings(
     fetcher: Fetcher, company: Company, provider: str, token: str, detected_by: str | None,
 ) -> list[JobPosting]:
+    """The board's openings. They are the company's only when its site links the
+    board or the board shows it is theirs (``ats.ownership``)."""
     with observed_fetches(LISTING_MAX_AGE_SECONDS) as seen:
         postings = await ats.fetch_postings(fetcher, company.domain, provider, token)
+    proof = None
     if detected_by == "careers_page":
         identity = LINKED_BOARD
-    elif postings and await ats.board_name_confirms(
-            fetcher, provider, token, (company.domain,), company.name):
-        identity = NAMED_BOARD
     else:
-        identity = GUESSED_BOARD
+        if postings:
+            proof = await ats.ownership.proof(
+                fetcher, provider, token, (company.domain, *stored_aliases(company)),
+                [company.name, *recency.company_names(company)], postings)
+        identity = NAMED_BOARD if proof else GUESSED_BOARD
     evidence = {**_reading(min(seen.values()) if seen else None),
-                "listing_url": next(iter(seen), None), "board_identity": identity,
-                "board": f"{provider}:{token}"}
+                "listing_url": getattr(postings, "url", None) or next(iter(seen), None),
+                "board_identity": identity, "board": f"{provider}:{token}",
+                **({"ownership_proof": proof} if proof else {}), **_listing_evidence(postings)}
+    shown = identity != GUESSED_BOARD
+    reason = (f"listed on the {provider} board ({identity.replace('_', ' ')})" if shown
+              else f"on a guessed {provider} board that nothing shows is this company's")
     for p in postings:
         p.source = "ats"
-        _mark_validation(p, ownership="verified", current="verified", source_url=p.url,
-                         reason=f"listed on the {provider} board ({identity.replace('_', ' ')})",
-                         active_source="live_ats_board", evidence=evidence)
+        _mark_validation(p, ownership="verified" if shown else "unverified",
+                         current="verified" if shown else "unverified", source_url=p.url,
+                         reason=reason, active_source="live_ats_board", evidence=evidence)
     return _deduplicate_postings(postings)
+
+
+def _unproven(postings: list[JobPosting]) -> bool:
+    return all(p.raw.get(_VALIDATION_KEY, {}).get("board_identity") == GUESSED_BOARD for p in postings)
+
+
+def _coverage_notes(postings: list[JobPosting], provider: str) -> list[str]:
+    """What of the board is missing from what was read."""
+    found: list[str] = []
+    held = postings[0].raw.get(_VALIDATION_KEY, {})
+    if held.get("board_total"):
+        found.append(f"incomplete: the {provider} board lists {held['board_total']} openings and "
+                     f"{held['board_read']} were read")
+    described = sum(1 for p in postings if p.description)
+    if provider == "oracle" and described < len(postings):
+        found.append(f"descriptions read for {described} of {len(postings)} openings")
+    return found
+
+
+def _main_careers_page(found: Optional[str], company: Company) -> Optional[str]:
+    """Where the board link was read, unless that was a side site (a research
+    lab, a blog) and the company's main careers page is already known."""
+    if not found or not company.careers_url:
+        return found
+    host = (urlparse(found).hostname or "").lower().removeprefix("www.")
+    main = any(host in (d, f"careers.{d}", f"jobs.{d}")
+               for d in (company.domain, *stored_aliases(company)))
+    return found if main else company.careers_url
 
 
 async def discover_jobs(
@@ -425,16 +468,23 @@ async def discover_jobs(
     notes: list[str] = []
     empty_board = False
     probed = False
+    unproven = False
     careers_url = company.careers_url
+    # The board stored from an earlier run, then the one found now.
+    ats.remember_oracle_board(company, (company.ats_provider, company.ats_token, company.ats_detected_by))
+    ats.remember_oracle_board(company, ats_result)
 
     def done(postings: list[JobPosting], method: str, source: Optional[str], signal: str,
              board: Optional[tuple], url: Optional[str]) -> JobDiscoveryResult:
+        ats.remember_oracle_board(company, board)
         print(f"[jobs_discovery] {domain}: {method} -> {len(postings)} postings, hiring_signal={signal}"
               f"{' (' + '; '.join(notes) + ')' if notes else ''}")
         return JobDiscoveryResult(
             postings=postings, method=method, source=source, hiring_signal=signal,
             ats_provider=board[0] if board else None, ats_token=board[1] if board else None,
-            ats_detected_by=board[2] if board else None, careers_url=url,
+            # A careers page already known stays known: a board found by its
+            # name has no page of its own to replace it with.
+            ats_detected_by=board[2] if board else None, careers_url=url or company.careers_url,
             notes="; ".join(notes) or None,
         )
 
@@ -448,15 +498,23 @@ async def discover_jobs(
         except Exception as exc:
             notes.append(f"ATS fetch failed ({classify_error(exc)}): {exc}; continuing to careers-page fallback")
         else:
-            if postings:
-                return done(postings, "ats", provider, "confirmed", ats_result, board_url)
-            empty_board = True
-            notes.append(f"{'guessed' if probed else 'linked'} {provider} board '{token}' lists no open postings")
+            if postings and _unproven(postings):
+                unproven = True
+                notes.append(f"a guessed {provider} board '{token}' lists {len(postings)} openings, but nothing "
+                             f"shows it is this company's: none were counted")
+            elif postings:
+                notes.extend(_coverage_notes(postings, provider))
+                return done(postings, "ats", provider, "confirmed", ats_result,
+                            _main_careers_page(board_url, company))
+            else:
+                empty_board = True
+                notes.append(f"{'guessed' if probed else 'linked'} {provider} board '{token}' lists no open postings")
     else:
         notes.append("ATS not detected")
 
     # --- 2. the company's own careers pages ---
-    aliases = tuple(await official_aliases(fetcher, domain, company.name))
+    aliases = tuple(dict.fromkeys(
+        [*await official_aliases(fetcher, domain, company.name), *stored_aliases(company)]))
     if aliases:
         notes.append(f"company site redirects to {', '.join(aliases)}")
     with observed_fetches(LISTING_MAX_AGE_SECONDS) as seen:
@@ -470,15 +528,17 @@ async def discover_jobs(
             validation.update(_reading(seen.get(posting.url, min(seen.values()) if seen else None)))
     notes.extend(scraped.notes)
 
-    if scraped.board and tuple(scraped.board[:2]) != tuple((ats_result or (None, None))[:2]):
+    # A guess that proved nothing is worth reading again if the company's own pages link it.
+    if scraped.board and (unproven or tuple(scraped.board[:2]) != tuple((ats_result or (None, None))[:2])):
         provider, token, detected_by, _ = scraped.board
         try:
             postings = await _ats_postings(fetcher, company, provider, token, detected_by)
         except Exception as exc:
             postings = []
             notes.append(f"linked ATS fetch failed ({classify_error(exc)})")
-        if postings:
+        if postings and not _unproven(postings):
             notes.append(f"{provider} board '{token}' linked from the company's job pages")
+            notes.extend(_coverage_notes(postings, provider))
             return done(postings, "ats", provider, "confirmed", scraped.board, scraped.listing_url)
 
     # A board that was only guessed, or could not be read, is not recorded.
@@ -498,6 +558,34 @@ async def discover_jobs(
         notes.append(scraped.error)
     else:
         notes.append("careers page reachable but no jobs found")
+
+    # A company that was bought may send applicants to its owner's board.
+    if not ats_result or probed:
+        try:
+            shared = await parent_board.find(fetcher, company, aliases)
+        except Exception as exc:
+            shared = None
+            notes.append(f"parent board check failed ({classify_error(exc)})")
+        if shared:
+            board = (shared.provider, shared.token, parent_board.DETECTED_BY, shared.via)
+            with observed_fetches(LISTING_MAX_AGE_SECONDS) as seen_board:
+                listed = await ats.fetch_postings(fetcher, domain, shared.provider, shared.token)
+            own = [p for p in listed if shared.names_company(p)]
+            notes.append(
+                f"careers page sends applicants to the {shared.owner} {shared.provider} board: "
+                f"{len(own)} of {len(listed)} openings name this company and are counted")
+            evidence = {**_reading(min(seen_board.values()) if seen_board else None),
+                        "listing_url": next(iter(seen_board), None), "board_identity": LINKED_BOARD,
+                        "board": f"{shared.provider}:{shared.token}", "parent_board_of": shared.owner,
+                        **_listing_evidence(listed)}
+            for p in own:
+                p.source = "ats"
+                _mark_validation(p, ownership="verified", current="verified", source_url=p.url,
+                                 reason=f"names this company on the {shared.owner} board its careers page links",
+                                 active_source="live_ats_board", evidence=evidence)
+            if own:
+                return done(_deduplicate_postings(own), "ats", shared.provider, "confirmed", board, shared.via)
+            return done([], "unknown", None, "unknown", None, shared.via)
 
     if empty_board and not probed:
         if not _research_reports_open_roles(company):
