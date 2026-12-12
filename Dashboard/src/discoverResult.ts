@@ -1,5 +1,6 @@
 import type { RunResult } from "./agents/research";
 import { formatCompanyOutcome } from "./discoverOutcome";
+import { describeJobDiscoveryRun, describeUnconfirmedCauses } from "./jobDiscovery";
 
 export interface DiscoverResultDescription {
   tone: "success" | "error";
@@ -214,10 +215,13 @@ export function describeDiscoverResult(
     const total = run.scored + (run.disqualified ?? 0);
     if (total > 0 && run.hiring_signal_unknown / total >= 0.5) {
       parts.push(
-        `${run.hiring_signal_unknown} of ${total} compan${total === 1 ? "y" : "ies"} had no confirmed job signal after ATS, careers-page, and web checks; this does not establish poor company fit.`,
+        `${run.hiring_signal_unknown} of ${total} compan${total === 1 ? "y" : "ies"} had no confirmed job signal` +
+          `${describeUnconfirmedCauses(run.job_discovery_outcomes)}; this is not a confirmed zero and does not establish poor company fit.`,
       );
     }
   }
+  const jobOutcomes = describeJobDiscoveryRun(run.job_discovery_outcomes, run.reqs_unverified);
+  if (jobOutcomes) parts.push(jobOutcomes);
 
   const qualify = run.qualify as { qualified: number; errors: number; error?: string } | undefined;
   const contacts = run.contacts as { found: number; contacts_saved: number; error?: string } | undefined;

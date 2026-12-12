@@ -41,16 +41,18 @@ Statuses:
 from __future__ import annotations
 
 import asyncio
+import inspect
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Callable, Optional
 
-from . import ats, db, delivery, page_confirmation, snapshots
+from . import ats, db, delivery, page_confirmation, research_jobs, snapshots
 from .config import Config
 from .db import SupabaseConn
 from .http import Fetcher
 from . import job_intelligence
-from .jobs_discovery import discover_jobs
+from .job_search import Searcher
+from .jobs_discovery import LEDGER_KEY, discover_jobs
 from .models import Company, ScoreResult
 from .research_assessment_generation import refresh_company_assessment_safely
 from .scoring import evaluate
@@ -63,7 +65,9 @@ class Stats:
     ats_found: int = 0
     no_ats: int = 0
     no_reqs: int = 0
-    reqs_fetched: int = 0
+    reqs_fetched: int = 0        # every posting stored: verified openings and unverified leads
+    reqs_verified: int = 0       # of those, openings confirmed current (the ones scoring counts)
+    reqs_unverified: int = 0     # of those, leads no employer source confirmed (kept, never counted)
     disqualified: int = 0
     failed: int = 0
     company_outcomes: list[dict[str, object]] = field(default_factory=list)
@@ -79,9 +83,44 @@ class Stats:
     # silently indistinguishable from one where ATS coverage was strong.
     job_discovery_methods: dict[str, int] = field(default_factory=dict)
     hiring_signal_unknown: int = 0
+    # How each company's job discovery concluded (jobs_discovery.OUTCOMES): verified
+    # through which source, no opening found, sources inaccessible, or an error.
+    job_discovery_outcomes: dict[str, int] = field(default_factory=dict)
     # Scores saved although their snapshot lineage could not be recorded. They
     # are never qualified or handed to Outreach (see snapshots.lineage_missing).
     lineage_missing: int = 0
+
+
+def _accepted_kwargs(func: Callable, **wanted: object) -> dict[str, object]:
+    """The keyword arguments ``func`` takes: a stand-in for job discovery written
+    before these existed still works."""
+    parameters = inspect.signature(func).parameters
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters.values()):
+        return wanted
+    return {key: value for key, value in wanted.items() if key in parameters}
+
+
+def _discovery_detail(job_result: object) -> dict[str, object]:
+    """How job discovery concluded, when it says (a stand-in result may not)."""
+    outcome = getattr(job_result, "outcome", None)
+    if not outcome:
+        return {}
+    return {"job_discovery_outcome": outcome, "unverified_postings": getattr(job_result, "unverified", 0)}
+
+
+def _restore_job_ledger(conn: SupabaseConn, company: Company) -> None:
+    """Bring back this company's job-discovery ledger from the database when the
+    company object in hand predates it (a resumed job restores the company from
+    its research checkpoint, which does not hold what job discovery has saved)."""
+    if LEDGER_KEY in (company.research_outcomes or {}):
+        return
+    try:
+        rows = conn.select("companies", domain=f"eq.{company.domain}", select="research_outcomes", limit=1)
+    except Exception:
+        return
+    saved = ((rows[0].get("research_outcomes") or {}) if rows else {}).get(LEDGER_KEY)
+    if isinstance(saved, dict):
+        company.research_outcomes = {**(company.research_outcomes or {}), LEDGER_KEY: saved}
 
 
 async def _process_one(
@@ -89,11 +128,16 @@ async def _process_one(
     stats: Stats, now: datetime, run_id: str, force: bool,
     ensure_owned: Optional[Callable[[], None]] = None,
     reader: Optional[page_confirmation.PageReader] = None,
+    searcher: Optional[Searcher] = None,
 ) -> None:
-    # --- stage 1: detect ATS (unchanged -- cheap, cached, highest precision) ---
+    # A grounded search an interrupted run already paid for is reused, not repeated.
+    _restore_job_ledger(conn, company)
+    # --- stage 1: detect ATS (cheap, cached, highest precision) ---
     # Stored tokens are hints only: the source page and owner token are
-    # revalidated on every run before any board postings are admitted.
-    ats_result: Optional[tuple] = await ats.detect_for_company(fetcher, company)
+    # revalidated on every run before any board postings are admitted. Addresses
+    # research cited for this company's hiring are leads for it (Workday, UKG, ...).
+    ats_result: Optional[tuple] = await ats.detect_for_company(
+        fetcher, company, lead_urls=research_jobs.lead_urls(company))
     if ensure_owned:
         ensure_owned()
 
@@ -103,7 +147,17 @@ async def _process_one(
     # --- stages 2-4 of the fallback chain: careers_page -> web_search -> UNKNOWN.
     # discover_jobs() re-fetches ATS postings itself when ats_result is set, and
     # never lets one stage's failure abort the rest -- see jobs_discovery.py. ---
-    job_result = await discover_jobs(fetcher, company, ats_result)
+    def checkpoint(ledger: dict, _postings: list) -> None:
+        """Keep the search answer (the one stage that costs a paid call) before it is checked."""
+        if ensure_owned:
+            ensure_owned()
+        company.research_outcomes = {**(company.research_outcomes or {}), LEDGER_KEY: ledger}
+        db.upsert_company(conn, company)
+        conn.commit()
+
+    job_result = await discover_jobs(
+        fetcher, company, ats_result,
+        **_accepted_kwargs(discover_jobs, searcher=searcher, run_id=run_id, checkpoint=checkpoint))
     if ensure_owned:
         ensure_owned()
 
@@ -117,6 +171,9 @@ async def _process_one(
     company.job_discovery_notes = job_result.notes
 
     stats.job_discovery_methods[job_result.method] = stats.job_discovery_methods.get(job_result.method, 0) + 1
+    outcome = getattr(job_result, "outcome", None)
+    if outcome:
+        stats.job_discovery_outcomes[outcome] = stats.job_discovery_outcomes.get(outcome, 0) + 1
     if job_result.hiring_signal == "unknown":
         stats.hiring_signal_unknown += 1
 
@@ -147,6 +204,8 @@ async def _process_one(
                                       [p.external_id for p in postings])
         stats.reqs_fetched += len(postings)
     scoring_postings = [p for p in postings if db.is_validated_current_posting(p)]
+    stats.reqs_verified += len(scoring_postings)
+    stats.reqs_unverified += len(postings) - len(scoring_postings)
     # What the employer's own current postings state, without a provider call.
     outcomes = dict(company.research_outcomes or {})
     intelligence = job_intelligence.build(scoring_postings, db.utcnow())
@@ -240,6 +299,7 @@ async def _process_one(
             "job_discovery_method": job_result.method,
             "hiring_signal": job_result.hiring_signal,
             "posting_count": len(scoring_postings),
+            **_discovery_detail(job_result),
             **unrecorded,
         })
     else:
@@ -256,6 +316,7 @@ async def _process_one(
             "job_discovery_method": job_result.method,
             "hiring_signal": job_result.hiring_signal,
             "posting_count": len(scoring_postings),
+            **_discovery_detail(job_result),
         }
         if research_is_incomplete:
             scored_outcome["research_incomplete"] = True
@@ -286,7 +347,11 @@ async def run(
     label: Optional[str] = None,
     skip_scored: bool = False,
     ensure_owned: Optional[Callable[[], None]] = None,
+    job_searcher: Optional[Searcher] = None,
 ) -> Stats:
+    """``job_searcher`` is the grounded-search source of last resort for job
+    discovery (see job_search). Only the discovery entry points pass one: a caller
+    that does not gets every other source and never a model call."""
     if ensure_owned:
         ensure_owned()
     if limit:
@@ -314,6 +379,9 @@ async def run(
                 "reason": "already_scored_in_this_run",
             })
             continue
+        # The first save of a company replaces its stored research outcomes: bring back what job
+        # discovery saved (a paid search answer) before that save, not after it.
+        _restore_job_ledger(conn, c)
         if c.domain in suppressed:
             c.status = "suppressed"
             db.upsert_company(conn, c)
@@ -349,6 +417,7 @@ async def run(
                     await _process_one(
                         fetcher, conn, cfg, c, stats, now, run_id, force,
                         ensure_owned=ensure_owned, reader=pages if confirming else None,
+                        searcher=job_searcher,
                     )
                 except snapshots.LineageError as exc:
                     # The earlier score and company status are left in place.

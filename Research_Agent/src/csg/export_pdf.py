@@ -40,6 +40,7 @@ from reportlab.platypus import (
 
 from . import db, found_values, handoff
 from .db import SupabaseConn
+from .job_outcomes import readable_notes
 from .models import ProvenanceValue, size_text
 
 _STYLES = getSampleStyleSheet()
@@ -177,7 +178,7 @@ def _build_story(detail: dict[str, Any], run_id: str) -> list:
     if company.dq_reason:
         overview_rows.append(("Disqualification Reason", _esc(company.dq_reason)))
     if company.job_discovery_notes:
-        overview_rows.append(("Job Discovery Notes", _esc(company.job_discovery_notes)))
+        overview_rows.append(("Job Discovery Notes", _esc(readable_notes(company.job_discovery_notes))))
     story.append(_section_table(overview_rows))
 
     # --- ICP score + dimension breakdown + explanation -----------------

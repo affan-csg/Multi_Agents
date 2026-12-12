@@ -38,6 +38,10 @@ export interface CompanyRunOutcome {
   error?: string;
   job_data_available?: boolean;
   job_data_reason?: string | null;
+  /** How job discovery concluded (see jobDiscovery.ts); absent on runs that predate it. */
+  job_discovery_outcome?: string | null;
+  /** Stored postings no employer source confirmed (kept, never counted). */
+  unverified_postings?: number;
   job_discovery_method?: "ats" | "careers_page" | "web_search" | "unknown" | null;
   hiring_signal?: "confirmed" | "none" | "unknown" | null;
   posting_count?: number;
@@ -62,7 +66,12 @@ export interface RunResult {
   no_ats: number;
   ats_found: number;
   no_reqs: number;
+  /** Every posting stored: verified openings plus unverified leads. */
   reqs_fetched: number;
+  /** Of those, openings confirmed current on the employer's own source (the ones scoring counts). */
+  reqs_verified?: number;
+  /** Of those, leads no employer source confirmed: kept for reference, never counted or scored. */
+  reqs_unverified?: number;
   disqualified: number;
   scored: number;
   tiers: Record<string, number>;
@@ -75,10 +84,14 @@ export interface RunResult {
    *  more completely than no_ats/ats_found, which only ever meant "was an
    *  ATS board found". */
   job_discovery_methods?: Record<string, number>;
-  /** Companies where every discovery method was exhausted -- job signal is
-   *  UNKNOWN, not a confirmed zero. Distinct from no_reqs (a source WAS
-   *  read, it just had zero postings). */
+  /** Companies with no confirmed job signal -- UNKNOWN, not a confirmed zero (see
+   *  job_discovery_outcomes for why). Distinct from no_reqs (a source WAS read, it
+   *  just had zero postings). */
   hiring_signal_unknown?: number;
+  /** How job discovery concluded, by company: verified_ats, verified_careers_page,
+   *  verified_grounded_search, no_open_jobs_found, incomplete_sources_inaccessible,
+   *  failed_technical_error. Keeps "a source could not be read" apart from "no jobs". */
+  job_discovery_outcomes?: Record<string, number>;
   region?: string;
   discovered?: number;
   enriched?: number;
@@ -215,9 +228,9 @@ export interface ScoredCompany {
   /** How this company's job signal was found -- see Research_Agent's
    *  jobs_discovery.py: 'ats' | 'careers_page' | 'web_search' | 'unknown'. */
   job_discovery_method?: "ats" | "careers_page" | "web_search" | "unknown" | null;
-  /** 'confirmed' | 'unknown' -- whether metrics.req_count == 0 means a
-   *  board/careers page was actually read and found empty, or every
-   *  discovery method was exhausted without reading anything at all.
+  /** 'confirmed' | 'none' | 'unknown' -- whether metrics.req_count == 0 means a
+   *  source of the company's own was actually read and found empty ('none'), or no source gave
+   *  a confirmed answer (blocked, not searched, nothing found: 'unknown').
    *  'unknown' must never be displayed or treated the same as a confirmed
    *  zero -- see Research_Agent's models.HiringSignal. */
   hiring_signal?: "confirmed" | "none" | "unknown" | null;
@@ -543,7 +556,8 @@ export interface CompanyDetail {
     dq_reason: string | null;
     /** How this company's job signal was found -- see Research_Agent's
      *  jobs_discovery.py: 'ats' | 'careers_page' | 'web_search' | 'unknown'.
-     *  'unknown' means every method was exhausted, NOT a confirmed zero. */
+     *  'unknown' means no confirmed answer was found (sources blocked, a search not run, or nothing
+     *  found), NOT a confirmed zero. */
     job_discovery_method: "ats" | "careers_page" | "web_search" | "unknown" | null;
     job_source: string | null;
     hiring_signal: "confirmed" | "none" | "unknown" | null;
@@ -670,8 +684,8 @@ export interface Analytics {
     median_age: number | null;
     /** 'confirmed' | 'none' | 'unknown' -- see ScoredCompany.hiring_signal.
      *  A point at reqs=0 with 'unknown' was never confirmed as having zero
-     *  openings; job discovery was simply exhausted for that company. 'none'
-     *  means a valid board was read and had no current postings. */
+     *  openings; no source gave a confirmed answer for that company. 'none'
+     *  means a source of the company's own was read and lists no open roles. */
     hiring_signal?: "confirmed" | "none" | "unknown" | null;
   }>;
 }

@@ -1,0 +1,299 @@
+/**
+ * How job discovery concluded for a company or a run, in words a person can act on.
+ *
+ * Research_Agent's `jobs_discovery.py` records one of six outcomes (never collapsed into each
+ * other) in `research_outcomes._job_discovery`, at the head of `job_discovery_notes`
+ * (`outcome=slug; ...`) and in the run's `job_discovery_outcomes`. `hiring_signal` stays
+ * confirmed | none | unknown, and only "none" means a source of the company's own was read
+ * and lists nothing. Everything else that has no verified role is NOT a confirmed zero.
+ *
+ * The labels match Research_Agent/src/csg/job_outcomes.py (a Python test fails on drift).
+ */
+
+export type JobDiscoveryOutcome =
+  | "verified_ats"
+  | "verified_careers_page"
+  | "verified_grounded_search"
+  | "no_open_jobs_found"
+  | "incomplete_sources_inaccessible"
+  | "failed_technical_error";
+
+export const OUTCOME_LABEL: Record<JobDiscoveryOutcome, string> = {
+  verified_ats: "Verified: open roles read from the company's job board",
+  verified_careers_page: "Verified: open roles confirmed on the company's own careers pages",
+  verified_grounded_search:
+    "Verified: open roles found by a grounded web search and confirmed on the employer's own source",
+  no_open_jobs_found: "No open roles found",
+  incomplete_sources_inaccessible: "Incomplete: some sources could not be read, or the web search was not run",
+  failed_technical_error: "Technical failure: job discovery hit an error before it could finish",
+};
+
+export function isOutcome(value: unknown): value is JobDiscoveryOutcome {
+  return typeof value === "string" && value in OUTCOME_LABEL;
+}
+
+/** Said wherever a company has no verified role and its own sources did not say it has none. */
+export const NOT_A_ZERO = "This is not a confirmed zero: whether the company is hiring is unknown.";
+
+/** Tooltip for a list row, which carries the hiring signal but not the full ledger. */
+export const UNCONFIRMED_JOBS_HINT =
+  "No open role was confirmed for this company. That is not a confirmed zero: sources may have been " +
+  "blocked or unreadable, the web search may not have run, or nothing was found.";
+
+export type JobDiscoveryKind =
+  | "verified"          // at least one verified open role
+  | "none"              // a source of the company's own was read and lists none
+  | "not_found"         // every source answered, nothing found, but none of the company's own says "none"
+  | "incomplete"        // a source could not be read, or the search was not run
+  | "failed"            // an error stopped a stage
+  | "stale"             // roles were confirmed when discovery ran, none is current now
+  | "unknown_legacy"    // an older run that did not record why
+  | "none_legacy";
+
+export interface JobDiscoveryView {
+  kind: JobDiscoveryKind;
+  outcome: JobDiscoveryOutcome | null;
+  tone: "ok" | "neutral" | "warn" | "error";
+  headline: string;
+  detail: string;
+  /** Why discovery is incomplete or found nothing, one plain sentence each. */
+  reasons: string[];
+  /** Openings confirmed current (the ones scoring counts). */
+  verified: number;
+  /** Stored leads no employer source confirmed (kept for reference, never counted or scored). */
+  unverified: number;
+}
+
+interface Stage {
+  status?: string;
+  error?: string;
+  reason?: string;
+}
+
+interface Ledger {
+  outcome?: unknown;
+  counted?: unknown;
+  unverified?: unknown;
+  inaccessible?: unknown;
+  research_claims?: unknown;
+  stages?: Record<string, Stage>;
+}
+
+export interface JobDiscoveryInput {
+  hiring_signal?: "confirmed" | "none" | "unknown" | null;
+  job_discovery_method?: string | null;
+  job_discovery_notes?: string | null;
+  research_outcomes?: Record<string, unknown> | null;
+  /** Postings the page lists (the API returns only verified ones). */
+  verified?: number;
+}
+
+const LEADING_SLUG = /^\s*outcome=([a-z_]+)\s*(?:;\s*)?/;
+
+/** Notes with the leading `outcome=slug` shown as its label. Older notes are returned as they are. */
+export function readableNotes(notes: string | null | undefined): string {
+  if (!notes) return "";
+  const match = LEADING_SLUG.exec(notes);
+  if (!match) return notes;
+  const slug = match[1];
+  const label = isOutcome(slug) ? OUTCOME_LABEL[slug] : slug.replaceAll("_", " ").replace(/^./, (c) => c.toUpperCase());
+  const rest = notes.slice(match[0].length).trim();
+  return rest ? `${label}. ${rest}` : `${label}.`;
+}
+
+function ledgerOf(input: JobDiscoveryInput): Ledger | null {
+  const raw = input.research_outcomes?._job_discovery;
+  return raw && typeof raw === "object" ? (raw as Ledger) : null;
+}
+
+function count(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
+}
+
+function plural(n: number, one: string, many = `${one}s`): string {
+  return `${n} ${n === 1 ? one : many}`;
+}
+
+function outcomeOf(input: JobDiscoveryInput, ledger: Ledger | null): JobDiscoveryOutcome | null {
+  if (isOutcome(ledger?.outcome)) return ledger.outcome;
+  const slug = LEADING_SLUG.exec(input.job_discovery_notes ?? "")?.[1];
+  return isOutcome(slug) ? slug : null;
+}
+
+/** Why no role was confirmed, from what each stage recorded. */
+function reasonsFor(ledger: Ledger | null): string[] {
+  if (!ledger) return [];
+  const stages = ledger.stages ?? {};
+  const reasons: string[] = [];
+  const search = stages.grounded;
+  if (search) {
+    if (search.status === "not_run") {
+      reasons.push("The grounded web search was not run (it is off unless it is enabled for the run).");
+    } else if (search.status === "quota") {
+      reasons.push(
+        /budget/i.test(search.error ?? "")
+          ? "The run's grounded web-search budget was already used up, so this company was not searched."
+          : "The grounded web search was refused (quota or rate limit) and can be retried later.",
+      );
+    } else if (search.status === "error") {
+      reasons.push("The grounded web search failed.");
+    }
+  }
+  const unreadable = count(ledger.inaccessible);
+  if (unreadable) {
+    reasons.push(`${plural(unreadable, "source")} refused or could not be read (blocked, rate-limited or unavailable).`);
+  }
+  if (stages.careers_page?.status === "unreachable") {
+    reasons.push("None of the company's careers pages could be reached.");
+  }
+  if (stages.ats?.status === "unproven") {
+    reasons.push("A job board was found, but nothing showed it belongs to this company, so its openings were not counted.");
+  }
+  if (stages.ats?.status === "failed") reasons.push("The company's job board could not be read (an error occurred).");
+  if (stages.careers_page?.status === "failed") reasons.push("Reading the careers pages failed (an error occurred).");
+  if (stages.research_claims?.status === "failed") reasons.push("Checking the roles research reported failed (an error occurred).");
+  const claims = count(ledger.research_claims);
+  if (claims && !count(ledger.counted)) {
+    reasons.push(
+      `Research reported ${plural(claims, "role")} that no page of the company's own confirmed; ` +
+        "they are kept as unverified leads and not counted.",
+    );
+  }
+  return reasons;
+}
+
+const VIA: Partial<Record<JobDiscoveryOutcome, string>> = {
+  verified_ats: "read from the company's job board",
+  verified_careers_page: "confirmed on the company's own careers pages",
+  verified_grounded_search: "found by a grounded web search and confirmed on the employer's own source",
+};
+
+export function jobDiscoveryView(input: JobDiscoveryInput): JobDiscoveryView {
+  const ledger = ledgerOf(input);
+  const outcome = outcomeOf(input, ledger);
+  const signal = input.hiring_signal ?? "unknown";
+  // What the page lists is what counts; the ledger speaks for the last discovery run.
+  const verified = input.verified !== undefined ? count(input.verified) : count(ledger?.counted);
+  const unverified = count(ledger?.unverified);
+  const reasons = reasonsFor(ledger);
+  const leads = unverified
+    ? ` ${plural(unverified, "unverified lead")} ${unverified === 1 ? "was" : "were"} kept for reference; ` +
+      "unverified leads are not counted or scored."
+    : "";
+  const base = { outcome, verified, unverified, reasons };
+
+  if (verified === 0 && signal === "confirmed") {
+    return {
+      ...base, kind: "stale", tone: "warn",
+      headline: "No current verified open roles",
+      detail: "Open roles were confirmed when job discovery ran, but none has been read from the employer's own " +
+        `source recently enough to count now (a confirmation expires after 14 days).${leads}`,
+    };
+  }
+  if (verified > 0) {
+    const via = outcome ? VIA[outcome] : undefined;
+    return {
+      ...base, kind: "verified", tone: "ok",
+      headline: `${plural(verified, "verified open role")}`,
+      detail: `${via ? `Verified roles ${via}.` : "Verified against the employer's own source."}${leads}`,
+    };
+  }
+  if (outcome === "failed_technical_error") {
+    return {
+      ...base, kind: "failed", tone: "error",
+      headline: "Job discovery failed",
+      detail: `A technical error stopped job discovery before it could finish. ${NOT_A_ZERO}${leads}`,
+    };
+  }
+  if (outcome === "incomplete_sources_inaccessible") {
+    return {
+      ...base, kind: "incomplete", tone: "warn",
+      headline: "Job discovery incomplete",
+      detail: `Not every source could be checked. ${NOT_A_ZERO}${leads}`,
+      reasons: reasons.length ? reasons : ["Some sources could not be read or confirmed."],
+    };
+  }
+  if (outcome === "no_open_jobs_found" && signal === "none") {
+    return {
+      ...base, kind: "none", tone: "neutral",
+      headline: "No open roles",
+      detail: `${input.job_discovery_method === "ats"
+        ? "The company's own job board was read and lists no open roles."
+        : "The company's own careers page was read and lists no open roles."}${leads}`,
+    };
+  }
+  if (outcome === "no_open_jobs_found") {
+    return {
+      ...base, kind: "not_found", tone: "neutral",
+      headline: "No open roles found",
+      detail: "Every source that could be checked answered and none showed an open role, but none of the " +
+        `company's own sources says it has none. ${NOT_A_ZERO}${leads}`,
+    };
+  }
+  // A run from before outcomes were recorded: say only what the signal itself says.
+  if (signal === "none") {
+    return {
+      ...base, kind: "none_legacy", tone: "neutral",
+      headline: "No open roles",
+      detail: `A source of the company's own was read and lists no open roles.${leads}`,
+    };
+  }
+  return {
+    ...base, kind: "unknown_legacy", tone: "warn",
+    headline: "Job data unavailable",
+    detail: `No source gave a confirmed answer, and this run did not record why. ${NOT_A_ZERO}${leads}`,
+  };
+}
+
+/** The ATS chip's tooltip on a company with no board and no confirmed job signal. */
+export const ATS_UNKNOWN_TITLE =
+  "No job board (ATS) was identified for this company and no confirmed job signal came from another source. " +
+  "That does not show the company has no ATS or no open roles; see the job discovery status below.";
+
+// --------------------------------------------------------------------------
+// run level
+// --------------------------------------------------------------------------
+
+const VERIFIED_OUTCOMES: JobDiscoveryOutcome[] = ["verified_ats", "verified_careers_page", "verified_grounded_search"];
+const VERIFIED_VIA: Record<string, string> = {
+  verified_ats: "job board",
+  verified_careers_page: "careers pages",
+  verified_grounded_search: "web search",
+};
+
+/** One sentence on how companies' job discovery concluded, or null when the run recorded none. */
+export function describeJobDiscoveryRun(
+  outcomes: Record<string, number> | undefined | null,
+  unverifiedLeads?: number,
+): string | null {
+  if (!outcomes) return null;
+  const n = (key: string) => count(outcomes[key]);
+  const verified = VERIFIED_OUTCOMES.reduce((sum, key) => sum + n(key), 0);
+  const parts: string[] = [];
+  if (verified) {
+    const via = VERIFIED_OUTCOMES.filter((key) => n(key)).map((key) => `${n(key)} via ${VERIFIED_VIA[key]}`);
+    parts.push(`${verified} with verified open roles (${via.join(", ")})`);
+  }
+  if (n("no_open_jobs_found")) parts.push(`${n("no_open_jobs_found")} with no open roles found`);
+  if (n("incomplete_sources_inaccessible")) {
+    parts.push(`${n("incomplete_sources_inaccessible")} incomplete (sources could not be read or the web search was not run)`);
+  }
+  if (n("failed_technical_error")) parts.push(`${n("failed_technical_error")} failed with a technical error`);
+  if (!parts.length) return null;
+  const leads = count(unverifiedLeads);
+  return `Job discovery: ${parts.join("; ")}.` +
+    (leads ? ` ${plural(leads, "unverified lead")} kept for reference, not counted.` : "");
+}
+
+/** Why companies lack a confirmed job signal, split by cause; empty when the run recorded no outcomes. */
+export function describeUnconfirmedCauses(outcomes: Record<string, number> | undefined | null): string {
+  if (!outcomes) return "";
+  const causes: string[] = [];
+  const add = (n: unknown, text: string) => {
+    if (count(n)) causes.push(`${count(n)} ${text}`);
+  };
+  add(outcomes.incomplete_sources_inaccessible, "with sources that could not be read or a web search that was not run");
+  add(outcomes.no_open_jobs_found, "where nothing was found");
+  add(outcomes.failed_technical_error, "with a technical error");
+  return causes.length ? ` (${causes.join(", ")})` : "";
+}

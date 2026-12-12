@@ -33,7 +33,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Optional
 
-from . import contacts as contacts_mod, db, export, geo_scope, pipeline, qualify as qualify_mod, snapshots, handoff
+from . import contacts as contacts_mod, db, export, geo_scope, job_search, pipeline, qualify as qualify_mod, snapshots, handoff
 from .dedupe import Match, normalize_domain
 from .config import Config
 from .db import SupabaseConn
@@ -504,6 +504,8 @@ class DiscoveryStats:
             "ats_found": p.ats_found if p else 0,
             "no_reqs": p.no_reqs if p else 0,
             "reqs_fetched": p.reqs_fetched if p else 0,
+            "reqs_verified": p.reqs_verified if p else 0,
+            "reqs_unverified": p.reqs_unverified if p else 0,
             "disqualified": p.disqualified if p else 0,
             "scored": p.scored if p else 0,
             "tiers": p.tiers if p else {},
@@ -519,6 +521,8 @@ class DiscoveryStats:
             # fields are what actually answer that broader question now.
             "job_discovery_methods": p.job_discovery_methods if p else {},
             "hiring_signal_unknown": p.hiring_signal_unknown if p else 0,
+            # How job discovery concluded for each company (jobs_discovery.OUTCOMES).
+            "job_discovery_outcomes": p.job_discovery_outcomes if p else {},
             "exports": self.exports,
             "qualify": self.qualify,
             "contacts": self.contacts,
@@ -1367,6 +1371,7 @@ async def run_discovery(
             label=label or f"discover {region}",
             skip_scored=checkpoint_save is not None,
             ensure_owned=ensure_owned,
+            job_searcher=job_search.make_searcher(rid),
         )
 
         # --- 5. export ---
@@ -1509,6 +1514,7 @@ async def resume_stalled(
             cfg, companies, conn, rid,
             on_progress=pipeline_progress,
             ensure_owned=ensure_owned,
+            job_searcher=job_search.make_searcher(rid),
         )
 
         stats.exports = _export_files(conn, rid)

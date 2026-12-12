@@ -18,6 +18,23 @@ const REASON_LABEL: Record<string, string> = {
   already_scored_in_this_run: "already scored in this run",
 };
 
+// How job discovery concluded, as a phrase for "scored without usable job data (...)".
+const JOB_OUTCOME_PHRASE: Record<string, string> = {
+  no_open_jobs_found: "no open roles were found",
+  incomplete_sources_inaccessible: "job discovery was incomplete: sources could not be read or the web search was not run",
+  failed_technical_error: "job discovery failed with a technical error",
+};
+
+function jobReasonOf(outcome: CompanyRunOutcome): string {
+  const phrase = outcome.job_discovery_outcome ? JOB_OUTCOME_PHRASE[outcome.job_discovery_outcome] : undefined;
+  const base = phrase
+    ?? (outcome.job_data_reason
+      ? REASON_LABEL[outcome.job_data_reason] || outcome.job_data_reason.replaceAll("_", " ")
+      : "no usable current job data");
+  const leads = outcome.unverified_postings ?? 0;
+  return leads > 0 ? `${base}; ${leads} unverified lead${leads === 1 ? "" : "s"} kept, not counted` : base;
+}
+
 export function formatCompanyOutcome(outcome: CompanyRunOutcome): FormattedCompanyOutcome {
   const label = REASON_LABEL[outcome.reason] || outcome.reason.replaceAll("_", " ");
   if (outcome.outcome === "duplicate") {
@@ -30,9 +47,7 @@ export function formatCompanyOutcome(outcome: CompanyRunOutcome): FormattedCompa
     };
   }
   if (outcome.outcome === "scored" && outcome.job_data_available === false) {
-    const jobReason = outcome.job_data_reason
-      ? REASON_LABEL[outcome.job_data_reason] || outcome.job_data_reason.replaceAll("_", " ")
-      : "no usable current job data";
+    const jobReason = jobReasonOf(outcome);
     return { tone: "info", message: `${outcome.domain}: scored without usable job data (${jobReason}).` };
   }
   if (outcome.outcome === "disqualified") {

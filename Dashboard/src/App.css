@@ -6164,3 +6164,13 @@ button.ghost:hover:not(:disabled) {
     flex-wrap: wrap;
   }
 }
+
+/* Job discovery status (company page): what was found, what was not, and why. */
+.job-status { margin: 0 0 12px; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--border, #e5e7eb); font-size: 0.9em; }
+.job-status--ok { border-color: #86efac; }
+.job-status--warn { border-color: #fcd34d; }
+.job-status--error { border-color: #fca5a5; }
+.job-status-text { margin: 0; }
+.job-status-reasons { margin: 6px 0 0; padding-left: 18px; }
+.job-status-notes { margin-top: 6px; }
+.job-status-notes summary { cursor: pointer; opacity: 0.8; }

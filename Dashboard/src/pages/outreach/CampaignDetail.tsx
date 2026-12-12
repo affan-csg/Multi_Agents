@@ -21,6 +21,7 @@ import { RunOverlay } from "../../components/RunOverlay";
 import { useCachedFetch, invalidate, patch } from "../../hooks/useCachedFetch";
 import { ConfirmModal } from "../../components/ConfirmModal";
 import { routeToPath } from "../../router";
+import { UNCONFIRMED_JOBS_HINT } from "../../jobDiscovery";
 
 /** UTC ISO timestamp -> short local-time string, "never" when absent. The
  *  server stores and compares everything in UTC; this is display only. */
@@ -1335,7 +1336,7 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
               ) : prospect?.hiring_signal === "unknown" ? (
                 <>
                   <h3 className="drawer-section-title">Open roles cited</h3>
-                  <p className="hint" title="Research could not find this company's job board or careers page -- this is not evidence they aren't hiring.">
+                  <p className="hint" title={UNCONFIRMED_JOBS_HINT}>
                     Job posting data unavailable for this company (not confirmed as zero openings).
                   </p>
                 </>

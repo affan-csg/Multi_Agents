@@ -173,3 +173,36 @@ describe("discovery found-versus-requested", () => {
     expect(describeDiscoverResult({ discovered: 5, scored: 5 }).message).not.toContain("requested");
   });
 });
+
+describe("run job-discovery statistics", () => {
+  const run = {
+    region: "GA", discovered: 10, scored: 10, disqualified: 0, hiring_signal_unknown: 6,
+    job_discovery_outcomes: { verified_ats: 2, verified_careers_page: 1, incomplete_sources_inaccessible: 5, no_open_jobs_found: 1, failed_technical_error: 1 },
+    reqs_fetched: 12, reqs_verified: 7, reqs_unverified: 5,
+  };
+
+  it("explains the companies without a confirmed signal by cause, not as 'after ATS, careers-page and web checks'", () => {
+    const { message } = describeDiscoverResult(run);
+    expect(message).toContain("6 of 10 companies had no confirmed job signal (5 with sources that could not be read or a web search that was not run, 1 where nothing was found, 1 with a technical error)");
+    expect(message).toContain("not a confirmed zero");
+    expect(message).not.toContain("after ATS, careers-page, and web checks");
+  });
+
+  it("shows how job discovery concluded and the unverified leads kept apart from verified roles", () => {
+    const { message } = describeDiscoverResult(run);
+    expect(message).toContain("Job discovery: 3 with verified open roles (2 via job board, 1 via careers pages)");
+    expect(message).toContain("5 incomplete (sources could not be read or the web search was not run)");
+    expect(message).toContain("1 failed with a technical error");
+    expect(message).toContain("5 unverified leads kept for reference, not counted");
+  });
+
+  it("says nothing about job discovery for a run that recorded no outcomes", () => {
+    const { message } = describeDiscoverResult({ region: "GA", discovered: 3, scored: 3, hiring_signal_unknown: 0 });
+    expect(message).not.toContain("Job discovery:");
+  });
+
+  it("an older run with many unknowns keeps a plain, accurate sentence", () => {
+    const { message } = describeDiscoverResult({ region: "GA", discovered: 4, scored: 4, hiring_signal_unknown: 4 });
+    expect(message).toContain("4 of 4 companies had no confirmed job signal; this is not a confirmed zero");
+  });
+});

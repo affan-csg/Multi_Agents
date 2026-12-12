@@ -156,3 +156,33 @@ def is_current_validated_posting(
 ) -> bool:
     """True only for a posting verified active (see ``activity``)."""
     return activity(posting, now).status == ACTIVE
+
+
+# A title shown without a job page of its own, or one a research claim or a search named:
+# identified by what it is, never by the page it was found on (several share one page).
+_IDENTITY_IDS = ("entry:", "research:", "search:")
+_JOB_ID_QUERY = re.compile(r"(?:^|&)(?:gh_jid|jobid|job_id|jid|ashby_jid|lever_id)=([^&]+)", re.I)
+
+
+def identity_key(posting: JobPosting) -> tuple[str, str]:
+    """What makes two postings one opening.
+
+    The pipeline counts openings and the stored view (API, rescore, exports) reads
+    them back: both use this one rule, so the same openings are the same number in
+    both. A board's own identifier is the opening's identity (an address may carry
+    it in a query no rule here knows: UKG's ``?opportunityId=``); a title with no
+    page of its own is identified by itself; only a plain job link is identified by
+    its address, with its ``#fragment`` and job-id query kept."""
+    if posting.source == "ats" and posting.external_id:
+        return (f"ats:{posting.ats_provider}", posting.external_id)
+    external_id = posting.external_id or ""
+    if posting.url and (not external_id or external_id.startswith("link:")):
+        from urllib.parse import urlparse
+
+        parts = urlparse(posting.url)
+        ids = _JOB_ID_QUERY.findall(parts.query)
+        canonical = f"{parts.netloc}{parts.path}".rstrip("/").lower() + ("?" + ids[0] if ids else "")
+        if parts.fragment:
+            canonical += "#" + parts.fragment.lower()
+        return ("url", canonical)
+    return (posting.source, external_id)

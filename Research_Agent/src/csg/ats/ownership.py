@@ -28,6 +28,10 @@ WEBSITE = "declared_website"
 POSTINGS = "openings_give_company_address"
 LINK = "board_links_company_website"
 NAME = "published_name"
+# The board's address was read from a source research or a search cited, and its own
+# tenant (a Workday tenant, a UKG sub-domain) is this company's name. The address was
+# not guessed, but the board does not otherwise declare whose it is.
+CITED = "cited_address_names_company"
 
 _BOARD_PAGES = {
     "lever": "https://jobs.lever.co/{}",

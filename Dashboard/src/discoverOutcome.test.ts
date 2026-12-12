@@ -59,3 +59,29 @@ describe("formatCompanyOutcome", () => {
     })).toEqual({ tone: "info", message: "acme.example: score created." });
   });
 });
+
+describe("formatCompanyOutcome: how job discovery concluded", () => {
+  const scored = (extra: Partial<CompanyRunOutcome>): CompanyRunOutcome => ({
+    domain: "acme.example", outcome: "scored", reason: "score_created", job_data_available: false,
+    job_data_reason: "no_confirmed_job_signal", ...extra,
+  });
+
+  it("says why a company was scored without job data, by outcome", () => {
+    expect(formatCompanyOutcome(scored({ job_discovery_outcome: "incomplete_sources_inaccessible" })).message).toBe(
+      "acme.example: scored without usable job data (job discovery was incomplete: sources could not be read or the web search was not run).");
+    expect(formatCompanyOutcome(scored({ job_discovery_outcome: "no_open_jobs_found" })).message).toContain("no open roles were found");
+    expect(formatCompanyOutcome(scored({ job_discovery_outcome: "failed_technical_error" })).message).toContain("failed with a technical error");
+  });
+
+  it("says how many unverified leads were kept and not counted", () => {
+    expect(formatCompanyOutcome(scored({ job_discovery_outcome: "incomplete_sources_inaccessible", unverified_postings: 2 })).message)
+      .toContain("2 unverified leads kept, not counted");
+    expect(formatCompanyOutcome(scored({ unverified_postings: 1 })).message).toContain("1 unverified lead kept, not counted");
+  });
+
+  it("never shows a raw slug, and an older outcome reads as before", () => {
+    const text = formatCompanyOutcome(scored({ job_discovery_outcome: "incomplete_sources_inaccessible" })).message;
+    expect(text).not.toContain("incomplete_sources");
+    expect(formatCompanyOutcome(scored({})).message).toBe("acme.example: scored without usable job data (no confirmed current job signal).");
+  });
+});

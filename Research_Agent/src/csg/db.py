@@ -29,7 +29,7 @@ from .config import PROJECT_ROOT
 from .diagnostics import log_event
 from .models import Company, JobPosting, ScoreResult
 from .normalization import normalize_company_type_row
-from .posting_validation import is_current_validated_posting
+from .posting_validation import identity_key, is_current_validated_posting
 from .research_assessment import CompanyResearchAssessment
 
 load_dotenv(PROJECT_ROOT / ".env")  # config.py also does this; safe/idempotent, and this
@@ -888,11 +888,11 @@ def get_validated_postings(
     postings = [posting for posting in get_postings(conn, domain) if is_validated_current_posting(posting)]
     if run_id is not None:
         postings = [posting for posting in postings if seen_by_run(posting, run_id)]
+    # The same identity rule job discovery counted by: a stored view that merged openings
+    # the pipeline kept apart would score them differently on a rescore.
     unique: dict[tuple[str, str], JobPosting] = {}
     for posting in postings:
-        canonical_url = (posting.url or "").split("?", 1)[0].rstrip("/").lower()
-        key = ("url", canonical_url) if canonical_url else (posting.source, posting.external_id)
-        unique.setdefault(key, posting)
+        unique.setdefault(identity_key(posting), posting)
     return list(unique.values())
 
 

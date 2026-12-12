@@ -8,6 +8,7 @@ import {
   type SortingState,
 } from "@tanstack/react-table";
 import type { CompanyFilter, ScoredCompany } from "../../agents/research";
+import { ATS_UNKNOWN_TITLE, UNCONFIRMED_JOBS_HINT } from "../../jobDiscovery";
 import { AtsBadge, Avatar, EmptyState, Icon, ScorePill, StatCard, TableRowsSkeleton, relativeTime } from "../../components/ui";
 import {
   AssessmentSummary,
@@ -59,7 +60,7 @@ const columns = [
       const row = info.row.original;
       if (!info.getValue() && row.hiring_signal === "unknown") {
         return (
-          <span className="cell-muted" title="Every ATS/careers-page detection method was exhausted for this company -- not confirmed as having no ATS.">
+          <span className="cell-muted" title={ATS_UNKNOWN_TITLE}>
             unknown
           </span>
         );
@@ -78,13 +79,22 @@ const columns = [
         return (
           <span
             className="cell-muted"
-            title="Job discovery was exhausted for this company (no ATS, careers page, or search result found) -- this is NOT a confirmed zero, we simply don't know."
+            title={UNCONFIRMED_JOBS_HINT}
           >
             unknown
           </span>
         );
       }
-      return <span className="cell-muted" title="Confirmed: a job board or careers page was read and had zero open reqs.">0</span>;
+      return (
+        <span
+          className="cell-muted"
+          title={row.hiring_signal === "none"
+            ? "Confirmed: a source of the company's own was read and lists no open roles."
+            : "No verified open role is counted for this company."}
+        >
+          0
+        </span>
+      );
     },
   }),
   columnHelper.accessor("score", {

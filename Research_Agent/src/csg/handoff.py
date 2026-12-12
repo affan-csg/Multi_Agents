@@ -34,6 +34,7 @@ from dataclasses import dataclass, field
 from typing import Any, Iterable, Optional
 
 from . import db, evidence_strength, snapshots
+from .job_outcomes import readable_notes
 from .models import Company, JobPosting
 from .nav_labels import is_navigation_label
 
@@ -116,7 +117,8 @@ def job_data_reasons(company: Company, current: Iterable[JobPosting]) -> list[di
         return []
     open_roles = (company.research_outcomes or {}).get("open_roles") or {}
     if "conflict:" in (company.job_discovery_notes or ""):
-        return [_reason("job_data_conflict", company.job_discovery_notes or "")]
+        # The stored note opens with a machine slug (outcome=...); a person reads its label.
+        return [_reason("job_data_conflict", readable_notes(company.job_discovery_notes) or "")]
     if company.hiring_signal in ("none", "confirmed") and open_roles.get("status") in _ACCEPTED \
             and open_roles.get("value"):
         return [_reason("job_data_conflict",

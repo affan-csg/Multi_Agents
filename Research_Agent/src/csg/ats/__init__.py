@@ -1,7 +1,7 @@
 """ATS detection and req fetching.
 
-Nine providers: greenhouse, lever, ashby, workday, smartrecruiters,
-workable, bamboohr, rippling, oracle. Adding a new one means: a provider module with
+Twelve providers: greenhouse, lever, ashby, workday, smartrecruiters,
+workable, bamboohr, rippling, oracle, ukg, recruitee, breezy. Adding a new one means: a provider module with
 verify()/fetch(), an entry in ADAPTERS, a BOARD_LINK_PATTERNS regex (if it
 has a stable board URL to recognize in HTML), and PROBEABLE_PROVIDERS only
 if a guessed token can be verified with a trustworthy "not found" signal
@@ -56,13 +56,16 @@ from __future__ import annotations
 
 import difflib
 import re
-from typing import Optional
+from typing import Iterable, Optional
 from urllib.parse import urlparse
 
 from ..aliases import official_aliases, stored_aliases
 from ..http import Fetcher
 from ..models import AtsProvider, Company, JobPosting
-from . import ashby, bamboohr, greenhouse, lever, oracle, ownership, rippling, smartrecruiters, workable, workday
+from . import (
+    ashby, bamboohr, breezy, greenhouse, lever, oracle, ownership, recruitee, rippling,
+    smartrecruiters, ukg, workable, workday,
+)
 
 ADAPTERS = {
     "greenhouse": greenhouse,
@@ -74,7 +77,19 @@ ADAPTERS = {
     "bamboohr": bamboohr,
     "rippling": rippling,
     "oracle": oracle,
+    "ukg": ukg,
+    "recruitee": recruitee,
+    "breezy": breezy,
 }
+
+# Providers whose board address the vendor provisions for a paying customer (a Workday
+# tenant, a UKG sub-domain). Anyone can register a Greenhouse, Lever or Workable slug
+# called whatever they like, so on those a name alone proves nothing.
+TENANT_ASSIGNED = ("workday", "ukg")
+
+# How a board was found when no page of the company's own linked it: its address
+# was cited by research or by a grounded search, and then checked (see detect, 1f).
+CITED_BY = "cited_source"
 
 # Providers whose token can be guessed from the domain/name and probed
 # directly against the provider's API. Excluded:
@@ -115,6 +130,8 @@ BOARD_LINK_PATTERNS: dict[str, list[re.Pattern[str]]] = {
     ],
     "bamboohr": [re.compile(r"([a-zA-Z0-9_-]+)\.bamboohr\.com", re.I)],
     "rippling": [re.compile(r"ats\.rippling\.com/([a-zA-Z0-9_-]+)/jobs", re.I)],
+    "recruitee": [re.compile(r"([a-zA-Z0-9_-]+)\.recruitee\.com", re.I)],
+    "breezy": [re.compile(r"([a-zA-Z0-9_-]+)\.breezy\.hr", re.I)],
 }
 
 CAREERS_PATHS = ["", "/careers", "/careers/", "/jobs", "/about/careers", "/company/careers", "/join-us"]
@@ -140,6 +157,8 @@ TOKEN_BLOCKLIST = {"embed", "job_board", "for", "www", "api", "jobs", "careers"}
 _SUBPAGE_LINK_RE = re.compile(r'href=["\']([^"\']+)["\']', re.I)
 _SUBPAGE_HINT_RE = re.compile(r"(open[-_]?positions|job[-_]?listings?|current[-_]?openings|all[-_]?jobs|view[-_]?jobs)", re.I)
 MAX_SUBPAGES = 3
+# Cited board addresses checked per company; each is one verification request.
+MAX_LEAD_BOARDS = 6
 
 # An Oracle careers site served under a company's own address ("apply.acme.com/en/sites/Acme/jobs").
 _ORACLE_SITE_PATH = re.compile(r"/(?:sites/[A-Za-z0-9_-]+/(?:jobs?|requisitions)|hcmUI/CandidateExperience)(?:[/?#]|$)")
@@ -208,10 +227,21 @@ def _owner_tokens(domain: str, name: Optional[str]) -> set[str]:
     return {token for token in tokens if token}
 
 
+def _token_parts(provider: str, token: str) -> list[str]:
+    """The parts of a board token a company could have chosen to name itself.
+
+    Workday's token is tenant/shard/site and UKG's host/code/board-id: the shard
+    and the board's GUID name no one, so they are never compared."""
+    if provider == "workday":
+        return token.split("/")
+    if provider == "ukg":
+        return ukg.owner_labels(token)
+    return [token]
+
+
 def _board_matches_company(provider: str, token: str, domain: str, name: Optional[str]) -> bool:
     owners = _owner_tokens(domain, name)
-    board_parts = token.split("/") if provider == "workday" else [token]
-    normalized_parts = [re.sub(r"[^a-z0-9]", "", part.lower()) for part in board_parts]
+    normalized_parts = [re.sub(r"[^a-z0-9]", "", part.lower()) for part in _token_parts(provider, token)]
     return any(part in owners for part in normalized_parts)
 
 
@@ -230,8 +260,7 @@ def _board_token_related(provider: str, token: str, domain: str, name: Optional[
     if _board_matches_company(provider, token, domain, name):
         return True
     owners = _owner_tokens(domain, name)
-    parts = token.split("/") if provider == "workday" else [token]
-    for part in parts:
+    for part in _token_parts(provider, token):
         normalized = re.sub(r"[^a-z0-9]", "", part.lower())
         if len(normalized) < 4:
             continue
@@ -267,6 +296,13 @@ def board_links(body: str) -> list[tuple[str, str]]:
     for host, site in oracle.links(text):
         if host.endswith(oracle.ORACLE_HOST):
             found.append(("oracle", oracle.encode_token(host, site)))
+    for tenant, shard, site in workday.LINK_RE.findall(text):
+        entry = ("workday", workday.encode_token(tenant, shard, site))
+        if entry not in found:
+            found.append(entry)
+    for token in ukg.links(text):
+        if ("ukg", token) not in found:
+            found.append(("ukg", token))
     return found
 
 
@@ -302,6 +338,12 @@ async def _scan_body_for_board(
         if await workday.verify(fetcher, token):
             return "workday", token, "careers_page", url
 
+    for token in ukg.links(body):
+        if not any(_board_token_related("ukg", token, d, name) for d in (domain, *aliases)):
+            continue
+        if await ukg.verify(fetcher, token):
+            return "ukg", token, "careers_page", url
+
     # Oracle's host does not name the company; the link on the company's own page does.
     linked = [oracle.encode_token(host, site) for host, site in oracle.links(body)
               if oracle.allowed_host(host, (domain, *aliases))]
@@ -325,10 +367,19 @@ async def _scan_urls(
     same-domain listing-shaped subpages found in it. Returns as soon as one
     URL resolves, so a later URL's subpages are never collected once found."""
     subpages: list[str] = []
+    get_page = getattr(fetcher, "get_page", None)
     for url in urls:
-        status, body = await fetcher.get(url)
+        final_url = url
+        if get_page is not None:
+            status, body, final_url = await get_page(url)
+        else:
+            status, body = await fetcher.get(url)
         if status != 200 or not body:
             continue
+        # A careers address that redirects straight to a hosted board names the
+        # board only in its final address, not anywhere in the page it serves.
+        if final_url and final_url != url and urlparse(final_url).netloc != urlparse(url).netloc:
+            body = f"{body}\n<a href=\"{final_url}\"></a>"
 
         found = await _scan_body_for_board(fetcher, url, body, domain, name, aliases)
         if found:
@@ -356,11 +407,12 @@ def remember_oracle_board(company: Company, board: Optional[tuple]) -> None:
 
 
 async def detect_for_company(
-    fetcher: Fetcher, company: Company,
+    fetcher: Fetcher, company: Company, lead_urls: Iterable[str] = (),
 ) -> Optional[tuple[AtsProvider, str, str, Optional[str]]]:
     """``detect``, aimed by what research already knows about this company:
     its proven new domain, the careers pages the site crawl read, a board found
-    before, and board addresses among the research sources."""
+    before, and board addresses among the research sources. ``lead_urls`` are
+    further addresses found while discovering jobs (a grounded search, say)."""
     outcomes = company.research_outcomes or {}
     site = outcomes.get("_site_profile") or {}
     stored = ((company.ats_provider, company.ats_token)
@@ -381,17 +433,37 @@ async def detect_for_company(
                                     if isinstance(item, dict))]
     cited += [o[key].get("source_url") for o in outcomes.values() if isinstance(o, dict)
               for key in ("candidate", "first_answer") if isinstance(o.get(key), dict)]
+    # The page an accepted answer cites is the likeliest place a job board is named
+    # (research is asked for the address of the page where this company takes applications).
+    cited += [o.get("source_url") for o in outcomes.values() if isinstance(o, dict)]
+    cited += [o.get("open_roles_source_url") for o in outcomes.values() if isinstance(o, dict)]
+    cited += list(lead_urls)
     # A job board the model's searches opened is often not the page it cited.
     # An address here is only a lead: the board still has to prove whose it is.
     for stage in (outcomes.get("_grounding_trace") or {}).values():
         if isinstance(stage, dict):
             cited += [entry.get("url") for key in ("sources", "findings") for entry in stage.get(key) or []
                       if isinstance(entry, dict)]
+    leads: list[tuple[str, str, str]] = []
     for url in cited:
         for provider, token in board_links(str(url or "")):
-            found = oracle_hints if provider == "oracle" else hints
-            if token not in found:
+            if provider == "oracle":
+                found = oracle_hints
+            elif provider in PROBEABLE_PROVIDERS:
+                found = hints
+            else:
+                found = None
+            if found is not None and token not in found:
                 found.append(token)
+            if provider != "oracle" and (provider, token) not in [(p, t) for p, t, _ in leads]:
+                leads.append((provider, token, str(url)))
+    # A board an earlier run found only by its address (research or a search cited it) is
+    # looked for again. It is a lead like any other: it must still answer, still name the
+    # company and still prove it is theirs, so a board once accepted is never trusted blindly.
+    if (company.ats_detected_by == CITED_BY and company.ats_provider in ADAPTERS and company.ats_token
+            and company.ats_provider != "oracle"
+            and (company.ats_provider, company.ats_token) not in [(p, t) for p, t, _ in leads]):
+        leads.insert(0, (company.ats_provider, company.ats_token, company.careers_url or ""))
     # Read only if they are on the company's own domain (see detect).
     oracle_pages = list(dict.fromkeys(str(u) for u in cited if u and _ORACLE_SITE_PATH.search(str(u))))
     extra = {
@@ -400,6 +472,7 @@ async def detect_for_company(
         "stored_board": stored,
         "hint_tokens": tuple(hints),
         "oracle_hints": tuple(oracle_hints),
+        "lead_boards": tuple(leads),
     }
     return await detect(fetcher, company.domain, company.name, careers_url=company.careers_url,
                         **{key: value for key, value in extra.items() if value})
@@ -410,6 +483,7 @@ async def detect(
     careers_url: Optional[str] = None, *, known_aliases: tuple[str, ...] = (),
     known_pages: tuple[str, ...] = (), stored_board: Optional[tuple[str, str]] = None,
     hint_tokens: tuple[str, ...] = (), oracle_hints: tuple[str, ...] = (),
+    lead_boards: tuple[tuple[str, str, str], ...] = (),
 ) -> Optional[tuple[AtsProvider, str, str, Optional[str]]]:
     """Return (provider, token, detected_by, careers_url) or None."""
     aliases = tuple(dict.fromkeys([*await official_aliases(fetcher, domain, name), *known_aliases]))
@@ -467,8 +541,84 @@ async def detect(
         if await board_name_confirms(fetcher, "oracle", token, owned, name):
             return "oracle", token, "token_probe", oracle.board_url(token)
 
+    # --- 1f. a board whose address research or a grounded search found. The
+    # address was read, not guessed, but nothing on the company's own site links
+    # it (the site may be down or blocking us), so the board must still show it
+    # is this company's before its openings are counted. ---
+    found = await _cited_board(fetcher, domain, name, owned, lead_boards)
+    if found:
+        return found
+
     # --- 2. token probe (not applicable to Workday -- shard is unguessable) ---
     return await _probe_boards(fetcher, domain, name, aliases, hint_tokens)
+
+
+def _exact_owner_names(domain: str, name: Optional[str]) -> set[str]:
+    """What a customer would call its own tenant: its domain's first label or its whole
+    name. Never an acronym of the name: three initials fit many unrelated companies."""
+    names = {re.sub(r"[^a-z0-9]", "", domain.split(".")[0].lower())}
+    ignored = {"a", "an", "the", "and", "of", "inc", "llc", "ltd", "corp", "corporation", "company", "co", "group", "holdings"}
+    words = [w for w in re.findall(r"[a-z0-9]+", (name or "").lower()) if w not in ignored]
+    if words:
+        names.add("".join(words))
+    return {n for n in names if n}
+
+
+def _tenant_names(provider: str, token: str) -> list[str]:
+    """The part of a board address that names its customer. A Workday address is
+    tenant/shard/site: the shard and the site name no one (a site called "Acme" can
+    sit on another company's tenant), so only the tenant is compared. A UKG board is
+    its sub-domain and tenant code (``ukg.owner_labels``)."""
+    if provider == "workday":
+        return token.split("/")[:1]
+    if provider == "ukg":
+        return ukg.owner_labels(token)
+    return [token]
+
+
+def board_is_named_by_token(provider: str, token: str, owned: tuple[str, ...], name: Optional[str]) -> bool:
+    """The board's own address names this company (a tenant called "tempus" for tempus.com).
+    The tenant must equal the company's domain name or its whole normalised name, not an
+    acronym and not the board's shard or site. Exact, not "related": a looser match is a
+    lead, never an identity."""
+    tenants = {re.sub(r"[^a-z0-9]", "", part.lower()) for part in _tenant_names(provider, token)}
+    tenants.discard("")
+    return any(tenants & _exact_owner_names(d, name) for d in owned)
+
+
+async def _cited_board(
+    fetcher: Fetcher, domain: str, name: Optional[str], owned: tuple[str, ...],
+    leads: tuple[tuple[str, str, str], ...],
+) -> Optional[tuple[AtsProvider, str, str, Optional[str]]]:
+    """The best board among cited addresses that answers and is shown to be ours:
+    one with openings beats an empty one."""
+    best: Optional[tuple[tuple[int, int], AtsProvider, str, str]] = None
+    # Boards that do not even resemble this company are dropped before the cap: a page
+    # citing six competitors' boards must not push the company's own out of the list.
+    related: list[tuple[str, str, str, bool]] = []
+    seen: set[tuple[str, str]] = set()
+    for provider, token, url in leads:
+        if provider not in ADAPTERS or (provider, token) in seen:
+            continue
+        seen.add((provider, token))
+        named = board_is_named_by_token(provider, token, owned, name)
+        if named or any(_board_token_related(provider, token, d, name) for d in owned):
+            related.append((provider, token, url, named))
+    for provider, token, url, named in related[:MAX_LEAD_BOARDS]:
+        try:
+            if not await ADAPTERS[provider].verify(fetcher, token):
+                continue
+            postings = await ADAPTERS[provider].fetch(fetcher, domain, token)
+        except Exception:
+            continue
+        proven = (named and provider in TENANT_ASSIGNED) or await ownership.proof(
+            fetcher, provider, token, owned, [name or ""], postings) is not None
+        if not proven:
+            continue
+        rank = (int(bool(postings)), len(postings))
+        if best is None or rank > best[0]:
+            best = (rank, provider, token, url)
+    return (best[1], best[2], CITED_BY, best[3]) if best else None
 
 
 async def _probed_board_is_foreign(fetcher: Fetcher, provider: str, token: str,

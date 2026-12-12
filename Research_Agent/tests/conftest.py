@@ -235,3 +235,14 @@ def disable_stage_retry(monkeypatch):
     from csg.discovery import research
 
     monkeypatch.setattr(research, "STAGE_RETRIES", 0)
+
+
+# --- Grounded job search ----------------------------------------------------
+# Job discovery's last-resort source makes a (paid) Gemini call. The entry points
+# that run it build their searcher from the environment, so a developer's real
+# GEMINI_API_KEY would otherwise let a test that runs discovery end to end reach
+# the live API. It is off for every test; a test that needs a searcher hands one in.
+
+@pytest.fixture(autouse=True)
+def no_live_job_search(monkeypatch):
+    monkeypatch.setenv("RESEARCH_JOB_SEARCH", "false")

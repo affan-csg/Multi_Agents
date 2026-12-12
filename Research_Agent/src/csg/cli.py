@@ -26,6 +26,7 @@ from . import (contacts as contacts_mod, db, discover as discover_mod, export, h
                rescore as rescore_mod, snapshots)
 from .config import load_config
 from .discovery import DiscoveryError, research as research_mod
+from .job_outcomes import readable_notes
 from .models import provenance_value
 
 app = typer.Typer(add_completion=False, help="CSG Research/ICP Agent")
@@ -49,7 +50,9 @@ def _funnel(s: pipeline.Stats) -> None:
     t.add_row("no ATS board found", str(s.no_ats))
     t.add_row("ATS resolved", str(s.ats_found))
     t.add_row("  board empty (0 reqs)", str(s.no_reqs))
-    t.add_row("reqs fetched", str(s.reqs_fetched))
+    t.add_row("reqs stored", str(s.reqs_fetched))
+    t.add_row("  verified (counted)", str(s.reqs_verified))
+    t.add_row("  unverified (not counted)", str(s.reqs_unverified))
     t.add_row("disqualified", str(s.disqualified))
     t.add_row("[bold]scored[/bold]", f"[bold]{s.scored}[/bold]")
     console.print(t)
@@ -366,7 +369,7 @@ def show(domain: str, run_id: Optional[str] = typer.Option(None, "--run", "-r"))
     console.print(f"job discovery: method={company.job_discovery_method} "
                   f"source={company.job_source} hiring_signal={company.hiring_signal}")
     if company.hiring_signal == "unknown" and company.job_discovery_notes:
-        console.print(f"[yellow]  {company.job_discovery_notes}[/yellow]")
+        console.print(f"[yellow]  {readable_notes(company.job_discovery_notes)}[/yellow]")
     if company.dq_reason:
         console.print(f"[red]disqualified:[/red] {company.dq_reason}")
 

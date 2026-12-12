@@ -6,6 +6,8 @@ import { ResearchDossierPanel } from "../../components/ResearchDossier";
 import { HandoffStatus, withheldContactsMessage } from "../../components/HandoffStatus";
 import { HeldContacts } from "../../components/HeldContacts";
 import { CompanyLinks } from "../../components/CompanyLinks";
+import { JobDiscoveryStatus } from "../../components/JobDiscoveryStatus";
+import { ATS_UNKNOWN_TITLE, jobDiscoveryView, type JobDiscoveryInput } from "../../jobDiscovery";
 import { companyTypeLabel } from "./companyType";
 import { acceptedDepthValue, describeField } from "./fieldGaps";
 
@@ -87,6 +89,15 @@ export function CompanyDetail({ runId, domain, busy, onBack, onQualify, onContac
   if (!detail) return <CompanyDetailSkeleton />;
 
   const { company, score, qualification, qualification_attempt: qualAttempt, contacts, postings } = detail;
+  // The API lists only postings confirmed current; the ledger says how discovery concluded and what else it kept.
+  const jobInput: JobDiscoveryInput = {
+    hiring_signal: company.hiring_signal,
+    job_discovery_method: company.job_discovery_method,
+    job_discovery_notes: company.job_discovery_notes,
+    research_outcomes: company.research_outcomes as Record<string, unknown> | null,
+    verified: postings.length,
+  };
+  const jobView = jobDiscoveryView(jobInput);
   const qualificationFailed = !qualification && qualAttempt?.status === "failed";
   const withheld = withheldContactsMessage(detail);
   const dims = score ? Object.entries(score.dimensions) : [];
@@ -119,7 +130,7 @@ export function CompanyDetail({ runId, domain, busy, onBack, onQualify, onContac
               {!company.ats_provider && company.hiring_signal === "unknown" ? (
                 <span
                   className="meta-chip"
-                  title="Every ATS/careers-page detection method was exhausted for this company (e.g. a fully JS-rendered site) -- not confirmed as having no ATS or no jobs."
+                  title={ATS_UNKNOWN_TITLE}
                 >
                   <Icon name="chart" size={14} />
                   ATS unknown
@@ -410,29 +421,23 @@ export function CompanyDetail({ runId, domain, busy, onBack, onQualify, onContac
               Open requisitions
             </h3>
             <p className="card-sub" style={{ marginBottom: 0 }}>
-              Recent job postings at {company.name || company.domain}.
+              Verified open roles at {company.name || company.domain}, each read from the employer&apos;s own source.
             </p>
           </div>
-          <span className="run-badge">{postings.length} total</span>
+          <span className="run-badge" title="Open roles confirmed current on the employer's own source; only these are scored.">
+            {postings.length} verified
+          </span>
+          {jobView.unverified > 0 && (
+            <span className="run-badge" title="Leads from research or a search that no employer source confirmed. Kept for reference; never counted or scored.">
+              {jobView.unverified} unverified (not counted)
+            </span>
+          )}
         </div>
 
-        {company.job_discovery_notes && (
-          <p className="assessment-muted" style={{ marginTop: 0 }}>
-            {company.job_discovery_notes}
-          </p>
-        )}
+        <JobDiscoveryStatus input={jobInput} view={jobView} />
 
         {postings.length === 0 ? (
-          company.hiring_signal === "unknown" ? (
-            <EmptyState
-              icon="briefcase"
-              message="Job data unavailable — every ATS/careers-page/search method was exhausted for this company. This is NOT a confirmed zero; their actual hiring status is unknown."
-            />
-          ) : (
-            <EmptyState icon="briefcase" message={company.hiring_signal === "none"
-              ? "No open requisitions found — a verified ATS board was read and contained no open postings."
-              : "No open requisitions found (confirmed — a job board or careers page was checked)."} />
-          )
+          <EmptyState icon="briefcase" message="No verified open roles to list." />
         ) : (
           <div className="table-scroll">
             <table className="mini-table">
