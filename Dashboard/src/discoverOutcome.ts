@@ -10,6 +10,8 @@ const REASON_LABEL: Record<string, string> = {
   already_disqualified: "already disqualified",
   suppressed: "on the suppression list",
   already_settled: "already in a terminal research state",
+  researched_in_state: "already researched in this state",
+  same_search_unlocated: "already found by this region's search (no known state)",
   no_confirmed_job_signal: "no confirmed current job signal",
   no_open_postings: "no open postings were found",
   no_validated_current_postings: "no validated current postings were available",

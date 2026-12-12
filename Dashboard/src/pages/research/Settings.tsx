@@ -161,9 +161,10 @@ export function Settings({
     try {
       await researchApi.deleteRun(run.run_id);
       patch<RunSummary[]>("research-runs", (cur) => (cur ?? []).filter((r) => r.run_id !== run.run_id));
-      // Companies exclusively scored by this run are now fully gone --
+      // Companies this run alone owned are now fully gone --
       // scores/qualifications, and (DB cascade) their job postings,
-      // contacts, saved-list entries, and suppression rows too. Every page
+      // contacts and saved-list entries. A suppression-listed company is never
+      // removed: its do-not-contact listing outlives the run. Every page
       // scoped to a run_id (or "all", which aggregates across runs) is stale.
       invalidate("companies");
       invalidate("company-detail");

@@ -64,12 +64,66 @@ export function presentedEnrichmentStatus(status?: string, failureReason?: strin
   return "research_incomplete";
 }
 
+function plural(count: number, one: string, many: string): string {
+  return `${count} ${count === 1 ? one : many}`;
+}
+
+/** Found-versus-requested for a run, why the search stopped, and what was left
+ *  out as already researched. Empty for a run that predates top-up discovery
+ *  (no `discovery_target`) or used the single-pass fallback. */
+export function describeDiscoveryTarget(run: Partial<RunResult>): { parts: string[]; problems: string[] } {
+  const parts: string[] = [];
+  const problems: string[] = [];
+  const target = run.discovery_target;
+  const reason = run.discovery_stop_reason;
+  if (typeof target !== "number" || target <= 0 || !reason || reason === "single_pass") {
+    return { parts, problems };
+  }
+  const found = run.eligible_found ?? 0;
+  const short = run.discovery_shortfall ?? Math.max(target - found, 0);
+  const where = run.region ? ` for ${run.region}` : "";
+  const rounds = run.discovery_rounds ?? 0;
+  const searches = `${plural(rounds, "search", "searches")}`;
+  let headline = `Found ${found} of ${target} requested new ${target === 1 ? "company" : "companies"}`;
+  if (reason === "target_reached" || short === 0) {
+    headline += " (target reached)";
+  } else if (reason === "exhausted") {
+    headline += `; discovery exhausted${where}: ${searches} in a row stopped finding new eligible companies (${short} short)`;
+  } else if (reason === "round_limit") {
+    headline += `; stopped at the search limit after ${searches} (${short} short)`;
+  } else if (reason === "no_results") {
+    headline += "; the search returned no companies";
+  } else if (reason === "provider_error") {
+    headline += `; the search stopped early (${short} short)`;
+    problems.push(`Discovery stopped early${run.discovery_error ? `: ${run.discovery_error}` : "."}`);
+  }
+  parts.push(headline);
+
+  const skipped = run.excluded_before_discovery ?? {};
+  const state = skipped.researched_in_state ?? 0;
+  const sameSearch = skipped.same_search_unlocated ?? 0;
+  const settled = skipped.settled ?? 0;
+  const left: string[] = [];
+  if (state) left.push(`${state} already researched in this state`);
+  if (sameSearch) left.push(`${sameSearch} already found by this region's search with no known state`);
+  if (settled) left.push(`${settled} already qualified, suppressed or disqualified`);
+  if (left.length) parts.push(`Skipped ${left.join(", ")}`);
+  if (run.unlocated_matches) {
+    parts.push(`${plural(run.unlocated_matches, "company", "companies")} matched a stored company with no known state and stayed eligible`);
+  }
+  return { parts, problems };
+}
+
 export function describeDiscoverResult(
   result: RunResult | Record<string, unknown> | null,
 ): DiscoverResultDescription {
   const run = (result || {}) as Partial<RunResult>;
   const parts: string[] = [];
   const problems: string[] = [];
+
+  const target = describeDiscoveryTarget(run);
+  parts.push(...target.parts);
+  problems.push(...target.problems);
 
   if (typeof run.discovered === "number") {
     parts.push(`${run.discovered} compan${run.discovered === 1 ? "y" : "ies"} discovered`);

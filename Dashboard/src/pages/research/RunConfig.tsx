@@ -204,7 +204,7 @@ export function RunConfig({ regions, activeJob, error, onDiscover, onCancel, onR
 
           <div className="field-row" style={{ marginTop: 22 }}>
             <div className="field-group">
-              <label htmlFor="discover-limit">Max companies to discover</label>
+              <label htmlFor="discover-limit">New companies to find</label>
               <input
                 id="discover-limit"
                 value={limit}
@@ -214,6 +214,10 @@ export function RunConfig({ regions, activeJob, error, onDiscover, onCancel, onR
                 placeholder="100"
                 disabled={running}
               />
+              <p className="hint" style={{ marginTop: 8 }}>
+                Companies already researched in this state are skipped and do not count. Discovery
+                keeps searching until this many new companies are found, or no more can be found.
+              </p>
             </div>
             <div className="field-group">
               <label htmlFor="top-n">Top N to qualify + find contacts</label>
@@ -284,7 +288,7 @@ export function RunConfig({ regions, activeJob, error, onDiscover, onCancel, onR
             <div>
               <div className="summary-stat-label">Discovery target</div>
               <div className="summary-stat-value">{target.toLocaleString()}</div>
-              <div className="summary-stat-note">companies</div>
+              <div className="summary-stat-note">new companies</div>
             </div>
           </div>
 

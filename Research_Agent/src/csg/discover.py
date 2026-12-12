@@ -33,13 +33,13 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Optional
 
-from . import contacts as contacts_mod, db, export, pipeline, qualify as qualify_mod, snapshots, handoff
-from .dedupe import ExistingCompanies, Match
+from . import contacts as contacts_mod, db, export, geo_scope, pipeline, qualify as qualify_mod, snapshots, handoff
+from .dedupe import Match, normalize_domain
 from .config import Config
 from .db import SupabaseConn
 from .discovery import (DiscoveryError, WebSearchProvider, deduplicate_and_resolve,
                         enrich_company_firmographics)
-from .discovery import reply_journal, site_profile
+from .discovery import exclusion, reply_journal, site_profile
 from .discovery.research import (
     ENRICH_REQUEST_VERSION, completed_enrichment_stages, enrichment_completeness,
     is_field_level_enrichment_reason, operational_stage_failures,
@@ -418,6 +418,23 @@ class DiscoveryStats:
     advancement_error: Optional[str] = None
     duplicates_existing: int = 0
     company_outcomes: list[dict[str, Any]] = field(default_factory=list)
+    discovery_target: int = 0
+    """The number of eligible new companies this run was asked to find."""
+    eligible_found: int = 0
+    """Eligible companies that entered this run's research (found, not yet
+    scored): the figure to read against `discovery_target`."""
+    discovery_rounds: int = 0
+    discovery_stop_reason: Optional[str] = None
+    """Why the search stopped: target_reached, exhausted (stall rounds in a row
+    found nothing new), round_limit, provider_error, no_results or single_pass."""
+    discovery_exhausted: bool = False
+    discovery_error: Optional[str] = None
+    excluded_before_discovery: dict[str, int] = field(default_factory=dict)
+    """Candidates left out before research, by reason: researched_in_state,
+    same_search_unlocated (an unlocated company this region's search already
+    surfaced; not a claim about its state) and settled."""
+    unlocated_matches: int = 0
+    """Eligible candidates that matched a stored company with no known state."""
     reeligible: int = 0
     """Previously discovered companies that were never qualified (or hand-off
     eligible) and so re-entered scoring/qualification in this run."""
@@ -445,6 +462,11 @@ class DiscoveryStats:
     on success, {"error": ...} on failure, or None if the hand-off was never
     attempted (no Tier A/B companies qualified, or OUTREACH_API_BASE unset)."""
 
+    @property
+    def discovery_shortfall(self) -> int:
+        """How many fewer eligible companies were found than were requested."""
+        return max(self.discovery_target - self.eligible_found, 0)
+
     def as_dict(self) -> dict[str, Any]:
         p = self.pipeline
         payload = {
@@ -459,6 +481,15 @@ class DiscoveryStats:
             "enrich_complete_with_gaps": self.enrich_complete_with_gaps,
             "enrichment_summary": self.enrichment_summary,
             "duplicates_existing": self.duplicates_existing,
+            "discovery_target": self.discovery_target,
+            "eligible_found": self.eligible_found,
+            "discovery_shortfall": self.discovery_shortfall,
+            "discovery_rounds": self.discovery_rounds,
+            "discovery_stop_reason": self.discovery_stop_reason,
+            "discovery_exhausted": self.discovery_exhausted,
+            "discovery_error": self.discovery_error,
+            "excluded_before_discovery": self.excluded_before_discovery,
+            "unlocated_matches": self.unlocated_matches,
             "company_outcomes": [
                 *self.company_outcomes,
                 *(self.pipeline.company_outcomes if self.pipeline else []),
@@ -910,6 +941,176 @@ async def _enrich_all(
     return pairs, skipped, failures
 
 
+# --- discovery top-up ----------------------------------------------------------
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return max(1, int(os.environ.get(name, default)))
+    except ValueError:
+        return default
+
+
+# Most rounds of grounded search one run may buy, and how many rounds in a row
+# may find nothing new before the region counts as exhausted.
+DISCOVERY_MAX_ROUNDS = _env_int("RESEARCH_DISCOVERY_MAX_ROUNDS", 8)
+DISCOVERY_STALL_ROUNDS = _env_int("RESEARCH_DISCOVERY_STALL_ROUNDS", 2)
+# Largest request after round 0. Longer lists come back thinner, not fuller.
+DISCOVERY_ASK_CAP = 50
+
+
+def _restore_discovery_partial(checkpoint: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
+    """The rounds an interrupted discovery already paid for, if it saved any."""
+    if not checkpoint or checkpoint.get("status") != "started":
+        return None
+    payload = checkpoint.get("payload") or {}
+    if not payload.get("partial") or not payload.get("rounds"):
+        return None
+    return payload
+
+
+def _next_ask(limit: int, remaining: int, returned: int, added: int) -> int:
+    """How many companies the next round asks for: enough that, at the share of
+    answers that just proved useful, the remaining target is covered."""
+    useful = max(added / returned, 0.25) if returned else 0.25
+    return max(10, min(DISCOVERY_ASK_CAP, int(-(-remaining // useful))))
+
+
+def _discovery_stats_snapshot(stats: DiscoveryStats) -> dict[str, Any]:
+    """The search figures saved with a finished discovery, so a restart that reuses
+    its candidates can still report how they were found."""
+    return {
+        "discovery_rounds": stats.discovery_rounds,
+        "discovery_stop_reason": stats.discovery_stop_reason,
+        "discovery_exhausted": stats.discovery_exhausted,
+        "discovery_error": stats.discovery_error,
+        "excluded_before_discovery": stats.excluded_before_discovery,
+        "unlocated_matches": stats.unlocated_matches,
+    }
+
+
+def _restore_discovery_stats(stats: DiscoveryStats, checkpoint: Optional[dict[str, Any]]) -> None:
+    saved = ((checkpoint or {}).get("payload") or {}).get("discovery_stats") or {}
+    for name in _discovery_stats_snapshot(stats):
+        if name in saved:
+            setattr(stats, name, saved[name])
+
+
+async def _discover_candidates(
+    provider: Any, conn: SupabaseConn, cfg: Config, region: str, limit: int, run_id: str,
+    stats: DiscoveryStats, on_progress: Optional[ProgressFn],
+    checkpoint_save: Optional[Callable[[str, str, dict[str, Any]], bool]],
+    ensure_owned: Optional[Callable[[], None]],
+    partial: Optional[dict[str, Any]],
+) -> list[CompanyCandidate]:
+    """Find `limit` ELIGIBLE companies, not `limit` companies with the researched
+    ones removed afterwards.
+
+    Each round asks Gemini (grounded search, unchanged) for companies, drops the
+    ones this run already saw, and judges the rest against everything stored with
+    `exclusion.ResearchedIndex` -- before enrichment, claim or scoring, so an
+    excluded company costs nothing but the search that returned it. Rounds repeat,
+    each with a different focus and with the researched companies named in the
+    prompt, until the target is reached, the region is exhausted (several rounds
+    in a row add nothing), or the round budget is spent. A short result is a
+    result, reported through `stats`, not an error.
+    """
+    stats.discovery_target = limit
+    if not exclusion.enabled():
+        stats.discovery_rounds, stats.discovery_stop_reason = 1, "single_pass"
+        return deduplicate_and_resolve(await provider.discover(region=region, limit=limit))
+
+    scope = geo_scope.run_scope(cfg, region)
+    own = {r["domain"] for r in db.select_all(
+        conn, "scores", key="domain", select="domain", run_id=f"eq.{run_id}")}
+    index = exclusion.ResearchedIndex.load(conn, scope, own)
+    stored_hint = index.prompt_exclusions()
+
+    counts = exclusion.ExclusionCounts()
+    eligible: list[CompanyCandidate] = []
+    seen: set[str] = set()
+    rejected: list[tuple[str, str]] = []
+    rounds = stalled = 0
+    if partial:
+        eligible = [CompanyCandidate.model_validate(c) for c in partial.get("candidates", [])]
+        seen = set(partial.get("seen", []))
+        rejected = [tuple(r) for r in partial.get("rejected", [])]
+        counts = exclusion.ExclusionCounts(**{
+            k: int(v) for k, v in (partial.get("counts") or {}).items()
+            if k in exclusion.ExclusionCounts.__dataclass_fields__})
+        rounds, stalled = int(partial.get("rounds", 0)), int(partial.get("stalled", 0))
+    eligible_keys = {normalize_domain(c.domain) for c in eligible}
+    cap = exclusion.prompt_exclude_max()
+    last_returned = last_added = 0
+    stop: Optional[str] = None
+
+    def _report() -> None:
+        stats.discovery_rounds = rounds
+        stats.excluded_before_discovery = counts.as_dict()
+        stats.unlocated_matches = counts.unlocated_matches
+        if on_progress:
+            on_progress("discover", len(eligible), limit,
+                        f"new companies found (search round {rounds})")
+
+    while stop is None:
+        if len(eligible) >= limit:
+            stop = "target_reached"
+        elif rounds >= DISCOVERY_MAX_ROUNDS:
+            stop = "round_limit"
+        elif stalled >= DISCOVERY_STALL_ROUNDS:
+            stop = "exhausted"
+        if stop:
+            break
+        if ensure_owned:
+            ensure_owned()
+        ask = limit if rounds == 0 else _next_ask(limit, limit - len(eligible), last_returned, last_added)
+        hint: list[tuple[str, str]] = []
+        for name, domain in [(c.name or c.domain, c.domain) for c in eligible] + rejected + stored_hint:
+            if all(domain != d for _, d in hint):
+                hint.append((name, domain))
+        try:
+            found = await _call_with_compatible_kwargs(
+                provider.discover, region=region, limit=ask, round_index=rounds, exclude=hint[:cap])
+        except DiscoveryError as exc:
+            if rounds == 0:
+                raise  # nothing was ever found: a broken provider, not an empty region
+            stop, stats.discovery_error = "provider_error", str(exc)[:300]
+            break
+        returned = deduplicate_and_resolve(found)
+        batch = [c for c in returned if c.domain not in seen]
+        seen.update(c.domain for c in batch)
+        added = 0
+        for candidate, decision in zip(batch, index.classify(conn, batch)):
+            counts.add(decision)
+            if not decision.eligible:
+                rejected.append((candidate.name or candidate.domain, candidate.domain))
+                continue
+            key = normalize_domain(decision.domain)
+            if key not in eligible_keys and len(eligible) < limit:
+                eligible_keys.add(key)
+                eligible.append(candidate)
+                added += 1
+        rounds += 1
+        last_returned, last_added = len(returned), added
+        stalled = 0 if added else stalled + 1
+        if rounds == 1 and not returned:
+            stop = "no_results"  # an empty answer is an answer; same as before top-up existed
+        rejected[:] = rejected[-cap:] if cap else []
+        _report()
+        if checkpoint_save and not checkpoint_save("discovery", "started", {
+            "partial": True, "rounds": rounds, "stalled": stalled, "seen": sorted(seen),
+            "candidates": [c.model_dump(mode="json") for c in eligible],
+            "rejected": [list(r) for r in rejected],
+            "counts": {k: getattr(counts, k) for k in exclusion.ExclusionCounts.__dataclass_fields__},
+        }):
+            raise asyncio.CancelledError()
+
+    stats.discovery_stop_reason = stop
+    stats.discovery_exhausted = stop == "exhausted"
+    _report()
+    return eligible[:limit]
+
+
+
 async def run_discovery(
     cfg: Config,
     region: Optional[str] = None,
@@ -964,10 +1165,13 @@ async def run_discovery(
             on_progress("discover", 0, 1, region)
         discovery_checkpoint = checkpoint_load("discovery") if checkpoint_load else None
         restored_manifest = _restore_discovery_manifest(discovery_checkpoint)
+        stats.discovery_target = limit
         if restored_manifest is not None:
             provider_name, candidates = restored_manifest
+            _restore_discovery_stats(stats, discovery_checkpoint)
         else:
-            if checkpoint_save and not checkpoint_save("discovery", "started", {}):
+            partial = _restore_discovery_partial(discovery_checkpoint)
+            if not partial and checkpoint_save and not checkpoint_save("discovery", "started", {}):
                 raise asyncio.CancelledError()
             async with Fetcher(
                 user_agent=h["user_agent"], per_host_delay=float(h["per_host_delay_seconds"]),
@@ -975,14 +1179,16 @@ async def run_discovery(
                 max_concurrency=int(h["max_concurrency"]), use_cache=use_cache,
             ) as fetcher:
                 provider = WebSearchProvider(fetcher=fetcher, cfg=cfg, run_id=rid)
-                candidates = deduplicate_and_resolve(
-                    await provider.discover(region=region, limit=limit))
+                candidates = await _discover_candidates(
+                    provider, conn, cfg, region, limit, rid, stats, on_progress,
+                    checkpoint_save, ensure_owned, partial)
             if ensure_owned:
                 ensure_owned()
             provider_name = provider.name
             if checkpoint_save and not checkpoint_save("discovery", "done", {
                 "provider_name": provider_name,
                 "candidates": [candidate.model_dump(mode="json") for candidate in candidates],
+                "discovery_stats": _discovery_stats_snapshot(stats),
             }):
                 raise asyncio.CancelledError()
         stats.discovered = len(candidates)
@@ -992,44 +1198,48 @@ async def run_discovery(
         if not candidates:
             return stats
 
-        # --- 1b. global dedup: reuse companies that already exist ---
-        # A company found by an earlier run (and still present) is matched,
-        # never re-created. Domains this run already scored are its own
-        # (a resumed/re-run run_id), not duplicates.
-        existing = ExistingCompanies.load(conn)
-        own = {r["domain"] for r in conn.select("scores", run_id=f"eq.{rid}", select="domain")}
-        # "Already discovered" is not "already qualified": only a company that
-        # was qualified in some run (or is suppressed/disqualified) is a true
-        # duplicate. One that was merely discovered/scored and missed an
-        # earlier top-N stays eligible and re-enters the pipeline below.
-        found = [(c, existing.lookup(c.domain, c.name)) for c in candidates]
-        settled = db.settled_domains(conn, sorted({m.domain for _, m in found if m is not None}))
+        # --- 1b. global dedup: the same classifier the top-up loop used ---
+        # The loop already kept researched companies out of the target; this
+        # re-reads the stored companies (another job may have saved one since)
+        # and applies the same rules. A company found by an earlier run is
+        # matched, never re-created. Domains this run already scored are its own
+        # (a resumed/re-run run_id), not duplicates. See discovery/exclusion.py:
+        # a company researched in this run's state, or settled anywhere
+        # (qualified, suppressed, disqualified), is a duplicate; one stored under
+        # another state, or with no known state, stays eligible and re-enters.
+        scope = geo_scope.run_scope(cfg, region)
+        own = {r["domain"] for r in db.select_all(
+            conn, "scores", key="domain", select="domain", run_id=f"eq.{rid}")}
+        index = exclusion.ResearchedIndex.load(conn, scope, own, legacy=not exclusion.enabled())
         matches: dict[str, Match] = {}
+        match_reasons: dict[str, str] = {}
         reeligible: set[str] = set()
         fresh = []
-        for c, m in found:
-            if m is not None and m.domain not in own and m.domain not in settled:
+        for c, decision in zip(candidates, index.classify(conn, candidates)):
+            if decision.verdict in (exclusion.FRESH, exclusion.OWN_RUN):
+                fresh.append(c)
+            elif decision.eligible:
                 # Resolve to the stored domain so a name-match updates the
                 # existing row instead of inserting a second company.
-                if m.domain != c.domain:
-                    c = c.model_copy(update={"domain": m.domain})
-                if m.domain not in reeligible:
-                    reeligible.add(m.domain)
+                if decision.domain != c.domain:
+                    c = c.model_copy(update={"domain": decision.domain})
+                if decision.domain not in reeligible:
+                    reeligible.add(decision.domain)
                     fresh.append(c)
-            elif m is not None and m.domain not in own:
-                matches.setdefault(m.domain, m)  # first (strongest) match wins
+            else:
+                matches.setdefault(decision.domain, Match(decision.domain, decision.matched_by or "domain"))
+                match_reasons.setdefault(decision.domain, decision.verdict)
                 provider_rows = [{
-                    "domain": m.domain, "provider_name": provider_name, "url": c.source_url,
+                    "domain": decision.domain, "provider_name": provider_name, "url": c.source_url,
                     "discovered_at": c.discovered_at.isoformat() if c.discovered_at else None,
                 }]
                 try:
                     db.save_discovery_sources(conn, provider_rows)
                 except db.SupabaseError as exc:
                     print(f"  [WARN] discovery_sources save failed: {exc}")
-            else:
-                fresh.append(c)
         candidates = fresh
         stats.discovered = len(candidates) + len(matches)
+        stats.eligible_found = len(candidates)
 
         # --- 2. enrich (skips companies already researched) ---
         pairs, skipped, enrich_failures = await _enrich_all(
@@ -1080,6 +1290,7 @@ async def run_discovery(
             if (not db.claim_company(conn, company) and company.domain not in own
                     and company.domain not in reeligible):
                 matches[company.domain] = Match(company.domain, "domain")
+                stats.eligible_found = max(stats.eligible_found - 1, 0)
                 continue
             claimed_pairs.append((candidate, company))
             rows.append({
@@ -1121,7 +1332,9 @@ async def run_discovery(
                 elif statuses.get(match.domain) == "suppressed" or match.domain in suppressed_domains:
                     reason = "suppressed"
                 else:
-                    reason = "already_settled"
+                    reason = match_reasons.get(match.domain, "already_settled")
+                    if reason == exclusion.EXCLUDED_SETTLED:
+                        reason = "already_settled"
                 stats.company_outcomes.append({
                     "domain": match.domain,
                     "outcome": "duplicate",

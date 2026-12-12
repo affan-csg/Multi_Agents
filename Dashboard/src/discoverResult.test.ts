@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { describeDiscoverResult } from "./discoverResult";
+import { describeDiscoverResult, describeDiscoveryTarget } from "./discoverResult";
 
 describe("describeDiscoverResult", () => {
   it("keeps partial and unavailable field results informational", () => {
@@ -101,5 +101,75 @@ describe("describeDiscoverResult", () => {
     expect(result.message).not.toContain("ungrounded_response");
     expect(result.message).not.toContain("supporting URL");
     expect(result.message).not.toContain("failed;");
+  });
+});
+
+describe("discovery found-versus-requested", () => {
+  const base = { region: "GA", discovered: 100, scored: 100 };
+
+  it("reports a reached target", () => {
+    const result = describeDiscoverResult({
+      ...base, discovery_target: 100, eligible_found: 100, discovery_shortfall: 0,
+      discovery_rounds: 2, discovery_stop_reason: "target_reached", discovery_exhausted: false,
+      excluded_before_discovery: { researched_in_state: 31, same_search_unlocated: 0, settled: 4 },
+    });
+    expect(result.tone).toBe("success");
+    expect(result.message).toContain("Found 100 of 100 requested new companies (target reached)");
+    expect(result.message).toContain("Skipped 31 already researched in this state, 4 already qualified, suppressed or disqualified");
+  });
+
+  it("says plainly when discovery is exhausted and how many are missing", () => {
+    const result = describeDiscoverResult({
+      ...base, discovered: 73, scored: 73, discovery_target: 100, eligible_found: 73, discovery_shortfall: 27,
+      discovery_rounds: 4, discovery_stop_reason: "exhausted", discovery_exhausted: true,
+    });
+    expect(result.tone).toBe("success");                      // a short result is a result, not a failure
+    expect(result.message).toContain("Found 73 of 100 requested new companies");
+    expect(result.message).toContain("discovery exhausted for GA");
+    expect(result.message).toContain("27 short");
+  });
+
+  it("keeps the unlocated-company exclusion apart from confirmed state matches", () => {
+    const { parts } = describeDiscoveryTarget({
+      region: "GA", discovery_target: 10, eligible_found: 10, discovery_stop_reason: "target_reached",
+      excluded_before_discovery: { researched_in_state: 2, same_search_unlocated: 3, settled: 0 },
+      unlocated_matches: 1,
+    });
+    const text = parts.join(" | ");
+    expect(text).toContain("2 already researched in this state");
+    expect(text).toContain("3 already found by this region's search with no known state");
+    expect(text).toContain("1 company matched a stored company with no known state and stayed eligible");
+  });
+
+  it("names the round limit", () => {
+    const { parts } = describeDiscoveryTarget({
+      discovery_target: 50, eligible_found: 20, discovery_rounds: 8, discovery_stop_reason: "round_limit",
+    });
+    expect(parts[0]).toContain("Found 20 of 50 requested new companies; stopped at the search limit after 8 searches (30 short)");
+  });
+
+  it("treats a search that stopped on an error as a problem and keeps what was found", () => {
+    const result = describeDiscoverResult({
+      ...base, discovery_target: 10, eligible_found: 4, discovery_stop_reason: "provider_error",
+      discovery_error: "all 2 discovery queries failed",
+    });
+    expect(result.tone).toBe("error");
+    expect(result.message).toContain("Found 4 of 10 requested new companies");
+    expect(result.message).toContain("Discovery stopped early: all 2 discovery queries failed");
+  });
+
+  it("uses singular wording", () => {
+    const { parts } = describeDiscoveryTarget({
+      discovery_target: 1, eligible_found: 1, discovery_stop_reason: "target_reached",
+    });
+    expect(parts[0]).toBe("Found 1 of 1 requested new company (target reached)");
+  });
+
+  it("says nothing for older results and for the single-pass fallback", () => {
+    expect(describeDiscoveryTarget({ discovered: 5 }).parts).toEqual([]);
+    expect(describeDiscoveryTarget({
+      discovery_target: 100, eligible_found: 5, discovery_stop_reason: "single_pass",
+    }).parts).toEqual([]);
+    expect(describeDiscoverResult({ discovered: 5, scored: 5 }).message).not.toContain("requested");
   });
 });

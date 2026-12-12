@@ -208,24 +208,15 @@ def test_confirmation_text_lists_companies():
 
 def test_all_companies_pages_past_the_postgrest_row_cap():
     from csg import db
+    from pg_fake import FakeConn
 
-    rows = [{"domain": f"company{i}.com"} for i in range(2500)]
+    conn = FakeConn(row_cap=400)          # a server cap below the page size we ask for
+    conn.add("companies", *({"domain": f"company{i:04d}.com"} for i in range(2500)))
 
-    class PagingConn:
-        def __init__(self):
-            self.calls = []
-
-        def select(self, table, **params):
-            self.calls.append(params)
-            offset = params.get("offset", 0)
-            limit = params.get("limit", 1000)
-            return rows[offset:offset + limit]
-
-    conn = PagingConn()
     companies = db.all_companies(conn)
 
     assert len(companies) == 2500
-    assert [call["offset"] for call in conn.calls] == [0, 1000, 2000]
+    assert len({c.domain for c in companies}) == 2500
 
 
 def test_cli_json_output_is_a_single_json_document(monkeypatch):

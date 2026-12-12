@@ -22,73 +22,9 @@ from csg.discovery import research
 from csg.discovery.base import CompanyCandidate
 from csg.discovery.resolver import deduplicate_and_resolve
 from csg.models import Company, ProvenanceValue
+from pg_fake import FakeConn
 
 pytestmark = pytest.mark.usefixtures("lineage_ok")
-
-KEYS = {
-    "companies": ("domain",),
-    "scores": ("domain", "run_id"),
-    "runs": ("run_id",),
-    "run_company_matches": ("run_id", "domain"),
-    "discovery_sources": ("domain", "provider_name"),
-}
-
-
-class FakeConn:
-    def __init__(self) -> None:
-        self.tables: dict[str, list[dict[str, Any]]] = {}
-        self.lock = threading.Lock()
-
-    def _key(self, table, row):
-        return tuple(row.get(k) for k in KEYS.get(table, ("domain",)))
-
-    def upsert(self, table, rows, on_conflict=""):
-        with self.lock:
-            store = self.tables.setdefault(table, [])
-            for row in rows:
-                for i, e in enumerate(store):
-                    if self._key(table, e) == self._key(table, row):
-                        store[i] = dict(row)
-                        break
-                else:
-                    store.append(dict(row))
-        return rows
-
-    def insert_if_absent(self, table, rows, on_conflict=""):
-        inserted = []
-        with self.lock:
-            store = self.tables.setdefault(table, [])
-            for row in rows:
-                if not any(self._key(table, e) == self._key(table, row) for e in store):
-                    store.append(dict(row))
-                    inserted.append(row)
-        return inserted
-
-    def _filter(self, table, filters):
-        rows = self.tables.get(table, [])
-        for field, expr in filters.items():
-            if expr.startswith("eq."):
-                rows = [r for r in rows if str(r.get(field)) == expr[3:]]
-            elif expr.startswith("in."):
-                wanted = set(expr[4:-1].split(","))
-                rows = [r for r in rows if str(r.get(field)) in wanted]
-        return rows
-
-    def select(self, table, select="*", limit=None, order=None, **filters):
-        rows = self._filter(table, filters)
-        return [dict(r) for r in (rows[:limit] if limit else rows)]
-
-    def update(self, table, values, **filters):
-        for r in self._filter(table, filters):
-            r.update(values)
-
-    def delete(self, table, **filters):
-        gone = self._filter(table, filters)
-        self.tables[table] = [r for r in self.tables.get(table, []) if r not in gone]
-
-    def commit(self): ...
-    def close(self): ...
-
 
 # --- pure normalization -----------------------------------------------------
 
@@ -753,6 +689,12 @@ class _Env:
     def __init__(self, monkeypatch, conn: FakeConn) -> None:
         self.conn = conn
         self.found: list[tuple[str, str]] = []          # (domain, name) the provider returns
+        # Per-round answers: when set, round N returns rounds[N] (and nothing past
+        # the end); when None every round returns `found`, like a saturated region.
+        self.rounds: list[list[tuple[str, str]]] | None = None
+        self.provider_calls: list[dict] = []
+        self.fail_at: dict[int, Exception] = {}          # round index -> error the provider raises
+        self.region_states: dict[str, set[str]] = {}
         self.import_calls: list[str] = []
         self.campaigns: list[dict] = []
         self.pipeline_domains: list[list[str]] = []
@@ -762,9 +704,17 @@ class _Env:
         class Provider:
             name = "fake"
             def __init__(self, **_): ...
-            async def discover(self, region, limit):
+            async def discover(self, region, limit, round_index=0, exclude=None):
+                env.provider_calls.append({"region": region, "limit": limit, "round_index": round_index,
+                                           "exclude": list(exclude or [])})
+                if round_index in env.fail_at:
+                    raise env.fail_at[round_index]
+                if env.rounds is None:
+                    found = env.found
+                else:
+                    found = env.rounds[round_index] if round_index < len(env.rounds) else []
                 now = datetime.now()
-                return [CompanyCandidate(domain=d, name=n, source="fake", discovered_at=now) for d, n in env.found]
+                return [CompanyCandidate(domain=d, name=n, source="fake", discovered_at=now) for d, n in found]
 
         class Fetcher:
             def __init__(self, **_): ...
@@ -816,6 +766,7 @@ class _Env:
         monkeypatch.setattr(discover.export, "to_jsonl", lambda *a, **k: "x.jsonl")
         self.cfg = SimpleNamespace(
             resolve_region=lambda r: r or "GA", raw={"profile": "default"}, auto_qualify_top_n=5,
+            region_states=lambda r: set(env.region_states.get(r, ())),
             outreach_api_base="http://fake-outreach",
             http={"user_agent": "t", "per_host_delay_seconds": 0, "timeout_seconds": 1,
                   "cache_ttl_hours": 1, "max_concurrency": 1},
@@ -826,8 +777,9 @@ class _Env:
                                              "qualified_at": "2026-10-07T00:00:00"}],
                          on_conflict="domain,run_id")
 
-    def run(self, run_id: str, region: str = "GA"):
-        return asyncio.run(discover.run_discovery(self.cfg, region=region, conn=self.conn, run_id=run_id))
+    def run(self, run_id: str, region: str = "GA", limit: int = 100, **kwargs):
+        return asyncio.run(discover.run_discovery(
+            self.cfg, region=region, limit=limit, conn=self.conn, run_id=run_id, **kwargs))
 
     @property
     def companies(self):
@@ -837,6 +789,13 @@ class _Env:
 @pytest.fixture
 def env(monkeypatch):
     return _Env(monkeypatch, FakeConn())
+
+
+@pytest.fixture
+def legacy_mode(monkeypatch):
+    """RESEARCH_DISCOVERY_EXCLUDE_RESEARCHED=false: one discovery pass, and every
+    stored match judged only by the original settled rule."""
+    monkeypatch.setenv("RESEARCH_DISCOVERY_EXCLUDE_RESEARCHED", "false")
 
 
 def test_discovery_scores_and_persists_company_with_optional_research_gaps(env, monkeypatch):
@@ -877,7 +836,28 @@ def test_discovery_scores_and_persists_company_with_optional_research_gaps(env, 
     assert saved["research_outcomes"]["_summary"]["status"] == "complete_with_gaps"
 
 
-def test_same_company_in_two_runs_is_not_duplicated(env):
+def test_settled_company_is_left_out_before_research_in_any_state(env):
+    env.found = [("acme.com", "Acme Staffing")]
+    a = env.run("disc-A", region="GA")
+    assert a.duplicates_existing == 0 and len(env.companies) == 1
+    env.companies[0]["status"] = "scored"
+    env.mark_qualified("acme.com", "disc-A")
+
+    env.found = [("acme.com", "Acme Staffing")]
+    b = env.run("disc-B", region="TX")
+
+    # Qualified in an earlier run: settled, so it never takes a place in B (not
+    # even a different state's). It is counted, not researched, scored or handed over.
+    assert b.excluded_before_discovery["settled"] == 1
+    assert b.eligible_found == 0 and b.discovered == 0
+    assert len(env.companies) == 1
+    assert env.companies[0]["region"] == "GA" and env.companies[0]["status"] == "scored"  # not reset
+    assert [s["run_id"] for s in env.conn.tables["scores"]] == ["disc-A"]
+    assert env.enriched.count("acme.com") == 1
+    assert env.conn.tables.get("run_company_matches", []) == []
+
+
+def test_kill_switch_records_a_settled_duplicate_as_a_match(env, legacy_mode):
     env.found = [("acme.com", "Acme Staffing")]
     a = env.run("disc-A", region="GA")
     assert a.duplicates_existing == 0 and len(env.companies) == 1
@@ -947,8 +927,7 @@ def test_url_and_name_formatting_variants_match_the_existing_company(env):
     b = env.run("disc-B")
 
     assert sorted(c["domain"] for c in env.companies) == ["acme.com", "brandnew.com"]
-    assert {(m["domain"], m["matched_by"]) for m in b.existing_matches} == {("acme.com", "domain"), ("acme.com", "name")} \
-        or [m["domain"] for m in b.existing_matches] == ["acme.com"]
+    assert b.excluded_before_discovery["settled"] == 2     # the URL variant and the name variant
     assert env.pipeline_domains[-1] == ["brandnew.com"]
 
 
@@ -1002,13 +981,13 @@ def test_existing_company_does_not_create_another_campaign(env):
     env.found = [("www.Acme.com", "Acme Staffing")]
     b = env.run("disc-B")
 
-    assert b.duplicates_existing == 1
+    assert b.excluded_before_discovery["settled"] == 1
     assert len(env.campaigns) == 1                      # still only run A's campaign
     assert "disc-B" not in env.import_calls             # nothing handed to Outreach for B
     assert b.outreach is None
 
 
-def test_matches_are_listed_for_the_run_but_never_keep_a_company_alive(env):
+def test_matches_are_listed_for_the_run_but_never_keep_a_company_alive(env, legacy_mode):
     env.found = [("acme.com", "Acme Staffing")]
     env.run("disc-A")
     env.mark_qualified("acme.com", "disc-A")
@@ -1046,21 +1025,48 @@ def test_discovered_but_unqualified_company_is_requalified_in_later_run(env):
 
 
 def test_name_match_of_unqualified_company_reuses_stored_domain(env):
+    # Stored with no known state, under region GA. Another region's search is a
+    # different search: the company stays eligible and re-enters under its own domain.
     env.found = [("acme.com", "Acme Staffing, Inc.")]
     env.run("disc-A")
     env.found = [("acme-jobs.io", "ACME STAFFING INC")]
-    b = env.run("disc-B")
+    b = env.run("disc-B", region="TX")
 
-    assert b.reeligible == 1
+    assert b.reeligible == 1 and b.unlocated_matches == 1
     assert [c["domain"] for c in env.companies] == ["acme.com"]   # no second company
     assert env.pipeline_domains[-1] == ["acme.com"]
 
 
-def test_company_with_only_failed_qualification_is_still_eligible(env):
+def test_company_with_only_failed_qualification_is_still_eligible_in_another_state(env):
     env.found = [("acme.com", "Acme Staffing")]
     env.run("disc-A")
     env.conn.upsert("qualification_attempts", [{"domain": "acme.com", "run_id": "disc-A", "status": "failed",
                                                 "attempt_count": 3}], on_conflict="domain,run_id")
+    env.companies[0]["hq_state"] = "GA"
+    env.found = [("acme.com", "Acme Staffing")]
+    b = env.run("disc-B", region="TX")
+    assert b.reeligible == 1 and env.pipeline_domains[-1] == ["acme.com"]
+
+
+def test_unqualified_company_researched_in_this_state_is_left_out(env):
+    env.found = [("acme.com", "Acme Staffing")]
+    env.run("disc-A")                       # scored but never qualified
+    env.conn.upsert("qualification_attempts", [{"domain": "acme.com", "run_id": "disc-A", "status": "failed",
+                                                "attempt_count": 3}], on_conflict="domain,run_id")
+    env.companies[0]["hq_state"] = "Georgia"
+
+    env.found = [("acme.com", "Acme Staffing")]
+    b = env.run("disc-B")                   # same state: qualification status does not matter
+    assert b.excluded_before_discovery["researched_in_state"] == 1
+    assert b.reeligible == 0 and b.eligible_found == 0
+    assert env.pipeline_domains[-1] == ["acme.com"]       # only run A's pipeline ran
+    assert len(env.pipeline_domains) == 1
+
+
+def test_kill_switch_restores_reeligibility_in_the_same_state(env, legacy_mode):
+    env.found = [("acme.com", "Acme Staffing")]
+    env.run("disc-A")
+    env.companies[0]["hq_state"] = "GA"
     env.found = [("acme.com", "Acme Staffing")]
     b = env.run("disc-B")
     assert b.reeligible == 1 and env.pipeline_domains[-1] == ["acme.com"]
@@ -1072,9 +1078,9 @@ def test_terminal_status_company_stays_skipped(env, status):
     env.run("disc-A")
     env.companies[0]["status"] = status
     env.found = [("acme.com", "Acme Staffing")]
-    b = env.run("disc-B")
-    assert b.duplicates_existing == 1 and b.reeligible == 0
-    assert env.pipeline_domains == [["acme.com"]]  # only run A's
+    b = env.run("disc-B", region="TX")      # another state: only "settled" can keep it out
+    assert b.excluded_before_discovery["settled"] == 1 and b.reeligible == 0
+    assert len(env.pipeline_domains) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -1166,3 +1172,268 @@ def test_verified_field_prevents_zero_evidence_review():
 
     assert _has_verified_research(outcomes)
     assert not _zero_evidence_review(summary, outcomes)
+
+
+# ---------------------------------------------------------------------------
+# Pre-discovery exclusion and top-up
+# ---------------------------------------------------------------------------
+
+from csg.discovery import exclusion  # noqa: E402
+from csg.discovery.web_search import DiscoveryError  # noqa: E402
+from csg.gemini_queue import GeminiQuotaBlocked  # noqa: E402
+
+
+def _seed(env, domain, name, *, hq_state=None, region="GA", status="scored", country=None):
+    """A company already stored, as an earlier run would have left it."""
+    row = {"domain": domain, "name": name, "region": region, "hq_state": hq_state, "status": status,
+           "first_seen": "2026-01-01T00:00:00", "last_checked": "2026-01-02T00:00:00"}
+    if country or hq_state:
+        row["headquarters"] = {"value": {"state": hq_state, "country": country}, "source": "test",
+                               "method": "reported", "confidence": "high"}
+    env.conn.add("companies", row)
+
+
+def test_discovery_tops_up_until_the_target_of_new_companies_is_reached(env):
+    for i in range(3):
+        _seed(env, f"old{i}.com", f"Old Company {i}", hq_state="GA")
+    env.rounds = [
+        [("old0.com", "Old Company 0"), ("old1.com", "Old Company 1"), ("new-a.com", "New Alpha Inc")],
+        [("old2.com", "Old Company 2"), ("new-b.com", "New Bravo Inc"), ("new-c.com", "New Charlie Inc")],
+    ]
+    stats = env.run("disc-T", limit=3)
+
+    assert sorted(env.pipeline_domains[-1]) == ["new-a.com", "new-b.com", "new-c.com"]
+    assert sorted(env.enriched) == ["new-a.com", "new-b.com", "new-c.com"]   # the old ones cost nothing
+    assert stats.eligible_found == 3 and stats.discovery_target == 3
+    assert stats.discovery_stop_reason == "target_reached" and stats.discovery_rounds == 2
+    assert stats.excluded_before_discovery == {"researched_in_state": 3, "same_search_unlocated": 0, "settled": 0}
+    assert stats.discovery_shortfall == 0
+    assert [c["round_index"] for c in env.provider_calls] == [0, 1]
+    assert env.provider_calls[0]["limit"] == 3
+    # Researched companies are named in the prompt, and so is this run's own find.
+    assert ("Old Company 0", "old0.com") in env.provider_calls[0]["exclude"]
+    assert ("New Alpha Inc", "new-a.com") in env.provider_calls[1]["exclude"]
+    assert len(env.companies) == 6 and not env.conn.tables.get("run_company_matches")
+
+
+def test_target_caps_the_run_and_an_empty_store_changes_nothing(env):
+    env.found = [(f"fresh{i}.io", f"Fresh Name {i}x") for i in range(5)]
+    stats = env.run("disc-N", limit=3)
+    assert stats.eligible_found == 3 and len(env.pipeline_domains[-1]) == 3
+    assert stats.discovery_stop_reason == "target_reached" and stats.discovery_rounds == 1
+    assert env.provider_calls[0]["exclude"] == [] and len(env.provider_calls) == 1
+
+
+def test_exhausted_region_stops_with_a_shortfall_instead_of_failing(env):
+    _seed(env, "old.com", "Old Name Corp", hq_state="GA")
+    env.rounds = [[("old.com", "Old Name Corp"), ("new-a.com", "New Alpha Inc")]]
+    stats = env.run("disc-X", limit=5)
+
+    assert stats.eligible_found == 1 and stats.discovery_exhausted is True
+    assert stats.discovery_stop_reason == "exhausted"
+    assert stats.discovery_rounds == 1 + discover.DISCOVERY_STALL_ROUNDS
+    assert stats.discovery_shortfall == 4
+    assert env.pipeline_domains[-1] == ["new-a.com"]
+
+
+def test_round_budget_is_enforced(env, monkeypatch):
+    monkeypatch.setattr(discover, "DISCOVERY_MAX_ROUNDS", 2)
+    env.rounds = [[(f"co{i}.io", f"Company Number {i}x")] for i in range(6)]
+    stats = env.run("disc-R", limit=10)
+    assert stats.discovery_rounds == 2 and stats.discovery_stop_reason == "round_limit"
+    assert stats.discovery_exhausted is False and stats.eligible_found == 2
+
+
+def test_the_same_company_found_twice_in_a_run_counts_once(env):
+    env.rounds = [[("dup.io", "Dup Name Inc")], [("https://www.DUP.io/about", "Dup Name Inc"),
+                                                  ("other.io", "Other Name Inc")]]
+    stats = env.run("disc-D", limit=2)
+    assert sorted(env.pipeline_domains[-1]) == ["dup.io", "other.io"] and stats.eligible_found == 2
+
+
+def test_empty_answer_ends_discovery_at_once_as_before(env):
+    env.found = []
+    stats = env.run("disc-E")
+    assert stats.discovered == 0 and stats.discovery_stop_reason == "no_results"
+    assert len(env.provider_calls) == 1
+
+
+def test_provider_failure_after_a_good_round_keeps_what_was_found(env):
+    env.rounds = [[("new-a.com", "New Alpha Inc")]]
+    env.fail_at = {1: DiscoveryError("all queries failed")}
+    stats = env.run("disc-F", limit=3)
+    assert stats.discovery_stop_reason == "provider_error" and "all queries failed" in stats.discovery_error
+    assert stats.eligible_found == 1 and env.pipeline_domains[-1] == ["new-a.com"]
+
+
+def test_provider_failure_in_the_first_round_is_still_an_error(env):
+    env.fail_at = {0: DiscoveryError("no key")}
+    with pytest.raises(DiscoveryError):
+        env.run("disc-G")
+
+
+def test_quota_pause_resumes_after_the_last_paid_round(env):
+    saved: dict[str, dict] = {}
+
+    def save(key, status, payload):
+        saved[key] = {"status": status, "payload": payload}
+        return True
+
+    env.rounds = [[("new-a.com", "New Alpha Inc")], [("new-b.com", "New Bravo Inc")]]
+    env.fail_at = {1: GeminiQuotaBlocked("monthly_quota", retry_after=60)}
+    with pytest.raises(GeminiQuotaBlocked):
+        env.run("disc-Q", limit=2, checkpoint_load=saved.get, checkpoint_save=save)
+    assert saved["discovery"]["status"] == "started" and saved["discovery"]["payload"]["rounds"] == 1
+
+    env.fail_at, env.provider_calls = {}, []
+    stats = env.run("disc-Q", limit=2, checkpoint_load=saved.get, checkpoint_save=save)
+    assert [c["round_index"] for c in env.provider_calls] == [1]       # round 0 is not paid for again
+    assert stats.eligible_found == 2 and stats.discovery_rounds == 2
+    assert saved["discovery"]["status"] == "done"
+    assert sorted(env.pipeline_domains[-1]) == ["new-a.com", "new-b.com"]
+
+
+def test_finished_discovery_restores_how_it_was_found(env):
+    saved: dict[str, dict] = {}
+
+    def save(key, status, payload):
+        saved[key] = {"status": status, "payload": payload}
+        return True
+
+    _seed(env, "old.com", "Old Name Corp", hq_state="GA")
+    env.rounds = [[("old.com", "Old Name Corp"), ("new-a.com", "New Alpha Inc")]]
+    env.run("disc-S", limit=1, checkpoint_load=saved.get, checkpoint_save=save)
+    env.provider_calls.clear()
+    again = env.run("disc-S", limit=1, checkpoint_load=saved.get, checkpoint_save=save)
+    assert env.provider_calls == []                                     # the manifest is reused
+    assert again.excluded_before_discovery["researched_in_state"] == 1 and again.discovery_stop_reason == "target_reached"
+
+
+# -- who is excluded ----------------------------------------------------------
+
+def test_known_state_decides_not_the_discovery_region(env):
+    # Found by a Georgia search, but research placed its headquarters in Texas.
+    _seed(env, "tx.com", "Lone Star Works", hq_state="TX", region="GA")
+    env.found = [("tx.com", "Lone Star Works")]
+    stats = env.run("disc-GA")
+    assert stats.reeligible == 1 and stats.excluded_before_discovery["researched_in_state"] == 0
+    assert [c["domain"] for c in env.companies] == ["tx.com"]           # same row, no second company
+
+
+def test_state_names_and_codes_are_the_same_state(env):
+    _seed(env, "a.com", "Alpha Works", hq_state="Georgia")
+    _seed(env, "b.com", "Bravo Works", hq_state="Atlanta, GA")
+    env.found = [("a.com", "Alpha Works"), ("b.com", "Bravo Works")]
+    stats = env.run("disc-1")
+    assert stats.excluded_before_discovery["researched_in_state"] == 2 and stats.eligible_found == 0
+
+
+def test_company_headquartered_outside_the_us_is_never_in_a_us_state(env):
+    _seed(env, "ca.com", "Maple Works", hq_state="Ontario", country="Canada")
+    env.found = [("ca.com", "Maple Works")]
+    stats = env.run("disc-2")
+    assert stats.reeligible == 1 and stats.excluded_before_discovery["researched_in_state"] == 0
+
+
+def test_unlocated_company_is_left_out_only_of_the_search_that_surfaced_it(env):
+    _seed(env, "unk.com", "Unknown Place Works", hq_state=None, region="GA")
+    env.found = [("unk.com", "Unknown Place Works")]
+
+    same = env.run("disc-same", region="GA")
+    assert same.excluded_before_discovery["same_search_unlocated"] == 1
+    assert same.excluded_before_discovery["researched_in_state"] == 0 and same.unlocated_matches == 0
+
+    other = env.run("disc-other", region="TX")
+    assert other.reeligible == 1 and other.unlocated_matches == 1
+    assert other.excluded_before_discovery["same_search_unlocated"] == 0
+
+
+def test_company_with_no_state_and_no_region_is_never_excluded_by_location(env):
+    _seed(env, "legacy.com", "Legacy Works", hq_state=None, region=None)
+    env.found = [("legacy.com", "Legacy Works")]
+    stats = env.run("disc-L", region="GA")
+    assert stats.reeligible == 1 and stats.unlocated_matches == 1 and stats.excluded_before_discovery["settled"] == 0
+    assert len(env.companies) == 1                     # the domain still keys one row
+
+
+def test_a_same_named_company_in_another_state_is_a_different_company(env):
+    _seed(env, "summit-tx.com", "Summit Systems", hq_state="TX", region="TX")
+    env.found = [("summitsystems.io", "Summit Systems, Inc.")]
+    stats = env.run("disc-GA")
+    assert sorted(c["domain"] for c in env.companies) == ["summit-tx.com", "summitsystems.io"]
+    assert stats.eligible_found == 1 and stats.reeligible == 0
+
+
+def test_a_same_named_company_in_this_state_is_the_same_company(env):
+    _seed(env, "summit.com", "Summit Systems", hq_state="GA")
+    env.found = [("summitsystems.io", "Summit Systems, Inc.")]
+    stats = env.run("disc-GA")
+    assert [c["domain"] for c in env.companies] == ["summit.com"]
+    assert stats.excluded_before_discovery["researched_in_state"] == 1
+
+
+def test_an_ambiguous_name_proves_nothing(env):
+    _seed(env, "one.com", "Summit Systems", hq_state="GA")
+    _seed(env, "two.com", "Summit Systems LLC", hq_state="GA")
+    env.found = [("summitsystems.io", "Summit Systems")]
+    stats = env.run("disc-GA")
+    assert stats.eligible_found == 1 and stats.excluded_before_discovery["researched_in_state"] == 0
+
+
+def test_overlapping_regions_exclude_by_state_not_by_region_name(env):
+    env.region_states = {"Southeast": {"GA", "FL", "NC"}, "East Coast": {"NY", "FL", "NC"},
+                         "Midwest": {"IL", "OH"}, "GA": {"GA"}}
+    _seed(env, "fl.com", "Sunshine Works", hq_state="FL", region="East Coast")   # found by another region
+    env.found = [("fl.com", "Sunshine Works")]
+    assert env.run("disc-se", region="Southeast").excluded_before_discovery["researched_in_state"] == 1
+    assert env.run("disc-ec", region="East Coast").excluded_before_discovery["researched_in_state"] == 1
+    assert env.run("disc-mw", region="Midwest").reeligible == 1
+    assert env.run("disc-ga", region="GA").reeligible == 1
+
+
+def test_a_company_saved_by_another_job_meanwhile_is_still_caught_in_step_1b(env, monkeypatch):
+    _seed(env, "old.com", "Old Name Corp", hq_state="GA")
+    env.rounds = [[("old.com", "Old Name Corp"), ("new-a.com", "New Alpha Inc")]]
+    real = exclusion.ResearchedIndex.load
+    calls = {"n": 0}
+
+    def stale_first(conn, scope, own=(), *, legacy=False):
+        calls["n"] += 1
+        if calls["n"] == 1:      # the top-up loop reads the store before the other job saved it
+            return exclusion.ResearchedIndex([], scope, own, legacy=legacy)
+        return real(conn, scope, own, legacy=legacy)
+
+    monkeypatch.setattr(exclusion.ResearchedIndex, "load", staticmethod(stale_first))
+    stats = env.run("disc-race", limit=2)
+
+    assert stats.duplicates_existing == 1 and stats.existing_matches == [{"domain": "old.com", "matched_by": "domain"}]
+    assert stats.eligible_found == 1 and env.pipeline_domains[-1] == ["new-a.com"]
+    assert [o["reason"] for o in stats.company_outcomes if o["outcome"] == "duplicate"] == ["researched_in_state"]
+    assert [s["domain"] for s in env.conn.tables["scores"]] == ["new-a.com"]
+
+
+def test_a_run_never_excludes_its_own_companies(env):
+    env.found = [("acme-co.io", "Acme Corp Works")]
+    env.run("disc-own")
+    env.companies[0]["hq_state"] = "GA"
+    again = env.run("disc-own")                          # a re-run of the same run id
+    assert again.excluded_before_discovery["researched_in_state"] == 0
+    assert len(env.companies) == 1 and len(env.conn.tables["scores"]) == 1
+
+
+def test_kill_switch_is_one_pass_with_no_exclusion_hint(env, legacy_mode):
+    _seed(env, "old.com", "Old Name Corp", hq_state="GA")
+    env.found = [("new-a.com", "New Alpha Inc")]
+    stats = env.run("disc-K", limit=5)
+    assert len(env.provider_calls) == 1 and env.provider_calls[0]["exclude"] == []
+    assert stats.discovery_stop_reason == "single_pass" and stats.discovery_rounds == 1
+
+
+def test_deleting_the_researching_run_makes_the_company_eligible_again(env):
+    env.found = [("acme-co.io", "Acme Corp Works")]
+    env.run("disc-A")
+    env.companies[0]["hq_state"] = "GA"
+    assert env.run("disc-B").excluded_before_discovery["researched_in_state"] == 1
+    db.delete_run(env.conn, "disc-A")                    # B owned nothing, so A's company goes
+    again = env.run("disc-C")
+    assert again.excluded_before_discovery["researched_in_state"] == 0 and again.eligible_found == 1

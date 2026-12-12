@@ -1135,6 +1135,9 @@ def delete_run(run_id: str) -> dict[str, Any]:
     by another run is left untouched so that run's Companies tab keeps
     showing it. See db.delete_run's docstring for the exact rule.
 
+    A run with a pending, running or quota-blocked job is refused with 409 and
+    nothing is deleted (neither here nor in Outreach).
+
     Also cascades the delete to the Outreach Agent -- see
     _delete_from_outreach."""
     if run_id == "all":
@@ -1142,6 +1145,11 @@ def delete_run(run_id: str) -> dict[str, Any]:
     conn = db.connect()
     try:
         removed = db.delete_run(conn, run_id)
+    except db.RunActiveError as exc:
+        # Refused before anything was deleted; the Outreach cascade is not called.
+        raise HTTPException(409, (
+            f"This research run has not finished ({', '.join(exc.states)}). "
+            "Wait for it to finish, or cancel it, then delete it.")) from exc
     finally:
         conn.close()
 

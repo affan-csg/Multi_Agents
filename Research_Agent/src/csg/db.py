@@ -18,6 +18,7 @@ connection-lifetime concept, every request is already atomic and stateless.
 from __future__ import annotations
 
 import os
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Iterable, Optional
 
@@ -156,6 +157,50 @@ def connect(url: Optional[str] = None, service_key: Optional[str] = None) -> Sup
     return SupabaseConn(url, service_key)
 
 
+# --- paged reads ---------------------------------------------------------------
+
+# PostgREST answers one request with at most the project's `db-max-rows` rows
+# (1000 by default), silently truncating anything larger. The real cap is not
+# visible from here, so nothing below depends on it.
+SELECT_PAGE_SIZE = 1000
+
+
+def select_all(conn: Any, table: str, *, key: str, select: str = "*",
+               page_size: int = SELECT_PAGE_SIZE, **filters: Any) -> list[dict[str, Any]]:
+    """Every row of `table` matching `filters`, read a page at a time.
+
+    Keyset paging on `key` (`order=key.asc`, then `key=gt.<last value>`), so rows
+    inserted or deleted while the scan runs can neither be skipped nor repeated
+    -- offset paging cannot promise that. The scan ends only on an EMPTY page,
+    never on a short one: a short page can just mean the server's row cap is
+    lower than `page_size`, and stopping there would silently drop the rest.
+
+    `key` must be a column of `select`, must not already be filtered (the cursor
+    needs it), and should be unique among the matching rows. With a non-unique
+    key, rows that share the last value of a page can be skipped, which is
+    harmless when the caller only wants the set of key values.
+    """
+    if key in filters:
+        raise ValueError(f"select_all cannot page on {key!r}: it is already filtered")
+    if select != "*" and key not in [c.strip() for c in select.split(",")]:
+        raise ValueError(f"select_all needs the paging key {key!r} in select={select!r}")
+    rows: list[dict[str, Any]] = []
+    last: Any = None
+    while True:
+        params: dict[str, Any] = {**filters, "select": select, "order": f"{key}.asc", "limit": page_size}
+        if last is not None:
+            params[key] = f"gt.{last}"
+        page = conn.select(table, **params)
+        if not page:
+            return rows
+        rows.extend(page)
+        following = page[-1].get(key)
+        if following is None or following == last:
+            raise SupabaseError(
+                f"paged read of {table} stopped advancing at {key}={following!r}")
+        last = following
+
+
 # --- runs ------------------------------------------------------------------
 
 def start_run(conn: SupabaseConn, run_id: str, profile: str, seed_count: int, label: Optional[str] = None) -> None:
@@ -180,41 +225,246 @@ def rename_run(conn: SupabaseConn, run_id: str, label: str) -> None:
     conn.update("runs", {"label": label}, run_id=f"eq.{run_id}")
 
 
+def _utc_naive(value: Optional[str]) -> Optional[datetime]:
+    """An ISO timestamp as naive UTC, or None when it cannot be read."""
+    if not value:
+        return None
+    try:
+        moment = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if moment.tzinfo is not None:
+        moment = moment.astimezone(timezone.utc).replace(tzinfo=None)
+    return moment
+
+
+# A bounded batch for `in.(...)` lookups: keeps the request short and the answer
+# well inside any server row cap.
+_LOOKUP_CHUNK = 50
+_ENRICH_CHECKPOINT_PREFIX = "enrich:"
+# A job in one of these states can still claim, score or resume work for its run:
+# `pending` has not started, `running` may be reclaimed by a worker even when its
+# lease has lapsed, and `quota_blocked` is resumed later.
+_ACTIVE_JOB_STATES = frozenset({"pending", "running", "quota_blocked"})
+
+
+@dataclass
+class RunDeletePlan:
+    """What deleting one run would do to the companies it touched.
+
+    `scored` and `unscored` are removed; `kept` maps every other domain the run
+    touched to why it stays. Nothing here is a write.
+    """
+    run_id: str
+    scored: list[str] = field(default_factory=list)
+    unscored: list[str] = field(default_factory=list)
+    kept: dict[str, str] = field(default_factory=dict)
+
+
+class RunActiveError(RuntimeError):
+    """Deleting a run was refused because one of its jobs can still do work.
+
+    Raised before anything is written, so a refused delete changes nothing."""
+
+    def __init__(self, run_id: str, states: list[str]):
+        self.run_id = run_id
+        self.states = states
+        super().__init__(
+            f"Research run {run_id} still has work in progress ({', '.join(states)}). "
+            "Wait for it to finish, or cancel it, before deleting the run.")
+
+
+def _active_job_states(conn: Any, run_id: str) -> list[str]:
+    """The distinct active states among this run's jobs (empty: none is active)."""
+    return sorted({j["status"] for j in select_all(
+        conn, "agent_jobs", key="job_id", select="job_id,status", run_id=f"eq.{run_id}")
+        if j.get("status") in _ACTIVE_JOB_STATES})
+
+
+def _run_is_active(conn: Any, run_id: str) -> bool:
+    return bool(_active_job_states(conn, run_id))
+
+
+def _on_suppression_list(conn: Any, domain: str) -> bool:
+    return bool(conn.select("suppression", domain=f"eq.{domain}", select="domain", limit=1))
+
+
+def _touched_by_another_run(conn: Any, domain: str, run_id: str) -> bool:
+    """True when a job of some OTHER run enriched this company and that run still
+    matters.
+
+    That run may hold research on it (it re-researched a company it did not
+    create, or lost the race to create it), so it is not this run's alone. It
+    still matters when it has a `runs` row, or when any of its jobs can still do
+    work: a run in its enrichment stage has a job but no `runs` row yet. Jobs of
+    a run that no longer exists and cannot resume are ignored: they stay behind
+    after a delete."""
+    holders = sorted({r["job_id"] for r in select_all(
+        conn, "agent_job_checkpoints", key="job_id", select="job_id",
+        checkpoint_key=f"eq.{_ENRICH_CHECKPOINT_PREFIX}{domain}")})
+    others: set[str] = set()
+    for i in range(0, len(holders), _LOOKUP_CHUNK):
+        for job in conn.select("agent_jobs", job_id=f"in.({','.join(holders[i:i + _LOOKUP_CHUNK])})",
+                               select="job_id,run_id,status"):
+            if job.get("run_id") and job["run_id"] != run_id:
+                if job.get("status") in _ACTIVE_JOB_STATES:
+                    return True
+                others.add(job["run_id"])
+    ordered = sorted(others)
+    return any(conn.select("runs", run_id=f"in.({','.join(ordered[i:i + _LOOKUP_CHUNK])})",
+                           select="run_id", limit=1)
+               for i in range(0, len(ordered), _LOOKUP_CHUNK))
+
+
+def _scored_by_another_run(conn: Any, domain: str, run_id: str) -> bool:
+    return any(r.get("run_id") != run_id
+               for r in conn.select("scores", domain=f"eq.{domain}", select="run_id"))
+
+
+def plan_run_delete(conn: Any, run_id: str) -> RunDeletePlan:
+    """Decide, without writing, which companies go with this run.
+
+    A company goes only when no other run owns its research:
+
+    * **Scored by this run**: removed unless another run also scored it.
+    * **Never scored** (the pipeline failed, was cancelled, or lost its lineage
+      after the company row was claimed): removed only when this run is shown to
+      have created it. All of these must hold:
+        - an `enrich:<domain>` checkpoint on one of this run's jobs (a job's
+          checkpoints are the only durable record of what an unscored company
+          belongs to, so a run with no job, such as a command-line run, leaves
+          its unscored companies alone);
+        - a `first_seen` no earlier than this run's first job, so a company that
+          existed before the run is never taken;
+        - no score, qualification or qualification attempt in any run;
+        - no other run that still exists has enriched it too, since that run may
+          hold research on it;
+        - the run has no job that can still do work (pending, running or
+          quota-blocked): a company it has claimed but not yet scored is in flight,
+          not abandoned.
+    * **Suppression-listed** companies are never removed: the listing is a
+      do-not-contact restriction and must outlive the run.
+
+    Anything unclear keeps the company. Leaving an orphan is the smaller harm.
+    """
+    plan = RunDeletePlan(run_id=run_id)
+    scored = sorted({r["domain"] for r in select_all(
+        conn, "scores", key="domain", select="domain", run_id=f"eq.{run_id}")})
+    suppressed = load_suppression(conn)
+
+    for domain in scored:
+        if _scored_by_another_run(conn, domain, run_id):
+            plan.kept[domain] = "scored_by_another_run"
+        elif domain in suppressed:
+            plan.kept[domain] = "suppression_listed"
+        else:
+            plan.scored.append(domain)
+
+    jobs = select_all(conn, "agent_jobs", key="job_id", select="job_id,created_at,status", run_id=f"eq.{run_id}")
+    started = [_utc_naive(j.get("created_at")) for j in jobs]
+    enriched: set[str] = set()
+    for job in jobs:
+        for row in select_all(conn, "agent_job_checkpoints", key="checkpoint_key",
+                              select="checkpoint_key", job_id=f"eq.{job['job_id']}"):
+            name = row.get("checkpoint_key") or ""
+            if name.startswith(_ENRICH_CHECKPOINT_PREFIX):
+                enriched.add(name[len(_ENRICH_CHECKPOINT_PREFIX):])
+    unscored = sorted(enriched - set(scored))
+    if not unscored:
+        return plan
+    if any(j.get("status") in _ACTIVE_JOB_STATES for j in jobs):
+        for domain in unscored:
+            plan.kept[domain] = "run_active"
+        return plan
+    if not jobs or any(moment is None for moment in started):
+        for domain in unscored:
+            plan.kept[domain] = "ownership_unclear"
+        return plan
+    first_job = min(m for m in started if m is not None)
+
+    first_seen: dict[str, Optional[str]] = {}
+    for i in range(0, len(unscored), _LOOKUP_CHUNK):
+        chunk = unscored[i:i + _LOOKUP_CHUNK]
+        for row in conn.select("companies", domain=f"in.({','.join(chunk)})", select="domain,first_seen"):
+            first_seen[row["domain"]] = row.get("first_seen")
+
+    for domain in unscored:
+        if domain not in first_seen:
+            continue  # no company record: nothing to remove
+        seen = _utc_naive(first_seen[domain])
+        if seen is None:
+            plan.kept[domain] = "ownership_unclear"
+        elif seen < first_job:
+            plan.kept[domain] = "existed_before_run"
+        elif conn.select("scores", domain=f"eq.{domain}", select="run_id", limit=1):
+            plan.kept[domain] = "scored_by_another_run"
+        elif (conn.select("qualifications", domain=f"eq.{domain}", select="run_id", limit=1)
+              or conn.select("qualification_attempts", domain=f"eq.{domain}", select="run_id", limit=1)):
+            plan.kept[domain] = "qualified_by_another_run"
+        elif _touched_by_another_run(conn, domain, run_id):
+            plan.kept[domain] = "touched_by_another_run"
+        elif domain in suppressed:
+            plan.kept[domain] = "suppression_listed"
+        else:
+            plan.unscored.append(domain)
+    return plan
+
+
 def delete_run(conn: SupabaseConn, run_id: str) -> int:
     """Delete a run and fully tear down everything that belongs to it alone.
 
-    `scores`/`qualifications` for this run_id go first (plain columns, not
-    FKs into runs -- Postgres would not clean these up on its own). Then,
-    for every domain this run scored: if no OTHER run's `scores` row still
-    references that domain, the domain was exclusively this run's, so its
-    `companies` row is deleted too -- which cascades (ON DELETE CASCADE, see
-    schema.sql) to job_postings, discovery_sources, contacts,
-    saved_companies, suppression, and any leftover qualifications for it.
+    `plan_run_delete` decides which companies go with it (see there for the
+    rules). Removing a company cascades (ON DELETE CASCADE, see schema.sql) to
+    job_postings, discovery_sources, contacts, saved_companies, scores,
+    qualifications, qualification_attempts, research assessments and
+    run_company_matches. Anything else this run touched keeps its company row;
+    only this run's own scores, qualifications and matches are removed.
 
-    A domain scored in more than one run is left completely alone: deleting
-    Run A must never remove data another surviving run still shows on its
-    Companies tab. This is the one thing that keeps this safe to call
-    without also breaking whatever other run happens to share a company.
+    The research history tables (`research_*`, migration 017) have no foreign
+    key to `companies` and are never touched.
 
-    Returns the number of companies (and everything under them) fully
-    removed.
+    Order matters for a retry: companies first, the run's own rows next, the
+    `runs` row last. A failure part-way leaves the run (and so the plan) intact.
+    Each company is re-checked right before it is deleted, so a run that scored
+    it, or a suppression added since the plan was made, still protects it.
+
+    A run with a job that can still do work (pending, running or quota-blocked)
+    is refused with `RunActiveError` before anything is read for deletion or
+    written: such a run may still score, qualify or resume, so deleting it would
+    take companies it is working on. The check is repeated once the plan is made,
+    just before the first write, to cover a job queued in between.
+
+    Returns the number of companies (and everything under them) fully removed.
     """
-    scored = conn.select("scores", run_id=f"eq.{run_id}", select="domain")
-    domains = sorted({r["domain"] for r in scored})
+    active = _active_job_states(conn, run_id)
+    if active:
+        raise RunActiveError(run_id, active)
+    plan = plan_run_delete(conn, run_id)
+    active = _active_job_states(conn, run_id)
+    if active:
+        raise RunActiveError(run_id, active)
+    removed_scored = removed_unscored = 0
+    for domain in plan.scored:
+        if _scored_by_another_run(conn, domain, run_id) or _on_suppression_list(conn, domain):
+            continue
+        conn.delete("companies", domain=f"eq.{domain}")
+        removed_scored += 1
+    # A job that started after the plan was made could be claiming these right now.
+    unscored = [] if not plan.unscored or _run_is_active(conn, run_id) else plan.unscored
+    for domain in unscored:
+        if (conn.select("scores", domain=f"eq.{domain}", select="run_id", limit=1)
+                or _on_suppression_list(conn, domain) or _touched_by_another_run(conn, domain, run_id)):
+            continue
+        conn.delete("companies", domain=f"eq.{domain}")
+        removed_unscored += 1
 
     conn.delete("scores", run_id=f"eq.{run_id}")
     conn.delete("qualifications", run_id=f"eq.{run_id}")
     conn.delete("run_company_matches", run_id=f"eq.{run_id}")  # matches never keep a company alive
     conn.delete("runs", run_id=f"eq.{run_id}")
-
-    removed = 0
-    for domain in domains:
-        still_referenced = conn.select("scores", domain=f"eq.{domain}", select="run_id", limit=1)
-        if still_referenced:
-            continue
-        conn.delete("companies", domain=f"eq.{domain}")
-        removed += 1
-    return removed
+    log_event("run_deleted", run_id=run_id, removed_scored=removed_scored,
+              removed_unscored=removed_unscored, kept=plan.kept)
+    return removed_scored + removed_unscored
 
 
 # --- companies ---------------------------------------------------------------
@@ -365,26 +615,14 @@ def get_company(conn: SupabaseConn, domain: str) -> Optional[Company]:
     return _row_to_company(rows[0]) if rows else None
 
 
-COMPANY_PAGE_SIZE = 1000
-
-
 def all_companies(conn: SupabaseConn) -> list[Company]:
     """Every company, paged past PostgREST's server-side row cap.
 
     A single unpaged select is silently truncated at the project's
     ``db-max-rows`` (1000 by default), which would hide most of the table from
-    the bulk re-research planner.
+    the bulk re-research planner. See `select_all` for how the pages are read.
     """
-    rows: list[dict[str, Any]] = []
-    while True:
-        batch = conn.select(
-            "companies", order="domain.asc",
-            limit=COMPANY_PAGE_SIZE, offset=len(rows),
-        )
-        rows.extend(batch)
-        if len(batch) < COMPANY_PAGE_SIZE:
-            break
-    return [_row_to_company(r) for r in rows]
+    return [_row_to_company(r) for r in select_all(conn, "companies", key="domain")]
 
 
 def _row_to_company(row: dict[str, Any]) -> Company:
@@ -897,15 +1135,20 @@ def settled_domains(conn: SupabaseConn, domains: list[str]) -> set[str]:
     """Of `domains`, those a later run must NOT pick up again: already
     successfully qualified in ANY run, or terminal (suppressed/disqualified,
     or on the suppression list). Merely discovered/scored/errored companies
-    are not settled -- they never won a top-N slot and stay eligible."""
+    are not settled -- they never won a top-N slot and stay eligible.
+
+    Looked up in bounded batches, so neither the request nor the answer can
+    reach a server row cap."""
     if not domains:
         return set()
-    in_list = f"in.({','.join(domains)})"
-    settled = {r["domain"] for r in conn.select("qualifications", domain=in_list, select="domain")}
-    for r in conn.select("companies", domain=in_list, select="domain,status"):
-        if r.get("status") in ("suppressed", "disqualified"):
-            settled.add(r["domain"])
-    settled |= set(domains) & set(load_suppression(conn))
+    settled: set[str] = set()
+    for i in range(0, len(domains), _LOOKUP_CHUNK):
+        in_list = f"in.({','.join(domains[i:i + _LOOKUP_CHUNK])})"
+        settled |= {r["domain"] for r in conn.select("qualifications", domain=in_list, select="domain")}
+        for r in conn.select("companies", domain=in_list, select="domain,status"):
+            if r.get("status") in ("suppressed", "disqualified"):
+                settled.add(r["domain"])
+    settled |= set(domains) & load_suppression(conn)
     return settled
 
 
@@ -1104,7 +1347,7 @@ def latest_research_assessment_summaries(
 # --- suppression ---------------------------------------------------------
 
 def load_suppression(conn: SupabaseConn) -> set[str]:
-    return {r["domain"] for r in conn.select("suppression", select="domain")}
+    return {r["domain"] for r in select_all(conn, "suppression", key="domain", select="domain")}
 
 
 def add_suppression(conn: SupabaseConn, domain: str, reason: str) -> None:

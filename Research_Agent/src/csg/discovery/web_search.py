@@ -13,7 +13,7 @@ import re
 import asyncio
 import time
 from datetime import datetime, timezone
-from typing import List
+from typing import List, Optional, Sequence
 from urllib.parse import urlparse
 
 from .base import DiscoveryProvider, CompanyCandidate
@@ -61,7 +61,8 @@ _AREA_PHRASES = {
 }
 
 
-def build_discovery_prompts(cfg, region: str, target: int) -> list[str]:
+def build_discovery_prompts(cfg, region: str, target: int, *, round_index: int = 0,
+                            exclude: Sequence[tuple[str, str]] = ()) -> list[str]:
     """Generate search queries from the embedded ICP.
 
     The size band, priority practice areas, and geography all come from
@@ -69,6 +70,13 @@ def build_discovery_prompts(cfg, region: str, target: int) -> list[str]:
     here. Two complementary queries are issued: one anchored on the region's
     named hubs, one on hiring activity, because they surface different
     companies.
+
+    Round 0 with nothing to exclude is exactly the original pair of queries.
+    Later rounds (the top-up loop in discover.run_discovery) keep that shape but
+    add one focus line, because the same question returns the same companies, and
+    `exclude` -- (name, domain) pairs already researched -- is named in the prompt
+    so Gemini spends its answer on others. The prompt hint only improves yield:
+    every returned company is checked against the stored research in code.
     """
     region_key = cfg.resolve_region(region)
     spec = cfg.regions.get(region_key) or {}
@@ -92,16 +100,37 @@ def build_discovery_prompts(cfg, region: str, target: int) -> list[str]:
     shape = ('\n\nReturn ONLY a valid JSON array, no prose: '
              '[{"name": "CompanyName", "domain": "company.com", "industry": "..."}]')
 
+    extra = _round_focus(round_index, label, top_areas, size)
+    if exclude:
+        extra += ("\n\nThese companies have already been researched; do not include any of them: "
+                  + ", ".join(f"{name} ({domain})" for name, domain in exclude) + ".")
+
     return [
         (f"List {per_query} technology companies headquartered in {where}. "
          f"Target roughly {band}. Prioritise companies working in {areas}.{money} "
          f"Exclude staffing agencies, recruiting firms, and consultancies."
-         + shape),
+         + extra + shape),
         (f"List {per_query} companies in {where} that are actively hiring for "
          f"{areas} roles right now. Roughly {band}. "
          f"Exclude staffing agencies, recruiting firms, and job boards."
-         + shape),
+         + extra + shape),
     ]
+
+
+def _round_focus(round_index: int, label: str, top_areas, size: dict) -> str:
+    """The sentence that makes round `round_index` ask a different question.
+
+    Order: beyond the named hubs, then each top practice area on its own, then
+    the two ends of the size band. Round 0 adds nothing."""
+    if round_index <= 0:
+        return ""
+    areas = [_AREA_PHRASES.get(a.key, a.key.replace("_", " ")) for a in top_areas]
+    lo, hi = int(size.get("sweet_min", 30)), int(size.get("sweet_max", 3000))
+    steps = [f"Look beyond the main hubs: include companies in the other cities and towns across {label}."]
+    steps += [f"Focus specifically on companies working in {area}." for area in areas]
+    steps += [f"Focus on smaller companies, roughly {lo}-{min(hi, lo * 7)} employees.",
+              f"Focus on larger companies, roughly {max(lo, hi // 6)}-{hi} employees."]
+    return " " + steps[(round_index - 1) % len(steps)]
 
 
 
@@ -206,8 +235,13 @@ class WebSearchProvider(DiscoveryProvider):
             return call_with_network_retry(attempt.key)
         raise DiscoveryError(self._pool.exhausted_message())
 
-    async def discover(self, region: str, limit: int = 100) -> List[CompanyCandidate]:
-        """Discover real companies via Gemini AI grounded search."""
+    async def discover(self, region: str, limit: int = 100, *, round_index: int = 0,
+                       exclude: Optional[Sequence[tuple[str, str]]] = None) -> List[CompanyCandidate]:
+        """Discover real companies via Gemini AI grounded search.
+
+        `round_index` and `exclude` belong to the top-up loop (see
+        build_discovery_prompts); the defaults are the original single pass. The
+        grounded-search request itself is unchanged."""
         if self._explicit_key is None and not self._pool:
             raise DiscoveryError(self._pool.exhausted_message())
 
@@ -216,7 +250,8 @@ class WebSearchProvider(DiscoveryProvider):
             from ..config import load_config
             cfg = load_config()
 
-        prompts = build_discovery_prompts(cfg, region, limit)
+        prompts = build_discovery_prompts(cfg, region, limit, round_index=round_index,
+                                          exclude=tuple(exclude or ()))
         failures: list[str] = []
 
         print(f"[WebSearchProvider] Running {len(prompts)} Gemini discovery queries for region: {region}")

@@ -67,8 +67,10 @@ class Match:
 
 
 class ExistingCompanies:
-    """Read-only snapshot of every stored company, indexed for lookup. Built
-    once per discovery run (one query) rather than one query per candidate."""
+    """Read-only snapshot of every stored company, indexed for lookup by domain,
+    else by name. Name only, no location: discovery itself uses
+    `discovery.exclusion.ResearchedIndex`, which adds the state-aware rules; this
+    stays as the plain identity lookup (and for `csg dedupe-report`)."""
 
     def __init__(self, rows: Iterable[dict[str, Any]]) -> None:
         self._by_domain: dict[str, str] = {}
@@ -82,7 +84,9 @@ class ExistingCompanies:
 
     @classmethod
     def load(cls, conn: Any) -> "ExistingCompanies":
-        return cls(conn.select("companies", select="domain,name"))
+        # Paged: one select stops at the server's row cap (see db.select_all).
+        from . import db
+        return cls(db.select_all(conn, "companies", key="domain", select="domain,name"))
 
     def lookup(self, domain: Optional[str], name: Optional[str] = None) -> Optional[Match]:
         hit = self._by_domain.get(normalize_domain(domain))

@@ -376,50 +376,91 @@ below for the current live-run status.
 
 ## Global company de-duplication
 
-A company is never duplicated *if it was already qualified*. The same company
-under different domain strings (e.g., `company.com`, `https://www.Company.com/careers`,
-`company.com:443`) or similar names (e.g., "Acme Inc." vs. "ACME Staffing LLC") is
-recognized as a match. A match is only treated as a true duplicate (not
-re-inserted, re-scored, or handed off to Outreach) if one of these holds:
+Discovery asks for **new** companies. Before anything is researched, every
+candidate Gemini returns is judged against the companies already stored, and the
+run keeps searching (several rounds, each with a different focus) until it has
+found the requested number of eligible companies, or the region is exhausted. A
+short result is reported, not treated as a failure.
 
-1. It already has a successful qualification in any prior run.
-2. It is suppressed or disqualified, or is on the suppression list.
+**Identity.** The normalized domain is the identity (scheme, `www.`, port, path,
+case and trailing dot are ignored; see [src/csg/dedupe.py](src/csg/dedupe.py)).
+A company name is only a fallback: it is honored when the normalized name is at
+least 5 characters, exactly one stored company has it, and that company is not
+known to be in another state or outside the US (a same-named company elsewhere
+is a different company). The `companies.domain` primary key and the atomic
+`claim_company` insert are unchanged, so concurrent jobs can never create two
+rows for one domain.
 
-All other matches are **re-eligible**: discovered-only, scored-but-not-qualified
-(did not make that run's top-N), error/no_ats/no_reqs status, or only failed
-qualifications. These companies are reused (same domain key, same stored region)
-but re-scored and compete in the new run's top-N pool, qualifying and being
-handed to Outreach if they rank high enough in the fresh run.
+**What is left out before research** (one classifier, [discovery/exclusion.py](src/csg/discovery/exclusion.py),
+used both while searching and again after, to catch a company another job saved
+in the meantime):
 
-**How it works:**
-- Each research run loads every existing company once (at start) and checks
-  each discovered candidate against it.
-- **Domain matching** — the primary key. Normalizes scheme, `www.`, port,
-  path/query/fragment, trailing dot, and case (see
-  [src/csg/dedupe.py](src/csg/dedupe.py) for the full algorithm).
-- **Name matching** — fallback when domain doesn't match but a company's
-  normalized name (case, accents, suffixes like "Inc" dropped) does, and the
-  name key is at least 5 characters long (too-short keys like "Ace Co" are
-  ignored to avoid false matches). For re-eligible name matches, the stored
-  domain is reused so the match resolves to the existing row.
-- **Duplicate vs. re-eligible check** — matches are classified by
-  `db.settled_domains()`: qualified (any successful qualification in any run),
-  terminal status (suppressed, disqualified), or on the suppression list. Only
-  these are treated as true duplicates (recorded in `run_company_matches`,
-  shown in the run with "Already exists", never enriched/scored/handed to Outreach).
-  All other matches remain eligible.
-- **Re-eligible flow** — re-eligible companies skip the enrichment cost and
-  `run_company_matches` recording; they load their stored region and re-enter
-  the normal pipeline (ATS detection, job discovery, scoring, top-N qualify,
-  contacts, hand-off) with the new run's ICP, tier, and scoring.
-- **Race-safe and idempotent.** Concurrent runs can discover the same company
-  without creating duplicates (atomic insert-if-absent via PostgREST's
-  `ignore-duplicates` preference). Re-running the same research run with the
-  same ID doesn't turn its own companies into matches.
-- **Deletion still works.** Deleting a run keeps the company alive only if
-  another run still scores it. A company with no remaining scores is deleted
-  and can be rediscovered fresh in a later run. Once deleted, any prior qualification
-  is also deleted, so a re-discovery makes it eligible again.
+| A candidate matches a stored company that is... | Result |
+|---|---|
+| scored under this same run id | kept (a resume or re-run of the run) |
+| qualified in any run, suppressed, or disqualified | left out, in every state |
+| in a state this run covers (qualified or not) | left out: `researched_in_state` |
+| of no known state, and this same region's search already surfaced it | left out: `same_search_unlocated` |
+| in another state, or outside the US | eligible again; stored research is reused |
+| of no known state, found under another region (or none) | eligible again; counted as `unlocated_matches` |
+
+The state of a stored company is only what research accepted for its
+headquarters (`hq_state`, else the headquarters value), normalized from codes,
+names and `City, ST` text ([geo_scope.py](src/csg/geo_scope.py)). **A discovery
+region or a city hub is never taken as the headquarters state** (Augusta is in
+Georgia and in Maine). The `same_search_unlocated` rule makes no claim about a
+company's state; it only avoids showing a region's search a company that exact
+search already processed. A run covers the states of its configured region
+(`icp.yaml` `geo.search_regions`), or the one state named by an unconfigured
+region such as `TX`; overlapping regions are handled by state, not by name.
+
+Left-out companies cost nothing but the search that returned them: they are
+not enriched, claimed, scored, or handed to Outreach, and they are counted in
+the run result (`excluded_before_discovery`). Existing research, scores,
+evidence, contacts and history are never rewritten because a company was seen
+again.
+
+**Top-up.** Round 0 is the original pair of grounded-search queries. Later
+rounds keep that shape, add one focus line (other cities, each top practice
+area, size-band ends) and name the already-researched companies in the prompt,
+which only improves yield: every answer is checked in code. The Google Search
+grounding request is unchanged. Limits: `RESEARCH_DISCOVERY_MAX_ROUNDS` (8),
+`RESEARCH_DISCOVERY_STALL_ROUNDS` (2 rounds in a row with nothing new means
+exhausted), `RESEARCH_DISCOVERY_EXCLUDE_PROMPT_MAX` (300 names per prompt).
+Each round is checkpointed, so a quota pause resumes without repeating a paid
+round. `RESEARCH_DISCOVERY_EXCLUDE_RESEARCHED=false` restores the original
+single pass and the settled-only duplicate rule.
+
+**Result fields:** `discovery_target`, `eligible_found`, `discovery_shortfall`,
+`discovery_rounds`, `discovery_stop_reason` (`target_reached`, `exhausted`,
+`round_limit`, `provider_error`, `no_results`, `single_pass`),
+`discovery_exhausted`, `excluded_before_discovery`, `unlocated_matches`. The
+Dashboard and `csg discover` show found-versus-requested and why it stopped.
+
+**Reading the database.** Every full-table read goes through `db.select_all`,
+which pages by key and stops only on an empty page, so it is correct whatever
+the project's `db-max-rows` is.
+
+**Deleting a run.** `DELETE /runs/{id}` answers **409** and deletes nothing while the
+run has a job that is `pending`, `running` or `quota_blocked` (any one of several jobs
+is enough); let it finish or cancel it first. A finished, failed or cancelled run, and
+an unknown run id, behave as below. Then `db.plan_run_delete` / `db.delete_run`: a
+company is removed only when no other run owns its research.
+- Scored by this run only: removed. Also scored by another run: kept with all its
+  research.
+- Never scored (claimed, then the pipeline failed or was cancelled): removed
+  only when this run is shown to have created it: an `enrich:<domain>`
+  checkpoint on one of its jobs, a `first_seen` no earlier than its first job, and
+  no score, qualification or attempt in any run and no other existing run's job
+  that enriched it. Anything unclear is kept. A command-line run has no jobs, so
+  its unscored companies are left alone.
+- A **suppression-listed company is never removed**, so a do-not-contact listing
+  cannot disappear with a run.
+- The `research_*` history tables are never touched. Matches never keep a
+  company alive. Companies are deleted first and the `runs` row last, so a failed
+  delete can simply be retried.
+- Once a company row is gone, nothing excludes it: the exclusion index is read
+  live from `companies`, so it is eligible again in the next run.
 
 **Database requirement:** migration 005 must be applied (see **Applying schema
 migrations** below). Without it, attempting to save a match will fail.

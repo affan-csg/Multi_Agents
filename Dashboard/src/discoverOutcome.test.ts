@@ -15,6 +15,15 @@ describe("formatCompanyOutcome", () => {
     });
   });
 
+  it("labels the new exclusion reasons", () => {
+    expect(formatCompanyOutcome({
+      domain: "acme.example", outcome: "duplicate", reason: "researched_in_state", matched_by: "domain",
+    }).message).toBe("acme.example: not reprocessed; already researched in this state.");
+    expect(formatCompanyOutcome({
+      domain: "acme.example", outcome: "duplicate", reason: "same_search_unlocated", matched_by: "name",
+    }).message).toContain("already found by this region's search (no known state)");
+  });
+
   it("distinguishes a score with missing job data from a skipped score", () => {
     const outcome: CompanyRunOutcome = {
       domain: "acme.example",

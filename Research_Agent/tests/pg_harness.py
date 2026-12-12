@@ -109,9 +109,12 @@ def _jwt(secret: str, role: str) -> str:
 @contextmanager
 def disposable_cluster(
     base_dir: Path, pg_bin: Path, *, postgrest: Optional[Path] = None,
-    sql_files: tuple[Path, ...] = (),
+    sql_files: tuple[Path, ...] = (), max_rows: Optional[int] = None,
 ) -> Iterator[Cluster]:
-    """Create, start and finally destroy a cluster under `base_dir`."""
+    """Create, start and finally destroy a cluster under `base_dir`.
+
+    `max_rows` sets PostgREST's `db-max-rows` (its per-request row cap), so paging
+    code can be exercised against a cap lower than the page size it asks for."""
     pg_bin = Path(pg_bin)
     data = Path(base_dir) / "pgdata"
     if data.exists():
@@ -138,7 +141,8 @@ def disposable_cluster(
             config.write_text(
                 f'db-uri = "postgres://authenticator@127.0.0.1:{port}/{DATABASE}"\n'
                 'db-schemas = "public"\ndb-anon-role = "anon"\n'
-                f'jwt-secret = "{secret}"\nserver-host = "127.0.0.1"\nserver-port = {rest_port}\n',
+                f'jwt-secret = "{secret}"\nserver-host = "127.0.0.1"\nserver-port = {rest_port}\n'
+                + (f'db-max-rows = {int(max_rows)}\n' if max_rows else ''),
                 encoding="utf-8")
             log = open(Path(base_dir) / "postgrest.log", "ab")
             cluster.rest_url = f"http://127.0.0.1:{rest_port}"

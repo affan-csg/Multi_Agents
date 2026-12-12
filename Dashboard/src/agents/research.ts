@@ -43,6 +43,18 @@ export interface CompanyRunOutcome {
   posting_count?: number;
 }
 
+export type DiscoveryStopReason =
+  | "target_reached" | "exhausted" | "round_limit" | "provider_error" | "no_results" | "single_pass";
+
+export interface ExcludedBeforeDiscovery {
+  /** A company already researched in this run's state, whether or not it was qualified. */
+  researched_in_state?: number;
+  /** A company with no known state that this same region's search already surfaced. Not a claim about its state. */
+  same_search_unlocated?: number;
+  /** Qualified in any earlier run, suppressed or disqualified. */
+  settled?: number;
+}
+
 export interface RunResult {
   run_id: string;
   companies: number;
@@ -95,6 +107,22 @@ export interface RunResult {
   qualification_failure_count?: number;
   qualification_failure_reasons?: Record<string, number>;
   duplicates_existing?: number;
+  /** New companies this run was asked to find. */
+  discovery_target?: number;
+  /** Eligible new companies that entered this run's research, to read against `discovery_target`. */
+  eligible_found?: number;
+  /** `discovery_target - eligible_found`, never negative. */
+  discovery_shortfall?: number;
+  discovery_rounds?: number;
+  /** Why the search stopped. Absent on runs that predate top-up discovery. */
+  discovery_stop_reason?: DiscoveryStopReason | null;
+  /** True when several searches in a row found nothing new for the region. */
+  discovery_exhausted?: boolean;
+  discovery_error?: string | null;
+  /** Candidates left out before research because they were already researched. */
+  excluded_before_discovery?: ExcludedBeforeDiscovery;
+  /** Eligible companies that matched a stored company with no known state. */
+  unlocated_matches?: number;
   existing_matches?: Array<{ domain: string; matched_by: "domain" | "name" }>;
   company_outcomes?: CompanyRunOutcome[];
   scoring_failures?: number;

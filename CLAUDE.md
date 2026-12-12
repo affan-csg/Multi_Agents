@@ -19,10 +19,11 @@ Research_Agent/
 │   ├── api.py              # FastAPI routes + WebSocket job progress (/jobs/{id}/ws)
 │   ├── cli.py              # Typer CLI (csg discover | report | show | qualify | contacts | export | suppress | dedupe-report)
 │   ├── discover.py         # Run orchestration (discover -> research -> ATS/jobs -> score -> qualify -> contacts -> Outreach hand-off)
-│   ├── discovery/          # Company discovery + firmographics (Gemini grounded search; Groq+Tavily fallback; Gemini key rotation; domain resolver)
+│   ├── discovery/          # Company discovery + firmographics (Gemini grounded search; Groq+Tavily fallback; Gemini key rotation; domain resolver; exclusion.py = pre-discovery exclusion classifier)
 │   ├── ats/                # ATS detection/fetch: Greenhouse, Lever, Ashby, Workday, SmartRecruiters, Workable, BambooHR, Rippling, Oracle Recruiting
 │   ├── jobs_discovery.py   # ATS -> careers page -> web search -> unknown fallback chain (hiring_signal)
 │   ├── dedupe.py           # Global company de-duplication (domain/name normalization, dedupe-report)
+│   ├── geo_scope.py        # State parsing + run scope (stored HQ state vs a run's region; a region/hub is never an HQ state)
 │   ├── recovery.py         # Rejected values kept as labelled candidates, then confirmed on the page they cite or on the company's own site (page_verified); never scored or handed off
 │   ├── scoring.py          # ICP-based scoring + tiering (A/B/C/D)
 │   ├── qualify.py          # LLM qualification (pain_summary / recommended_angle), attempt ledger
@@ -138,7 +139,7 @@ cd Dashboard && npx tsc -b --noEmit  # Type checking only
 
 6. **Dashboard auth lives in Server**: `DashboardAuthMiddleware` in `Server/app.py` guards every route (HTTP and WebSocket) except `/auth/login` and the Calendly webhooks, using an HMAC token derived from `DASHBOARD_PASSWORD`. Loopback calls without an `Origin` header (the Research<->Outreach hand-off) bypass it. Standalone agent processes have no auth.
 7. **Background automation is opt-in**: with `AUTO_SYNC_ENABLED=true` the Server lifespan starts `outreach.automation.loop`, which syncs Calendly, reads IMAP and runs follow-ups on a DB-leased interval (state in `automation_state`). Off by default.
-8. **Global company de-duplication (Research)**: a company found again by a later run is matched (`run_company_matches`), not re-inserted, re-scored or re-handed to Outreach, **only if it was previously qualified in any run**. Companies that were discovered, scored-but-unqualified, or had only failed qualifications remain eligible and compete in the new run's top-N pool. See `csg/dedupe.py`.
+8. **Global company de-duplication (Research)**: discovery looks for *new* companies. Before research, each candidate is judged by one classifier (`csg/discovery/exclusion.py`, used while searching and again after) and the run tops up with further searches until it has the requested number of eligible companies or the region is exhausted (`csg/discover._discover_candidates`). Left out: a company qualified in any run, suppressed or disqualified (every state); one researched in a state the run covers, qualified or not (`researched_in_state`, by accepted HQ state, never by discovery region or hub); and one with no known state that this same region's search already surfaced (`same_search_unlocated`, reported apart because it claims no state). A company stored in another state, outside the US, or unlocated under another region stays eligible and re-enters with its stored research reused. Domain is the identity, name a guarded fallback, `claim_company`/the `domain` primary key are the race guard, and step 1b re-applies the classifier. `RESEARCH_DISCOVERY_EXCLUDE_RESEARCHED=false` restores the single pass. See `csg/dedupe.py`, `csg/geo_scope.py`, README "Global company de-duplication".
 
 ## Common tasks
 

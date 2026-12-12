@@ -139,6 +139,9 @@ def discover(
                 console.print(f"[red]discovery failed:[/red] {exc}")
                 raise typer.Exit(1)
 
+        for line in _discovery_target_lines(stats):
+            console.print(line)
+
         if not stats.discovered:
             console.print("[yellow]No companies discovered.[/yellow] "
                           "Try a different region or raise --limit.")
@@ -160,6 +163,31 @@ def discover(
             _print_auto_qualify_result(stats)
     finally:
         conn.close()
+
+
+_STOP_REASON_TEXT = {
+    "target_reached": "target reached",
+    "exhausted": "discovery exhausted: further searches found no new eligible companies",
+    "round_limit": "stopped at the search-round limit",
+    "provider_error": "stopped early: the search provider failed",
+    "no_results": "the search returned no companies",
+}
+
+
+def _discovery_target_lines(stats) -> list[str]:
+    """Found-versus-requested, and why the search stopped. Nothing is printed for
+    the single-pass fallback, which has no stop reason to report."""
+    reason = stats.discovery_stop_reason
+    if not stats.discovery_target or reason in (None, "single_pass"):
+        return []
+    lines = [f"[bold]found[/bold] {stats.eligible_found} of {stats.discovery_target} requested new companies "
+             f"[dim]({_STOP_REASON_TEXT.get(reason, reason)}; {stats.discovery_rounds} search round(s))[/dim]"]
+    skipped = stats.excluded_before_discovery or {}
+    if any(skipped.values()):
+        lines.append("[dim]skipped as already researched: "
+                     + ", ".join(f"{count} {name.replace('_', ' ')}" for name, count in skipped.items() if count)
+                     + "[/dim]")
+    return lines
 
 
 def _confirm_auto_qualify(top_n: int) -> Optional[int]:
