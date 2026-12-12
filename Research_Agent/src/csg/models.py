@@ -14,7 +14,8 @@ from typing import Any, Literal, Optional
 from pydantic import BaseModel, Field, field_validator
 
 Tier = Literal["A", "B", "C", "D"]
-AtsProvider = Literal["greenhouse", "lever", "ashby", "workday", "smartrecruiters", "workable", "bamboohr", "rippling", "oracle"]
+AtsProvider = Literal["greenhouse", "lever", "ashby", "workday", "smartrecruiters", "workable", "bamboohr", "rippling", "oracle",
+                      "ukg", "recruitee", "breezy"]
 
 # Where a JobPosting's data actually came from when no ATS adapter is
 # involved -- careers-page HTML scraping or web search discovery (see
