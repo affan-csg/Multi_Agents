@@ -6174,3 +6174,7 @@ button.ghost:hover:not(:disabled) {
 .job-status-reasons { margin: 6px 0 0; padding-left: 18px; }
 .job-status-notes { margin-top: 6px; }
 .job-status-notes summary { cursor: pointer; opacity: 0.8; }
+
+/* A job title that opens the job itself. */
+.job-title-link { color: inherit; text-decoration: underline; text-decoration-color: var(--border, #cfd4de); text-underline-offset: 3px; }
+.job-title-link:hover { text-decoration-color: currentColor; }

@@ -29,7 +29,7 @@ from .config import PROJECT_ROOT
 from .diagnostics import log_event
 from .models import Company, JobPosting, ScoreResult
 from .normalization import normalize_company_type_row
-from .posting_validation import identity_key, is_current_validated_posting
+from .posting_validation import identity_key, is_current_validated_posting, merge_listing_entries
 from .research_assessment import CompanyResearchAssessment
 
 load_dotenv(PROJECT_ROOT / ".env")  # config.py also does this; safe/idempotent, and this
@@ -893,7 +893,9 @@ def get_validated_postings(
     unique: dict[tuple[str, str], JobPosting] = {}
     for posting in postings:
         unique.setdefault(identity_key(posting), posting)
-    return list(unique.values())
+    # A careers page's listing text and the job's own page are one opening (the pipeline merged them
+    # the same way; records stored before that rule are read the same way now).
+    return merge_listing_entries(list(unique.values()))
 
 
 def postings_by_domain(conn: SupabaseConn, domains: list[str]) -> dict[str, list[JobPosting]]:

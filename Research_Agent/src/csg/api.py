@@ -26,6 +26,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, model_validator
 
 from . import contacts as contacts_mod, db, dedupe as dedupe_mod, discover as discover_mod, qualify as qualify_mod, handoff
+from . import job_display
 from . import rescore as rescore_mod
 from . import snapshots
 from . import export_excel, export_pdf
@@ -1299,7 +1300,7 @@ def company_detail(run_id: str, domain: str) -> dict[str, Any]:
             "company": company_payload,
             "research_dossier": dossier_summary(dossier),
             "score": scores[0] if scores else None,
-            "postings": [p.model_dump(mode="json") for p in postings],
+            "postings": [{**p.model_dump(mode="json"), **job_display.describe_posting(p)} for p in postings],
             "qualification": qual,
             # None if never attempted; otherwise the latest attempt's
             # {"status": "succeeded"|"failed", "error_reason", "error_detail",

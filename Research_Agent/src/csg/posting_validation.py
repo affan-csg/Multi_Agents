@@ -14,6 +14,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from .models import JobPosting
+from .research_jobs import same_title
 
 MAX_CURRENT_POSTING_AGE_DAYS = 45
 # How recently the source must have been read for the posting to count at all.
@@ -56,11 +57,20 @@ def _parse_datetime(value: Any) -> datetime | None:
         return None
     if parsed.tzinfo is None:
         return parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc)
+    try:
+        return parsed.astimezone(timezone.utc)
+    except OverflowError:       # "0001-01-01T00:00:00+05:00": a placeholder that cannot be shifted
+        return parsed.replace(tzinfo=timezone.utc)
 
 
 def _normalized_datetime(value: datetime) -> datetime:
     return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+
+
+# An expiry before this is a placeholder (the Unix epoch, 0001-01-01, 1900-01-01), not a
+# date anyone closed a job on: no job board existed to close it. It says nothing, so it
+# neither keeps a job open nor closes it. A real past date still closes the job.
+EARLIEST_REAL_EXPIRY = datetime(2000, 1, 1, tzinfo=timezone.utc)
 
 
 def _explicitly_closed(raw: dict[str, Any], now: datetime) -> bool:
@@ -72,7 +82,7 @@ def _explicitly_closed(raw: dict[str, Any], now: datetime) -> bool:
         return True
     for field in _EXPIRY_FIELDS:
         value = _parse_datetime(raw.get(field))
-        if value is not None and value <= now:
+        if value is not None and EARLIEST_REAL_EXPIRY <= value <= now:
             return True
     return False
 
@@ -162,6 +172,113 @@ def is_current_validated_posting(
 # identified by what it is, never by the page it was found on (several share one page).
 _IDENTITY_IDS = ("entry:", "research:", "search:")
 _JOB_ID_QUERY = re.compile(r"(?:^|&)(?:gh_jid|jobid|job_id|jid|ashby_jid|lever_id)=([^&]+)", re.I)
+
+
+# --- one opening, seen as a listing entry and as its own page -----------------------------
+#
+# A careers page often lists its openings as text ("Sales Lead Account Executive Remote
+# Japan | Tokyo") and also links each one to its own page ("Lead Account Executive"). The
+# listing entry says an opening exists; the job's own page also gives its address, location
+# and identifier. They are one opening, and the richer record is the one that is kept.
+# The pipeline counts and the stored view (API, rescore, Hiring Models) both use this.
+
+_WORDS = re.compile(r"[a-z0-9]+")
+# Words that, added before or after a title, make it a different job: a level of seniority, another
+# role ("Account Executive Manager", "Backend Engineer Intern"), or a specialisation ("Enterprise
+# Account Executive", "Technical Product Manager"). A department ("Sales", "Professional Services"),
+# a work mode and a place are not: they are how a careers page prints the same job.
+_DIFFERENT_JOB = frozenset({
+    # seniority
+    "senior", "sr", "staff", "principal", "lead", "junior", "jr", "associate", "chief", "head", "vp",
+    "director", "manager", "intern", "assistant", "executive", "deputy", "founding", "president",
+    # another role
+    "internship", "specialist", "analyst", "engineer", "developer", "architect", "consultant",
+    "representative", "coordinator", "administrator", "officer", "scientist", "designer", "recruiter",
+    "trainee", "apprentice", "contractor", "contract", "temp", "temporary", "technician", "researcher",
+    "advisor", "writer", "programmer",
+    # a specialisation of the role
+    "enterprise", "strategic", "technical", "key", "group", "application", "applications", "field",
+    "inside", "outside", "named", "regional", "global", "commercial", "corporate", "midmarket", "mid",
+    "smb", "public", "federal", "government", "customer", "solutions",
+})
+_LEVEL_WORD = re.compile(r"^(?:i{1,3}|iv|v|vi|[1-9])$")
+MAX_PREFIX_WORDS, MAX_SUFFIX_WORDS = 3, 8      # a department; a work mode and a place
+
+
+def _title_words(title: str) -> list[str]:
+    return _WORDS.findall((title or "").lower().replace("&", " and "))
+
+
+def _contained(inner: str, outer: str) -> bool:
+    """``inner`` is the job's title and ``outer`` is that title with a department before it and a
+    work mode and place after it. A one-word title only ever matches itself. What ``outer`` adds
+    must be a department, a work mode or a place (see ``_DIFFERENT_JOB``), short, and not a
+    qualifier of the title itself ("Software Engineer, Infrastructure")."""
+    a = _title_words(inner)
+    text = (outer or "").lower().replace("&", " and ")
+    spans = [(m.group(), m.end()) for m in _WORDS.finditer(text)]
+    b = [word for word, _ in spans]
+    if len(a) < 2 or len(a) >= len(b):
+        return False
+    for start in range(len(b) - len(a) + 1):
+        if b[start:start + len(a)] != a:
+            continue
+        before, after = b[:start], b[start + len(a):]
+        if len(before) > MAX_PREFIX_WORDS or len(after) > MAX_SUFFIX_WORDS:
+            continue
+        if any(word in _DIFFERENT_JOB for word in before + after):
+            continue
+        if after and _LEVEL_WORD.match(after[0]):
+            continue
+        if text[spans[start + len(a) - 1][1]:].lstrip()[:1] in (",", ":", ";"):
+            continue
+        return True
+    return False
+
+
+def same_opening(a: str, b: str) -> bool:
+    return same_title(a, b) or _contained(a, b) or _contained(b, a)
+
+
+def _richness(posting: JobPosting) -> int:
+    """0 a job's own page (or its board's record), 1 an entry in the company's listing, 2 an entry
+    only a research claim named, 3 a lead no employer page confirmed. A richer record absorbs a
+    poorer one that names the same opening."""
+    external_id = posting.external_id or ""
+    if external_id.startswith(("research:", "search:")):
+        return 3
+    if external_id.startswith("entry:"):
+        via = (posting.raw.get("_csg_validation") or {}).get("discovered_via")
+        return 1 if via in (None, "careers_page") else 2
+    return 0
+
+
+def merge_listing_entries(postings: list[JobPosting]) -> list[JobPosting]:
+    """The postings with each opening once, the richest record kept (see above).
+
+    Only openings counted as current take part, and never a board's own records (``ats``): a board
+    is one source and is compared with the others by title elsewhere. A record absorbs at most one
+    record of each poorer kind (one listing entry, one research claim), so two openings with one
+    title (two cities) stay two. The closest wording pairs first, so "Enterprise Account Executive
+    Remote" goes to the page titled "Enterprise Account Executive", never to "Account Executive".
+    A record that is itself absorbed still accounts for the poorer record that names the same
+    opening: a page, its listing entry and a research claim are one."""
+    pool = [p for p in postings if p.source != "ats" and activity(p).status == ACTIVE]
+    words = [len(_title_words(p.title)) for p in pool]
+    pairs = sorted(
+        (abs(words[i] - words[j]), i, j)
+        for i in range(len(pool)) for j in range(len(pool))
+        if _richness(pool[i]) < _richness(pool[j]) and same_opening(pool[i].title, pool[j].title))
+    taken: set[tuple[int, int]] = set()        # (keeper, kind of record it has absorbed)
+    absorbed: set[int] = set()
+    for _, keeper, other in pairs:
+        kind = _richness(pool[other])
+        if (keeper, kind) in taken or other in absorbed:
+            continue
+        taken.add((keeper, kind))
+        absorbed.add(other)
+    gone = {id(pool[i]) for i in absorbed}
+    return [p for p in postings if id(p) not in gone]
 
 
 def identity_key(posting: JobPosting) -> tuple[str, str]:

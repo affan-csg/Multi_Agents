@@ -29,7 +29,7 @@ from openpyxl.styles import Font
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.worksheet import Worksheet
 
-from . import db, found_values, snapshots, handoff
+from . import db, found_values, handoff, job_display, snapshots
 from .db import SupabaseConn
 from .models import provenance_value, size_cell
 
@@ -51,6 +51,7 @@ COLUMNS = [
     ("revenue", "Revenue"),
     ("funding", "Funding"),
     ("ats_provider", "ATS Provider"),
+    ("job_source", "Job Source"),
     ("open_reqs", "Open Requisitions"),
     ("hiring_signal", "Hiring Signal"),
     ("careers_url", "Careers Page"),
@@ -149,6 +150,11 @@ def _sheets_for_run(conn: SupabaseConn, run_id: str) -> tuple[list[dict[str, Any
             "revenue": provenance_value(r.get("revenue")) or found_values.text(company, "revenue"),
             "funding": provenance_value(r.get("funding")) or found_values.text(company, "funding"),
             "ats_provider": r.get("ats_provider") or "",
+            # Where the open roles were actually found: the ATS board, or the careers page / web search
+            # that found them when the company has no board (blank only when nothing was found).
+            "job_source": job_display.discovery_source_label(
+                r.get("ats_provider") or (company.ats_provider if company else None),
+                r.get("job_discovery_method") or (company.job_discovery_method if company else None)) or "",
             "open_reqs": req_count if isinstance(req_count, (int, float)) else "",
             "hiring_signal": r.get("hiring_signal") or "",
             "careers_url": (company.careers_url if company else None) or "",

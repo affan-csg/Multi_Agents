@@ -57,7 +57,7 @@ export function CompanyDrawer({ runId, domain, onClose, onOpenFull }: Props) {
                 </span>
               )}
               {detail.company.industry && <span className="meta-chip">{detail.company.industry}</span>}
-              <AtsBadge provider={detail.company.ats_provider} />
+              <AtsBadge provider={detail.company.ats_provider} method={detail.company.job_discovery_method} />
               {detail.outreach_ready && (
                 <span className="meta-chip" title="Has a verified contact email">
                   <Icon name="send" size={14} />

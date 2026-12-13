@@ -38,7 +38,7 @@ from reportlab.platypus import (
     TableStyle,
 )
 
-from . import db, found_values, handoff
+from . import db, found_values, handoff, job_display
 from .db import SupabaseConn
 from .job_outcomes import readable_notes
 from .models import ProvenanceValue, size_text
@@ -172,7 +172,8 @@ def _build_story(detail: dict[str, Any], run_id: str) -> list:
         ("ATS Detected By", _esc(company.ats_detected_by) or "—"),
         ("Careers Page", _esc(company.careers_url) or "—"),
         ("Status", _esc(company.status)),
-        ("Job Discovery Method", _esc(company.job_discovery_method) or "unknown"),
+        ("Job Discovery Method", _esc(job_display.discovery_source_label(company.ats_provider, company.job_discovery_method)
+                                       or company.job_discovery_method) or "unknown"),
         ("Hiring Signal", _esc(company.hiring_signal) or "unknown"),
     ]
     if company.dq_reason:

@@ -55,7 +55,7 @@ const columns = [
     cell: (info) => <span className="cell-muted">{info.getValue() || "—"}</span>,
   }),
   columnHelper.accessor("ats_provider", {
-    header: "ATS",
+    header: "Job source",
     cell: (info) => {
       const row = info.row.original;
       if (!info.getValue() && row.hiring_signal === "unknown") {
@@ -65,7 +65,7 @@ const columns = [
           </span>
         );
       }
-      return <AtsBadge provider={info.getValue()} />;
+      return <AtsBadge provider={info.getValue()} method={row.job_discovery_method} />;
     },
   }),
   columnHelper.accessor((r) => metric(r, "req_count") ?? 0, {

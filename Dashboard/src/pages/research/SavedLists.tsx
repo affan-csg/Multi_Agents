@@ -72,7 +72,7 @@ export function SavedLists({ saved, loading, onUnsave, onOpen, onBrowse }: Props
                     </span>
                   )}
                   {item.company?.industry && <span className="meta-chip">{item.company.industry}</span>}
-                  <AtsBadge provider={item.company?.ats_provider ?? null} />
+                  <AtsBadge provider={item.company?.ats_provider ?? null} method={item.company?.job_discovery_method ?? null} />
                 </div>
 
                 <div className="saved-card-foot">

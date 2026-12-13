@@ -109,6 +109,22 @@ def _tail(title: str) -> str:
     return title_key(match.group(0)) if match else ""
 
 
+_WORD = re.compile(r"[a-z0-9]+")
+
+
+def _only_spelling_differs(a: str, b: str) -> bool:
+    """Titles that read alike differ only by a misspelling, never by a whole word.
+
+    A long title can score 0.95 with one word changed ("Account Executive, East" and "..., West"),
+    and those are two jobs. The same number of words is required, and a word that differs must be a
+    close spelling of the other ("Sofware" for "Software"), not another word."""
+    wa, wb = _WORD.findall(a.lower()), _WORD.findall(b.lower())
+    if len(wa) != len(wb):
+        return False
+    return all(x == y or (min(len(x), len(y)) >= 5 and difflib.SequenceMatcher(None, x, y).ratio() >= 0.85)
+               for x, y in zip(wa, wb))
+
+
 def same_title(a: str, b: str) -> bool:
     """The same job named twice, allowing for a location or team added to ONE of them.
 
@@ -127,7 +143,9 @@ def same_title(a: str, b: str) -> bool:
     la, lb = _LEVEL.search(a.strip()), _LEVEL.search(b.strip())
     if (la.group(1).upper() if la else None) != (lb.group(1).upper() if lb else None):
         return False
-    return difflib.SequenceMatcher(None, ka, kb).ratio() >= 0.95
+    if difflib.SequenceMatcher(None, ka, kb).ratio() < 0.95:
+        return False
+    return _only_spelling_differs(a, b)
 
 
 def find_title(title: str, shown: Iterable[str]) -> Optional[str]:

@@ -297,3 +297,85 @@ export function describeUnconfirmedCauses(outcomes: Record<string, number> | und
   add(outcomes.failed_technical_error, "with a technical error");
   return causes.length ? ` (${causes.join(", ")})` : "";
 }
+
+// --------------------------------------------------------------------------
+// where an opening came from, and what its link is
+//
+// Every posting keeps its own provenance (source, ats_provider, and the validation record's
+// discovered_via). These are the names a person is shown. They match
+// Research_Agent/src/csg/job_display.py (a Python test fails on drift).
+// --------------------------------------------------------------------------
+
+export const PROVIDER_NAME: Record<string, string> = {
+  greenhouse: "Greenhouse",
+  lever: "Lever",
+  ashby: "Ashby",
+  workday: "Workday",
+  smartrecruiters: "SmartRecruiters",
+  workable: "Workable",
+  bamboohr: "BambooHR",
+  rippling: "Rippling",
+  oracle: "Oracle Recruiting",
+  ukg: "UKG Pro Recruiting",
+  recruitee: "Recruitee",
+  breezy: "Breezy",
+};
+export const CAREERS_PAGE_LABEL = "Careers page";
+export const GOOGLE_SEARCH_LABEL = "Google Search";
+export const RESEARCH_LEAD_LABEL = "Research lead";
+
+export function providerName(provider: string | null | undefined): string | null {
+  if (!provider) return null;
+  return PROVIDER_NAME[provider.toLowerCase()] ?? provider.replace(/^./, (c) => c.toUpperCase());
+}
+
+/** Where a company's open roles were found, or null when nothing was found. */
+export function discoverySourceLabel(
+  atsProvider: string | null | undefined,
+  method: string | null | undefined,
+): string | null {
+  if (atsProvider) return providerName(atsProvider);
+  if (method === "careers_page") return CAREERS_PAGE_LABEL;
+  if (method === "web_search") return GOOGLE_SEARCH_LABEL;
+  return null;
+}
+
+export type UrlKind = "job" | "listing" | "none";
+
+export interface PostingLike {
+  source: "ats" | "careers_page" | "web_search";
+  ats_provider: string | null;
+  external_id: string;
+  title?: string;
+  url: string | null;
+  raw?: Record<string, unknown> | null;
+  /** Set by Research (job_display.py); derived here for an older Research that does not send them. */
+  source_label?: string;
+  url_kind?: UrlKind;
+}
+
+function foundVia(posting: PostingLike): string | undefined {
+  const validation = posting.raw?._csg_validation;
+  const via = validation && typeof validation === "object" ? (validation as Record<string, unknown>).discovered_via : undefined;
+  return typeof via === "string" ? via : undefined;
+}
+
+/** The source the opening was actually found through, not where it happens to be stored. */
+export function postingSourceLabel(posting: PostingLike): string {
+  if (posting.source_label) return posting.source_label;
+  if (posting.source === "ats") return providerName(posting.ats_provider) ?? "Job board";
+  const via = foundVia(posting);
+  if (via === "grounded_search") return GOOGLE_SEARCH_LABEL;
+  if (posting.source === "web_search") return via === undefined || via === "research_stage" ? RESEARCH_LEAD_LABEL : GOOGLE_SEARCH_LABEL;
+  return CAREERS_PAGE_LABEL;
+}
+
+/** Whether the address is the opening's own page or only a page that lists openings. */
+export function postingUrlKind(posting: PostingLike): UrlKind {
+  if (posting.url_kind) return posting.url_kind;
+  if (!posting.url || !/^https?:\/\//i.test(posting.url)) return "none";
+  if (posting.source === "ats") return "job";
+  if (posting.external_id.startsWith("entry:")) return "listing";
+  if (posting.external_id.startsWith("research:") || posting.external_id.startsWith("search:")) return "listing";
+  return "job";
+}

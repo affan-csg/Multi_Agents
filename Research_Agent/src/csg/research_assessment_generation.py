@@ -9,7 +9,7 @@ from datetime import datetime
 from typing import Any
 from urllib.parse import urlparse
 
-from . import claim_quality, db, evidence_strength
+from . import claim_quality, db, evidence_strength, job_display
 from .db import SupabaseConn
 from .models import Company, JobPosting, ProvenanceValue
 from .research_assessment import (
@@ -206,19 +206,28 @@ def _retrieved_at(posting: JobPosting) -> datetime | None:
     return posting.first_seen
 
 
+def _listing_only(posting: JobPosting) -> bool:
+    """The address is a page that lists openings, shared by every opening on it, not this one's own."""
+    return job_display.posting_url_kind(posting) == job_display.URL_LISTING
+
+
 def _role_link_evidence(posting: JobPosting) -> CompanyEvidence | None:
     validation = posting.raw.get("_csg_validation") or {}
     if not posting.url or not _has_url(posting.url) or validation.get("ownership") != "verified":
         return None
     source_name, source_type, evidence_status = _posting_source(posting)
+    listing = _listing_only(posting)
+    # Openings that share one listing address are still separate openings: the title tells them apart.
+    identity = {"domain": posting.domain, "url": posting.url, **({"title": posting.title} if listing else {})}
     return CompanyEvidence(
-        evidence_id=_stable_id("role_link", {"domain": posting.domain, "url": posting.url}),
+        evidence_id=_stable_id("role_link", identity),
         criterion="role_link",
         subject=posting.title or None,
         claim={
             "title": posting.title,
             "current": validation.get("current") == "verified",
             "practice_area": posting.practice_area,
+            **({"url_kind": job_display.URL_LISTING} if listing else {}),
         },
         evidence_status=evidence_status,
         confidence="high" if evidence_status == "verified" else "low",
@@ -240,7 +249,8 @@ def _service_fit_evidence(posting: JobPosting) -> CompanyEvidence | None:
     source_name, source_type, _ = _posting_source(posting)
     return CompanyEvidence(
         evidence_id=_stable_id("service_fit", {"url": posting.url, "practice": posting.practice_area,
-                                                "delivery_fit": posting.delivery_fit}),
+                                                "delivery_fit": posting.delivery_fit,
+                                                **({"title": posting.title} if _listing_only(posting) else {})}),
         criterion="service_fit",
         subject=posting.title or None,
         claim={"practice_area": posting.practice_area, "delivery_fit": posting.delivery_fit},

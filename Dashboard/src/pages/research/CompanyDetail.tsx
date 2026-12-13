@@ -7,6 +7,7 @@ import { HandoffStatus, withheldContactsMessage } from "../../components/Handoff
 import { HeldContacts } from "../../components/HeldContacts";
 import { CompanyLinks } from "../../components/CompanyLinks";
 import { JobDiscoveryStatus } from "../../components/JobDiscoveryStatus";
+import { OpenRolesTable } from "../../components/OpenRolesTable";
 import { ATS_UNKNOWN_TITLE, jobDiscoveryView, type JobDiscoveryInput } from "../../jobDiscovery";
 import { companyTypeLabel } from "./companyType";
 import { acceptedDepthValue, describeField } from "./fieldGaps";
@@ -136,7 +137,7 @@ export function CompanyDetail({ runId, domain, busy, onBack, onQualify, onContac
                   ATS unknown
                 </span>
               ) : (
-                <AtsBadge provider={company.ats_provider} />
+                <AtsBadge provider={company.ats_provider} method={company.job_discovery_method} />
               )}
               {detail.outreach_ready && (
                 <span className="meta-chip meta-chip--ready" title="Scored and qualified in this run, adequately evidenced, with a contact email">
@@ -439,53 +440,7 @@ export function CompanyDetail({ runId, domain, busy, onBack, onQualify, onContac
         {postings.length === 0 ? (
           <EmptyState icon="briefcase" message="No verified open roles to list." />
         ) : (
-          <div className="table-scroll">
-            <table className="mini-table">
-              <thead>
-                <tr>
-                  <th>Title</th>
-                  <th>Location</th>
-                  <th>Department</th>
-                  <th>Posted</th>
-                  <th>Practice Area</th>
-                  <th>Delivery</th>
-                  <th />
-                </tr>
-              </thead>
-              <tbody>
-                {postings.slice(0, 40).map((p) => (
-                  <tr key={p.external_id}>
-                    <td style={{ fontWeight: 550 }}>{p.title}</td>
-                    <td className="cell-muted">
-                      {p.location ? (
-                        <span className="meta-chip">
-                          <Icon name="pin" size={13} />
-                          {p.location}
-                        </span>
-                      ) : (
-                        "—"
-                      )}
-                    </td>
-                    <td className="cell-muted">{p.department || "—"}</td>
-                    <td className="cell-muted">{relativeTime(p.posted_at)}</td>
-                    <td className="cell-muted">{p.practice_area || "—"}</td>
-                    <td className="cell-muted">
-                      {p.delivery_fit ? (
-                         <span className="meta-chip">{p.delivery_fit}</span>
-                      ) : "—"}
-                    </td>
-                    <td>
-                      {p.url && (
-                        <a href={p.url} target="_blank" rel="noreferrer" style={{ color: "var(--text-faint)", display: "flex" }}>
-                          <Icon name="chevronRight" size={15} />
-                        </a>
-                      )}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+          <OpenRolesTable postings={postings} companyName={company.name || company.domain} />
         )}
       </div>
     </>

@@ -218,3 +218,51 @@ def _nothing_recorded(monkeypatch):
     Top-N selection. (A store that cannot be read stops an export; see test_selection_safety.py.)"""
     from csg import jobs
     monkeypatch.setattr(jobs, "get_run_checkpoint", lambda conn, run_id, key: None)
+
+
+# --- the actual job discovery source -------------------------------------------------------
+
+def _job_source_cell(monkeypatch, stub, *, ats_provider, method, company=ACME_COMPANY):
+    row = {**SCORE_ROW, "ats_provider": ats_provider, "job_discovery_method": method}
+    monkeypatch.setattr(db, "get_scores", lambda c, r: [row])
+    monkeypatch.setattr(db, "latest_scores_per_domain", lambda c: [row])
+    monkeypatch.setattr(db, "companies_by_domain", lambda c, d: {"acme.com": company} if company else {})
+    ws = export_excel.build_workbook(stub, "t1").active
+    keys = [k for k, _ in export_excel.COLUMNS]
+    values = {k: c.value for k, c in zip(keys, next(ws.iter_rows(min_row=2, max_row=2)))}
+    return values["job_source"], values["ats_provider"]
+
+
+def test_the_job_source_column_sits_beside_the_ats_provider_and_is_named(stub):
+    keys = [k for k, _ in export_excel.COLUMNS]
+    assert keys.index("job_source") == keys.index("ats_provider") + 1
+    assert dict(export_excel.COLUMNS)["job_source"] == "Job Source"
+
+
+@pytest.mark.parametrize("ats, method, label", [
+    ("greenhouse", "ats", "Greenhouse"),
+    ("workday", "ats", "Workday"),
+    ("ukg", "ats", "UKG Pro Recruiting"),
+    (None, "careers_page", "Careers page"),
+    (None, "web_search", "Google Search"),
+])
+def test_the_job_source_names_where_the_open_roles_were_found(monkeypatch, stub, ats, method, label):
+    source, ats_cell = _job_source_cell(monkeypatch, stub, ats_provider=ats, method=method)
+    assert source == label
+    assert (ats_cell or None) == ats          # the ATS column keeps its own meaning: a board, or blank
+
+
+def test_a_company_with_no_roles_found_has_a_blank_job_source_not_a_made_up_one(monkeypatch, stub):
+    assert _job_source_cell(monkeypatch, stub, ats_provider=None, method="unknown")[0] in (None, "")
+    assert _job_source_cell(monkeypatch, stub, ats_provider=None, method=None)[0] in (None, "")
+
+
+def test_the_job_source_falls_back_to_the_stored_company_when_the_score_row_lacks_it(monkeypatch, stub):
+    stored = Company(domain="acme.com", name="Acme Data", job_discovery_method="careers_page")
+    row = {k: v for k, v in SCORE_ROW.items() if k not in ("ats_provider", "job_discovery_method")}
+    monkeypatch.setattr(db, "get_scores", lambda c, r: [row])
+    monkeypatch.setattr(db, "latest_scores_per_domain", lambda c: [row])
+    monkeypatch.setattr(db, "companies_by_domain", lambda c, d: {"acme.com": stored})
+    ws = export_excel.build_workbook(stub, "t1").active
+    keys = [k for k, _ in export_excel.COLUMNS]
+    assert {k: c.value for k, c in zip(keys, next(ws.iter_rows(min_row=2, max_row=2)))}["job_source"] == "Careers page"

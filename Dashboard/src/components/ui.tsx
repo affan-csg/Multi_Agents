@@ -1,4 +1,5 @@
 import type { CSSProperties, ReactNode } from "react";
+import { discoverySourceLabel } from "../jobDiscovery";
 
 export function Icon({ name, size = 16, className }: { name: IconName; size?: number; className?: string }) {
   return (
@@ -104,12 +105,16 @@ const ATS_COLORS: Record<string, string> = {
   oracle: "#c74634",
 };
 
-export function AtsBadge({ provider }: { provider: string | null }) {
-  if (!provider) return <span className="cell-muted">—</span>;
+/** Where a company's open roles were found: its ATS board, or the careers page / web search that
+ *  found them when it has no board. A dash only when nothing is known. */
+export function AtsBadge({ provider, method }: { provider: string | null; method?: string | null }) {
+  const label = discoverySourceLabel(provider, method);
+  if (!label) return <span className="cell-muted">—</span>;
+  const color = provider ? ATS_COLORS[provider.toLowerCase()] : method === "careers_page" ? "#0ea5e9" : "#f59e0b";
   return (
-    <span className="ats-badge">
-      <span className="ats-dot" style={{ background: ATS_COLORS[provider.toLowerCase()] || "#8e96a8" }} />
-      {provider}
+    <span className="ats-badge" title={provider ? `Open roles read from the ${label} job board` : `Open roles found through: ${label}`}>
+      <span className="ats-dot" style={{ background: color || "#8e96a8" }} />
+      {label}
     </span>
   );
 }

@@ -61,7 +61,7 @@ from urllib.parse import urlparse
 
 from . import ats, job_search, parent_board, recency, research_jobs
 from .aliases import official_aliases, stored_aliases
-from .ats._common import parse_dt, strip_html
+from .ats._common import parse_dt, parse_listed_date, strip_html
 from .http import Fetcher, observed_fetches
 from .job_links import (
     Anchor, SectionEntry, anchors, board_scope, has_apply_control, is_external_board_host, is_job_link, is_listing_link, jsonld_jobs,
@@ -70,6 +70,7 @@ from .job_links import (
 from .models import Company, JobPosting
 from .posting_validation import (
     GUESSED_BOARD, LINKED_BOARD, NAMED_BOARD, identity_key, is_current_validated_posting,
+    merge_listing_entries,
 )
 from .usage_tracker import classify_error
 
@@ -230,6 +231,18 @@ def _organization_name(item: dict) -> Optional[str]:
     return str(value) if value else None
 
 
+_COUNTRY_CODES = {"US": "United States", "USA": "United States", "U.S.": "United States",
+                  "U.S.A.": "United States", "UK": "United Kingdom", "GB": "United Kingdom"}
+
+
+def _country_name(value: Any) -> Optional[str]:
+    """schema.org gives a country as text, a code or a {"name": ...} object."""
+    if isinstance(value, dict):
+        value = value.get("name")
+    text = str(value).strip() if value else ""
+    return _COUNTRY_CODES.get(text.upper(), text) or None
+
+
 def _jsonld_to_posting(company: Company, item: dict, url: str,
                        aliases: tuple[str, ...] = ()) -> Optional[JobPosting]:
     title = item.get("title")
@@ -244,16 +257,25 @@ def _jsonld_to_posting(company: Company, item: dict, url: str,
     if isinstance(first, dict):
         addr = first.get("address")
         if isinstance(addr, dict):
-            loc = ", ".join(str(v) for v in (addr.get("addressLocality"), addr.get("addressRegion")) if v)
+            # The country is part of where the job is: regional hiring is read from it.
+            loc = ", ".join(str(v) for v in (addr.get("addressLocality"), addr.get("addressRegion"),
+                                             _country_name(addr.get("addressCountry"))) if v)
 
     external_id = item.get("identifier")
     if isinstance(external_id, dict):
         external_id = external_id.get("value")
+    source_job_id = str(external_id) if external_id else None
     if not external_id:
         digest = hashlib.sha256(f"{title}|{item.get('url') or url}".encode("utf-8")).hexdigest()[:16]
         external_id = f"jsonld:{digest}"
 
     closes = item.get("validThrough")
+    raw: dict[str, Any] = {"validThrough": closes} if isinstance(closes, str) else {}
+    if source_job_id:
+        raw["source_job_id"] = source_job_id      # the employer's own number for the job; kept when the id is re-keyed
+    listed = item.get("datePosted")
+    if isinstance(listed, str) and parse_dt(listed) is None and parse_listed_date(listed) is not None:
+        raw["date_posted_text"] = listed.strip()  # the page's own wording ("Posting Date: 11/19/2026")
     return JobPosting(
         domain=company.domain, ats_provider=None, source="careers_page",
         external_id=str(external_id), title=str(title),
@@ -261,9 +283,9 @@ def _jsonld_to_posting(company: Company, item: dict, url: str,
         location=loc or None,
         employment_type=item.get("employmentType") if isinstance(item.get("employmentType"), str) else None,
         url=item.get("url") or url,
-        posted_at=parse_dt(item.get("datePosted")),
+        posted_at=parse_listed_date(item.get("datePosted")),
         description=strip_html(item.get("description")),
-        raw={"validThrough": closes} if isinstance(closes, str) else {},
+        raw=raw,
     )
 
 
@@ -698,6 +720,15 @@ def _merge(run: _Run) -> list[JobPosting]:
     openings with one title stay two). A confirmed opening is never displaced by
     an unconfirmed one."""
     groups = [_deduplicate_postings(g) for g in (run.ats, run.careers, run.research, run.grounded)]
+    # A careers page's listing text and the job's own page (or a research claim the listing confirmed)
+    # are one opening: the richest record is kept, so the stored view counts what this counted.
+    own_sources = [p for g in groups[1:] for p in g]
+    kept = {id(p) for p in merge_listing_entries(own_sources)}
+    for index in range(1, len(groups)):
+        before = len(groups[index])
+        groups[index] = [p for p in groups[index] if id(p) in kept]
+        for _ in range(before - len(groups[index])):
+            run.drop("listing_entry_merged")
     merged: list[JobPosting] = []
     held: list[str] = []
     for confirmed in (True, False):

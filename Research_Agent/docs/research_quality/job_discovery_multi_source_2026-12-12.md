@@ -120,3 +120,44 @@ Outreach, schemas. The search stays off (`RESEARCH_JOB_SEARCH=false`).
 Deploy order: (1) the compatibility release (the `AtsProvider` line and its test); (2) this release. Rolling back from (2)
 to (1) is safe for every board value this release writes. Rolling back to the release before (1) is not, for UKG,
 Recruitee and Breezy rows.
+
+## Source-independent job display (2026-12-13)
+
+Regression: DataRobot (careers page, no job board). Its job pages say `validThrough: 1970-02-01`, so every job read from
+its own page was dropped as "closed"; the page listed only the listing text, every entry linking to the same generic page,
+with no location, and Hiring Models collapsed ten roles into one link and found no regional evidence.
+
+| Rule | Where |
+|---|---|
+| An expiry before 2000 is a placeholder: it neither keeps a job open nor closes it. A real past date, or a closed status, still closes it | `posting_validation._explicitly_closed`, `EARLIEST_REAL_EXPIRY` |
+| A careers page's listing entry, a research role the listing confirmed, and the job's own page are one opening; the richest record (its own page > listing entry > research claim) is kept; one record absorbs one other; a seniority or level word, or a one-word title, makes it another job; a job board's records are never merged by this rule | `posting_validation.merge_listing_entries`, used by `jobs_discovery._merge` (ledger `dropped.listing_entry_merged`) and `db.get_validated_postings` (so rows stored before the rule are read the same way) |
+| A JSON-LD job keeps the page's country in its location ("Boston, United States") and the employer's own number in `raw.source_job_id` | `jobs_discovery._jsonld_to_posting` |
+| Every posting says where it was found (`source_label`: Greenhouse, Workday ..., Careers page, Google Search, Research lead) and whether its address is the opening's own page or only a page that lists openings (`url_kind`: job, listing, none) | `job_display.py`; the company API adds both to each posting; the Dashboard (`jobDiscovery.ts`) shows them and derives them for an older Research |
+| A company is labelled by its ATS, else by the method that found its roles; a dash only when nothing is known | `AtsBadge` (company page, list, drawer, saved lists); the PDF's discovery method |
+| Openings that share one listing address are separate evidence in the assessment (the title tells them apart), marked `url_kind: listing` | `research_assessment_generation._role_link_evidence` |
+| The company page lists every verified opening (it stopped at 40) with title (a link only when it is the job's own page), company, location, source, posted date and link; a listing address is labelled "Listing page" | `OpenRolesTable.tsx` |
+
+Not changed: scoring, qualification, Outreach, schemas, stored scores and ledgers, snapshot history, the CSV/JSONL
+contract. Stored rows are not rewritten and no company is re-researched: the page, the API and the next assessment read
+existing rows through the new rule; a company's stored score, ledger count and last assessment keep what that run recorded
+until it is researched again.
+
+### Follow-up: printed dates, Excel source, title rules (2026-12-13)
+
+* **Printed posting dates.** A JSON-LD `datePosted` that is not ISO ("Posting Date: 11/19/2026") is read by
+  `ats._common.parse_listed_date`. A slashed date is read only when its order is certain: a number above 12 settles it
+  (`11/19/2026` month first, `19/11/2026` day first) and so do two equal numbers (`03/03/2026`). `03/04/2026` could be 4 March
+  or 3 April, so it is no date (the job stays undated, as before dates were read) -- a guess could move a job across the 45-day
+  freshness cut-off. Text with no possible date is no date. No caller establishes a source's date format, so none is assumed. When a date is read, the page's wording is kept in
+  `raw.date_posted_text`. The date is judged by the same freshness rule as an ISO date, so a careers-page job posted more than
+  45 days ago is no longer counted as current once its date is readable.
+* **Excel.** A "Job Source" column sits beside "ATS Provider" (Greenhouse, Workday, Careers page, Google Search ...; blank only
+  when no roles were found). "ATS Provider" keeps its meaning (a board, or blank). CSV and JSONL are unchanged.
+* **Title rules, reviewed against pairs that must stay two jobs.** Found and fixed: the existing fuzzy match
+  (`research_jobs.same_title`, ratio >= 0.95) merged "Account Executive, East" with "..., West"; it now needs the same number of
+  words and only a close misspelling of a word. The listing/page merge (`posting_validation._contained`) no longer merges a title
+  with a more senior, other-role or specialised one ("Enterprise ...", "Technical ...", "... Intern", "... Manager"), a title
+  with a comma qualifier ("Software Engineer, Infrastructure"), or one with a long prefix or suffix; the closest wording pairs
+  first; a page absorbs at most one listing entry and one research claim. Residual: a department word and a specialisation word
+  cannot be told apart by wording, so "Support Engineer" still merges with a listing entry "Sales Support Engineer" and
+  "Marketing Manager" with "Product Marketing Manager" when only one has a page of its own (one opening undercounted at worst).

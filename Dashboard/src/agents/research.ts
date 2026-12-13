@@ -578,6 +578,12 @@ export interface CompanyDetail {
     description: string;
     delivery_fit: string | null;
     practice_area: string | null;
+    /** Provenance Research keeps on every posting (validation record, discovered_via, source_job_id ...). */
+    raw?: Record<string, unknown> | null;
+    /** Set by Research (job_display.py): where it was found, and whether `url` is the opening's own
+     *  page or only a page that lists openings. Older Research versions do not send them. */
+    source_label?: string;
+    url_kind?: "job" | "listing" | "none";
   }>;
   qualification: {
     pain_summary: string;
