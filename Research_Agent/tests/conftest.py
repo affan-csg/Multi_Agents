@@ -14,6 +14,16 @@ def disable_external_gemini_scheduler(monkeypatch, request):
     monkeypatch.setattr(gemini_queue, "_record", lambda *_args, **_kwargs: {"current_rpm": 0.5})
 
 
+# --- ATS detection retry delay -----------------------------------------------
+# A board check that failed on a throttle or an outage is asked once more after a pause
+# (csg.ats.diagnostics). Tests answer 429/5xx from fakes, so they never wait for it.
+
+@pytest.fixture(autouse=True)
+def no_ats_retry_wait(monkeypatch):
+    from csg.ats import diagnostics
+    monkeypatch.setattr(diagnostics, "RETRY_DELAY_SECONDS", 0)
+
+
 # --- Snapshot lineage stand-in ----------------------------------------------
 # Tests whose fake database has no migration-017 functions opt in to this. The
 # real behaviour is covered by test_snapshots.py and, against a disposable

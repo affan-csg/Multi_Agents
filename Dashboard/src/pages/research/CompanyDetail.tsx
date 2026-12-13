@@ -8,7 +8,7 @@ import { HeldContacts } from "../../components/HeldContacts";
 import { CompanyLinks } from "../../components/CompanyLinks";
 import { JobDiscoveryStatus } from "../../components/JobDiscoveryStatus";
 import { OpenRolesTable } from "../../components/OpenRolesTable";
-import { ATS_UNKNOWN_TITLE, jobDiscoveryView, type JobDiscoveryInput } from "../../jobDiscovery";
+import { ATS_UNKNOWN_TITLE, atsCandidate, jobDiscoveryView, type JobDiscoveryInput } from "../../jobDiscovery";
 import { companyTypeLabel } from "./companyType";
 import { acceptedDepthValue, describeField } from "./fieldGaps";
 
@@ -131,10 +131,10 @@ export function CompanyDetail({ runId, domain, busy, onBack, onQualify, onContac
               {!company.ats_provider && company.hiring_signal === "unknown" ? (
                 <span
                   className="meta-chip"
-                  title={ATS_UNKNOWN_TITLE}
+                  title={atsCandidate(company)?.title ?? ATS_UNKNOWN_TITLE}
                 >
                   <Icon name="chart" size={14} />
-                  ATS unknown
+                  {atsCandidate(company)?.label ?? "ATS unknown"}
                 </span>
               ) : (
                 <AtsBadge provider={company.ats_provider} method={company.job_discovery_method} />

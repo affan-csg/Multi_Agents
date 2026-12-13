@@ -340,6 +340,41 @@ export function discoverySourceLabel(
   return null;
 }
 
+/** A job board detection saw but could not confirm as the company's. A label for a person to read:
+ *  it is never the company's ATS, is never counted and changes no job data. */
+export interface AtsCandidate {
+  label: string;
+  title: string;
+}
+
+const CANDIDATE_STATE_TITLE: Record<string, string> = {
+  unproven_openings:
+    "A board with this name lists openings, but nothing shows it belongs to this company, so none were counted.",
+  cited_empty: "Research cited a board at this address; it lists no openings now, so nothing was counted.",
+  cited_unproven: "Research cited a board at this address, but nothing shows it is this company's, so nothing was counted.",
+  unreachable: "The company's pages point to this board, but it could not be read (refused, throttled or unavailable).",
+  rejected: "The company's pages point to this board, but it answered our request with an error, so it could not be read.",
+};
+
+/** `research_outcomes._ats_detection.ats_candidate`, when there is one and the company has no ATS recorded. */
+export function atsCandidate(input: {
+  ats_provider?: string | null;
+  research_outcomes?: Record<string, unknown> | null;
+}): AtsCandidate | null {
+  if (input.ats_provider) return null;
+  const record = input.research_outcomes?._ats_detection;
+  const raw = record && typeof record === "object" ? (record as Record<string, unknown>).ats_candidate : null;
+  if (!raw || typeof raw !== "object") return null;
+  const candidate = raw as Record<string, unknown>;
+  const name = providerName(typeof candidate.provider === "string" ? candidate.provider : null);
+  if (!name) return null;
+  const state = typeof candidate.state === "string" ? candidate.state : "";
+  return {
+    label: `${name} (unconfirmed)`,
+    title: `${CANDIDATE_STATE_TITLE[state] ?? "Seen, but not confirmed as this company's board."} ${NOT_A_ZERO}`,
+  };
+}
+
 export type UrlKind = "job" | "listing" | "none";
 
 export interface PostingLike {

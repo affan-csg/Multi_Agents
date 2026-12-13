@@ -42,6 +42,18 @@ describe("job discovery wording on the pages", () => {
     expect(page).not.toContain("postings.length} total");
   });
 
+  it("the company page names a seen-but-unconfirmed board only in the ATS-unknown chip, never as the ATS", () => {
+    const page = read("pages/research/CompanyDetail.tsx");
+    expect(page).toContain("atsCandidate(company)");
+    expect(page).toMatch(/!company\.ats_provider && company\.hiring_signal === "unknown"/);
+    // The badge for a recorded ATS is untouched, and nothing hands it a candidate.
+    expect(page).toMatch(/<AtsBadge provider=\{company\.ats_provider\} method=\{company\.job_discovery_method\}/);
+    expect(page).not.toMatch(/<AtsBadge[^>]*atsCandidate/);
+    for (const { file, text } of sources) {
+      if (file !== "pages/research/CompanyDetail.tsx" && file !== "jobDiscovery.ts") expect(text, file).not.toContain("atsCandidate(");
+    }
+  });
+
   it("the notes are always passed through readableNotes", () => {
     expect(read("components/JobDiscoveryStatus.tsx")).toContain("readableNotes(input.job_discovery_notes)");
     for (const { file, text } of sources) {

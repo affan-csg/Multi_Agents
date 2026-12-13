@@ -136,8 +136,9 @@ async def _process_one(
     # Stored tokens are hints only: the source page and owner token are
     # revalidated on every run before any board postings are admitted. Addresses
     # research cited for this company's hiring are leads for it (Workday, UKG, ...).
-    ats_result: Optional[tuple] = await ats.detect_for_company(
-        fetcher, company, lead_urls=research_jobs.lead_urls(company))
+    with ats.diagnostics.recording() as detection_log:
+        ats_result: Optional[tuple] = await ats.detect_for_company(
+            fetcher, company, lead_urls=research_jobs.lead_urls(company))
     if ensure_owned:
         ensure_owned()
 
@@ -155,9 +156,12 @@ async def _process_one(
         db.upsert_company(conn, company)
         conn.commit()
 
-    job_result = await discover_jobs(
-        fetcher, company, ats_result,
-        **_accepted_kwargs(discover_jobs, searcher=searcher, run_id=run_id, checkpoint=checkpoint))
+    # The same record continues through job discovery: the board scans of job pages and the board
+    # reads it does are what finds (or fails to find) a board detection did not.
+    with ats.diagnostics.recording(detection_log):
+        job_result = await discover_jobs(
+            fetcher, company, ats_result,
+            **_accepted_kwargs(discover_jobs, searcher=searcher, run_id=run_id, checkpoint=checkpoint))
     if ensure_owned:
         ensure_owned()
 
@@ -169,6 +173,9 @@ async def _process_one(
     company.job_source = job_result.source
     company.hiring_signal = job_result.hiring_signal
     company.job_discovery_notes = job_result.notes
+    # What detection tried and saw, and any board seen but not confirmed (a label for a person to
+    # read; it is not an ATS, is never counted and changes nothing recorded above).
+    ats.diagnostics.attach(company, detection_log, ats_result=ats_result, ledger=getattr(job_result, "ledger", None))
 
     stats.job_discovery_methods[job_result.method] = stats.job_discovery_methods.get(job_result.method, 0) + 1
     outcome = getattr(job_result, "outcome", None)

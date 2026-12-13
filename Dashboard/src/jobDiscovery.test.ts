@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  ATS_UNKNOWN_TITLE, NOT_A_ZERO, OUTCOME_LABEL, UNCONFIRMED_JOBS_HINT, describeJobDiscoveryRun,
+  ATS_UNKNOWN_TITLE, NOT_A_ZERO, atsCandidate, OUTCOME_LABEL, UNCONFIRMED_JOBS_HINT, describeJobDiscoveryRun,
   describeUnconfirmedCauses, isOutcome, jobDiscoveryView, readableNotes, type JobDiscoveryInput,
 } from "./jobDiscovery";
 
@@ -187,5 +187,41 @@ describe("run statistics", () => {
   it("splits the companies without a confirmed signal by cause", () => {
     expect(describeUnconfirmedCauses({ incomplete_sources_inaccessible: 5, no_open_jobs_found: 2, failed_technical_error: 1, verified_ats: 9 }))
       .toBe(" (5 with sources that could not be read or a web search that was not run, 2 where nothing was found, 1 with a technical error)");
+  });
+});
+
+describe("a board seen but not confirmed", () => {
+  const seen = (state: string, provider = "rippling") => ({
+    ats_provider: null,
+    research_outcomes: { _ats_detection: { version: 1, attempts: [], ats_candidate: { provider, token: "t", state } } },
+  });
+
+  it("is named for a person to read, marked unconfirmed, and never as the company's ATS", () => {
+    const candidate = atsCandidate(seen("unproven_openings"));
+    expect(candidate?.label).toBe("Rippling (unconfirmed)");
+    expect(candidate?.title).toMatch(/none were counted/i);
+    expect(candidate?.title).toContain(NOT_A_ZERO);
+  });
+
+  it("says why for a board that could not be read", () => {
+    expect(atsCandidate(seen("unreachable", "workday"))?.title).toMatch(/could not be read/i);
+  });
+
+  it("says a linked board answered our request with an error, and still never calls it the company's ATS", () => {
+    const candidate = atsCandidate(seen("rejected", "workday"));
+    expect(candidate?.label).toBe("Workday (unconfirmed)");
+    expect(candidate?.title).toMatch(/answered our request with an error/i);
+    expect(candidate?.title).toContain(NOT_A_ZERO);
+  });
+
+  it("falls back to a general note for a state this version does not know", () => {
+    expect(atsCandidate(seen("a_new_state"))?.title).toMatch(/not confirmed as this company's board/i);
+  });
+
+  it("is not shown when an ATS is recorded or nothing was seen", () => {
+    expect(atsCandidate({ ...seen("cited_empty"), ats_provider: "greenhouse" })).toBeNull();
+    expect(atsCandidate({ ats_provider: null, research_outcomes: { _ats_detection: { version: 1, attempts: [] } } })).toBeNull();
+    expect(atsCandidate({ ats_provider: null, research_outcomes: null })).toBeNull();
+    expect(atsCandidate({ ats_provider: null, research_outcomes: { _ats_detection: { ats_candidate: { state: "x" } } } })).toBeNull();
   });
 });

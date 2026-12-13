@@ -63,7 +63,7 @@ from ..aliases import official_aliases, stored_aliases
 from ..http import Fetcher
 from ..models import AtsProvider, Company, JobPosting
 from . import (
-    ashby, bamboohr, breezy, greenhouse, lever, oracle, ownership, recruitee, rippling,
+    ashby, bamboohr, breezy, diagnostics, greenhouse, lever, oracle, ownership, recruitee, rippling,
     smartrecruiters, ukg, workable, workday,
 )
 
@@ -129,7 +129,11 @@ BOARD_LINK_PATTERNS: dict[str, list[re.Pattern[str]]] = {
         re.compile(r"([a-zA-Z0-9_-]+)\.workable\.com", re.I),
     ],
     "bamboohr": [re.compile(r"([a-zA-Z0-9_-]+)\.bamboohr\.com", re.I)],
-    "rippling": [re.compile(r"ats\.rippling\.com/([a-zA-Z0-9_-]+)/jobs", re.I)],
+    "rippling": [
+        re.compile(r"ats\.rippling\.com/([a-zA-Z0-9_-]+)/jobs", re.I),
+        # The same board under a language prefix: ats.rippling.com/en-GB/<token>/jobs.
+        re.compile(r"ats\.rippling\.com/[a-z]{2}(?:-[A-Za-z]{2})?/([a-zA-Z0-9_-]+)/jobs", re.I),
+    ],
     "recruitee": [re.compile(r"([a-zA-Z0-9_-]+)\.recruitee\.com", re.I)],
     "breezy": [re.compile(r"([a-zA-Z0-9_-]+)\.breezy\.hr", re.I)],
 }
@@ -156,6 +160,16 @@ TOKEN_BLOCKLIST = {"embed", "job_board", "for", "www", "api", "jobs", "careers"}
 # benefits, not just Workday sites), one hop deep to keep this bounded.
 _SUBPAGE_LINK_RE = re.compile(r'href=["\']([^"\']+)["\']', re.I)
 _SUBPAGE_HINT_RE = re.compile(r"(open[-_]?positions|job[-_]?listings?|current[-_]?openings|all[-_]?jobs|view[-_]?jobs)", re.I)
+# Other names careers sites give the page that holds the board ("/job-postings/", "/open-roles").
+# Tried after the names above, so a page that uses both is followed the way it always was.
+_SUBPAGE_EXTRA_HINT_RE = re.compile(
+    r"(job[-_]?postings?|job[-_]?openings?|open[-_]?roles?|current[-_]?jobs|search[-_]?jobs|career[-_]?opportunities"
+    r"|(?:^|/)(?:jobs|openings|positions)/?(?:[?#].*)?$)", re.I)
+# A page of the company's own that research cited for its hiring is read for a board link too.
+_JOBS_PAGE_PATH_RE = re.compile(
+    r"/(?:careers?|jobs?|job[-_]?postings?|job[-_]?openings?|openings?|open[-_]?(?:roles?|positions?)"
+    r"|join(?:[-_]us)?|work[-_]with[-_]us)(?:[-_/]|$)", re.I)
+MAX_CITED_PAGES = 3
 MAX_SUBPAGES = 3
 # Cited board addresses checked per company; each is one verification request.
 MAX_LEAD_BOARDS = 6
@@ -164,15 +178,28 @@ MAX_LEAD_BOARDS = 6
 _ORACLE_SITE_PATH = re.compile(r"/(?:sites/[A-Za-z0-9_-]+/(?:jobs?|requisitions)|hcmUI/CandidateExperience)(?:[/?#]|$)")
 
 
+def _is_own_jobs_page(url: str, own_hosts: tuple[str, ...]) -> bool:
+    """An address on one of the company's own hosts whose path says it is about jobs."""
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower().removeprefix("www.")
+    if parsed.scheme not in ("http", "https") or not host:
+        return False
+    if not any(host == d or host.endswith(f".{d}") for d in own_hosts):
+        return False
+    return bool(_JOBS_PAGE_PATH_RE.search(parsed.path or ""))
+
+
 def _candidate_subpages(base_url: str, body: str) -> list[str]:
     """Same-domain links out of `body` whose path looks like a job listing
     page, not the board link itself (that's what BOARD_LINK_PATTERNS/
     workday.LINK_RE already catch) -- e.g. "/careers/open-positions/"."""
     domain = urlparse(base_url).netloc
-    out: list[str] = []
-    seen: set[str] = set()
+    strong: list[str] = []
+    extra: list[str] = []
+    seen: set[str] = {base_url}
     for href in _SUBPAGE_LINK_RE.findall(body):
-        if not _SUBPAGE_HINT_RE.search(href):
+        named = bool(_SUBPAGE_HINT_RE.search(href))
+        if not named and not _SUBPAGE_EXTRA_HINT_RE.search(href):
             continue
         url = href if "://" in href else f"https://{domain}{href if href.startswith('/') else '/' + href}"
         if urlparse(url).netloc != domain:
@@ -180,10 +207,8 @@ def _candidate_subpages(base_url: str, body: str) -> list[str]:
         if url in seen:
             continue
         seen.add(url)
-        out.append(url)
-        if len(out) >= MAX_SUBPAGES:
-            break
-    return out
+        (strong if named else extra).append(url)
+    return (strong + extra)[:MAX_SUBPAGES]
 
 
 def normalize_domain(raw: str) -> str:
@@ -327,7 +352,8 @@ async def _scan_body_for_board(
                 # API before acceptance.
                 if not any(_board_token_related(provider, token, d, name) for d in (domain, *aliases)):
                     continue
-                if await ADAPTERS[provider].verify(fetcher, token):
+                if await diagnostics.checked_verify(fetcher, ADAPTERS[provider], provider, token,
+                                                    step="careers_page", address=url):
                     return provider, token, "careers_page", url
 
     for m in workday.LINK_RE.finditer(body):
@@ -335,13 +361,13 @@ async def _scan_body_for_board(
         token = workday.encode_token(tenant, shard, site)
         if not any(_board_token_related("workday", token, d, name) for d in (domain, *aliases)):
             continue
-        if await workday.verify(fetcher, token):
+        if await diagnostics.checked_verify(fetcher, workday, "workday", token, step="careers_page", address=url):
             return "workday", token, "careers_page", url
 
     for token in ukg.links(body):
         if not any(_board_token_related("ukg", token, d, name) for d in (domain, *aliases)):
             continue
-        if await ukg.verify(fetcher, token):
+        if await diagnostics.checked_verify(fetcher, ukg, "ukg", token, step="careers_page", address=url):
             return "ukg", token, "careers_page", url
 
     # Oracle's host does not name the company; the link on the company's own page does.
@@ -353,7 +379,7 @@ async def _scan_body_for_board(
         named = [t for t in linked if await oracle.names_company(fetcher, t, wanted)]
         linked = named + [t for t in linked if t not in named]
     for token in linked:
-        if await oracle.verify(fetcher, token):
+        if await diagnostics.checked_verify(fetcher, oracle, "oracle", token, step="careers_page", address=url):
             return "oracle", token, "careers_page", url
 
     return None
@@ -374,6 +400,7 @@ async def _scan_urls(
             status, body, final_url = await get_page(url)
         else:
             status, body = await fetcher.get(url)
+        diagnostics.record_page(url, status, body, final_url)
         if status != 200 or not body:
             continue
         # A careers address that redirects straight to a hosted board names the
@@ -466,9 +493,17 @@ async def detect_for_company(
         leads.insert(0, (company.ats_provider, company.ats_token, company.careers_url or ""))
     # Read only if they are on the company's own domain (see detect).
     oracle_pages = list(dict.fromkeys(str(u) for u in cited if u and _ORACLE_SITE_PATH.search(str(u))))
+    # The company's own jobs pages that research cited ("/job-postings/") are read for a board
+    # link like its careers page is. ``detect`` still reads only addresses on the company's own hosts.
+    known_aliases = tuple(stored_aliases(company))
+    own_hosts = tuple(d.lower().removeprefix("www.") for d in (company.domain, *known_aliases))
+    cited_pages = [
+        url for url in dict.fromkeys(str(u) for u in cited if u)
+        if _is_own_jobs_page(url, own_hosts) and url not in oracle_pages
+    ][:MAX_CITED_PAGES]
     extra = {
-        "known_aliases": tuple(stored_aliases(company)),
-        "known_pages": (*(site.get("careers_pages") or ()), *oracle_pages[:MAX_SUBPAGES]),
+        "known_aliases": known_aliases,
+        "known_pages": (*(site.get("careers_pages") or ()), *oracle_pages[:MAX_SUBPAGES], *cited_pages),
         "stored_board": stored,
         "hint_tokens": tuple(hints),
         "oracle_hints": tuple(oracle_hints),
@@ -529,8 +564,9 @@ async def detect(
     # the board still answers with openings. ---
     if stored_board:
         provider, token = stored_board
-        if await ADAPTERS[provider].verify(fetcher, token):
-            if await ADAPTERS[provider].fetch(fetcher, domain, token):
+        if await diagnostics.checked_verify(fetcher, ADAPTERS[provider], provider, token, step="stored_board"):
+            if await diagnostics.checked_fetch(fetcher, ADAPTERS[provider], provider, domain, token,
+                                               step="stored_board_fetch"):
                 return provider, token, "careers_page", careers_url
 
     # --- 1e. an Oracle board from an earlier run or among the research sources,
@@ -606,10 +642,13 @@ async def _cited_board(
             related.append((provider, token, url, named))
     for provider, token, url, named in related[:MAX_LEAD_BOARDS]:
         try:
-            if not await ADAPTERS[provider].verify(fetcher, token):
+            if not await diagnostics.checked_verify(fetcher, ADAPTERS[provider], provider, token,
+                                                    step="cited_lead", address=url):
                 continue
-            postings = await ADAPTERS[provider].fetch(fetcher, domain, token)
-        except Exception:
+            postings = await diagnostics.checked_fetch(fetcher, ADAPTERS[provider], provider, domain, token,
+                                                       step="cited_lead_fetch")
+        except Exception as exc:
+            diagnostics.note_failure("cited_lead", provider, token, exc, url)
             continue
         proven = (named and provider in TENANT_ASSIGNED) or await ownership.proof(
             fetcher, provider, token, owned, [name or ""], postings) is not None
@@ -671,12 +710,13 @@ async def _probe_boards(
         for provider in PROBEABLE_PROVIDERS:
             if not any(_board_matches_company(provider, token, d, name) for d in owned):
                 continue
-            if not await ADAPTERS[provider].verify(fetcher, token):
+            if not await diagnostics.checked_verify(fetcher, ADAPTERS[provider], provider, token, step="token_probe"):
                 continue
             if await _probed_board_is_foreign(fetcher, provider, token, owned, name):
                 continue
             try:
-                postings = await ADAPTERS[provider].fetch(fetcher, domain, token)
+                postings = await diagnostics.checked_fetch(fetcher, ADAPTERS[provider], provider, domain, token,
+                                                           step="token_probe_fetch")
             except Exception:
                 postings = []
             listed = len(postings)
@@ -692,4 +732,4 @@ async def _probe_boards(
 async def fetch_postings(
     fetcher: Fetcher, domain: str, provider: AtsProvider, token: str
 ) -> list[JobPosting]:
-    return await ADAPTERS[provider].fetch(fetcher, domain, token)
+    return await diagnostics.checked_fetch(fetcher, ADAPTERS[provider], provider, domain, token)
