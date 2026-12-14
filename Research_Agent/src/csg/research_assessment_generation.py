@@ -35,6 +35,15 @@ _LATAM_TERMS = re.compile(
     re.I,
 )
 _US_TERMS = re.compile(r"\b(?:United States|USA|U\.S\.|US[- ]based|US only)\b", re.I)
+# "Remote - US", "Remote, US", "US Remote", "Remote U.S.", "Remote (US/Canada)": the country written as
+# the acronym. Upper case only, and never inside a longer word: "us" is a pronoun. It is read from a
+# posting's own location, where an acronym is a place, not from the prose of its description.
+_US_TOKEN = re.compile(r"(?<![A-Za-z0-9])(?:U\.S\.?(?:A\.?)?|US|USA)(?![A-Za-z0-9])")
+# Where a job board states the country itself (Ashby addressCountry, Lever country, Rippling countryCode,
+# BambooHR/Workable country ...): an explicit field, never a guess from a city.
+_COUNTRY_KEYS = frozenset({"addresscountry", "country", "countrycode", "country_code"})
+_US_COUNTRY_VALUES = frozenset({"us", "usa", "united states", "united states of america"})
+_PAKISTAN_VALUES = frozenset({"pk", "pakistan"})
 _US_STATE_CODES = re.compile(
     r",\s*(?:AL|AK|AZ|AR|CA|CO|CT|DE|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|"
     r"MI|MN|MS|MO|MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|OK|OR|PA|RI|SC|SD|TN|TX|UT|"
@@ -265,16 +274,55 @@ def _service_fit_evidence(posting: JobPosting) -> CompanyEvidence | None:
     )
 
 
+def _stated_countries(raw: Any, depth: int = 0) -> list[str]:
+    """Countries a job board states in explicit fields of the posting's own record, lower-cased.
+
+    Looks only at fields named for a country (a text, or an object carrying its name), a few levels
+    down, and never into descriptions. Nothing is inferred from a city."""
+    if depth > 4:
+        return []
+    found: list[str] = []
+    if isinstance(raw, dict):
+        for key, value in raw.items():
+            if str(key).startswith("_") or str(key).lower() in ("description", "content", "descriptionhtml"):
+                continue
+            if str(key).lower() in _COUNTRY_KEYS:
+                if isinstance(value, str) and value.strip():
+                    found.append(value.strip().lower())
+                elif isinstance(value, dict):
+                    for label in ("name", "descriptor", "label", "code"):
+                        if isinstance(value.get(label), str) and value[label].strip():
+                            found.append(value[label].strip().lower())
+                            break
+            else:
+                found.extend(_stated_countries(value, depth + 1))
+    elif isinstance(raw, list):
+        for item in raw[:8]:
+            found.extend(_stated_countries(item, depth + 1))
+    return found
+
+
 def _regions_for_posting(posting: JobPosting) -> set[str]:
+    """Which hiring models a posting is evidence for, from its location text and the country its
+    board states. A location that says nothing about a country (a bare city) says nothing."""
+    location = posting.location or ""
     eligibility = " ".join(_ELIGIBILITY.findall(posting.description or ""))
-    text = f"{posting.location or ''} {eligibility}"
+    text = f"{location} {eligibility}"
     regions: set[str] = set()
-    if _US_TERMS.search(text) or _US_STATE_CODES.search(posting.location or "") or _US_STATE_NAMES.search(posting.location or ""):
+    if (_US_TERMS.search(text) or _US_TOKEN.search(location)
+            or _US_STATE_CODES.search(location) or _US_STATE_NAMES.search(location)):
         regions.add("onshore")
     if _LATAM_TERMS.search(text):
         regions.add("nearshore")
     if re.search(r"\bPakistan\b", text, re.I):
         regions.add("offshore")
+    for country in _stated_countries(posting.raw):
+        if country in _US_COUNTRY_VALUES:
+            regions.add("onshore")
+        elif _LATAM_TERMS.fullmatch(country):
+            regions.add("nearshore")
+        elif country in _PAKISTAN_VALUES:
+            regions.add("offshore")
     return regions
 
 
@@ -332,7 +380,8 @@ def _posting_location_evidence(posting: JobPosting, domain: str) -> CompanyEvide
         source_url=posting.url,
         source_published_at=posting.posted_at,
         retrieved_at=_retrieved_at(posting),
-        excerpt=posting.location,
+        excerpt=posting.location or "Country stated by the job board: " + ", ".join(
+            dict.fromkeys(_stated_countries(posting.raw))),
     )
 
 
