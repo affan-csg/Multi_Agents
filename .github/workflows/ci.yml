@@ -7,6 +7,7 @@ name: CI
 # secrets are needed here. Server/ is the thin single-port composition layer
 # that mounts both agents' apps under one process/port (see Server/app.py);
 # its job installs all three editable, same as running it for real.
+# None of the projects declares pytest, so each Python job installs it beside the project.
 on:
   push:
     branches: [main]
@@ -26,9 +27,10 @@ jobs:
         with:
           python-version: "3.11"
       - name: Install dependencies
-        run: pip install -e .
+        run: pip install -e . "pytest>=8"
       - name: Run tests
-        run: pytest -v
+        # python -m puts the project root on sys.path; tests/test_site_first.py imports "tests.test_site_profile".
+        run: python -m pytest -v
 
   outreach-agent:
     name: Outreach Agent tests (Outreach + Conversation + Learning + Optimization + Analytics)
@@ -42,7 +44,7 @@ jobs:
         with:
           python-version: "3.11"
       - name: Install dependencies
-        run: pip install -e .
+        run: pip install -e . "pytest>=8"
       - name: Run tests
         run: pytest -v
 
@@ -55,7 +57,7 @@ jobs:
         with:
           python-version: "3.11"
       - name: Install dependencies
-        run: pip install -e Research_Agent -e Outreach_Agent -e Server
+        run: pip install -e Research_Agent -e Outreach_Agent -e Server "pytest>=8"
       - name: Run tests
         working-directory: Server
         run: pytest -v
