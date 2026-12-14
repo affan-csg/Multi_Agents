@@ -37,20 +37,26 @@ describe("job discovery wording on the pages", () => {
     expect(page).toContain("<JobDiscoveryStatus");
     expect(page).toMatch(/\{postings\.length\} verified\s*<\/span>/);
     expect(page).toContain("unverified (not counted)");
-    expect(page).toContain("ATS_UNKNOWN_TITLE");
+    // the "ATS unknown" wording and its tooltip come from one place (unknownAtsChip), which uses ATS_UNKNOWN_TITLE
+    expect(page).toContain("unknownAtsChip(");
+    expect(read("jobDiscovery.ts")).toMatch(/label: "ATS unknown", title: ATS_UNKNOWN_TITLE/);
     expect(page).not.toMatch(/\{company\.job_discovery_notes\}/);
     expect(page).not.toContain("postings.length} total");
   });
 
   it("the company page names a seen-but-unconfirmed board only in the ATS-unknown chip, never as the ATS", () => {
     const page = read("pages/research/CompanyDetail.tsx");
-    expect(page).toContain("atsCandidate(company)");
+    expect(page).toContain("unknownAtsChip(");
     expect(page).toMatch(/!company\.ats_provider && company\.hiring_signal === "unknown"/);
     // The badge for a recorded ATS is untouched, and nothing hands it a candidate.
     expect(page).toMatch(/<AtsBadge provider=\{company\.ats_provider\} method=\{company\.job_discovery_method\}/);
     expect(page).not.toMatch(/<AtsBadge[^>]*atsCandidate/);
     for (const { file, text } of sources) {
-      if (file !== "pages/research/CompanyDetail.tsx" && file !== "jobDiscovery.ts") expect(text, file).not.toContain("atsCandidate(");
+      // Only the chip helper reads a candidate; the pages that show the chip call that helper.
+      if (file !== "jobDiscovery.ts") expect(text, file).not.toContain("atsCandidate(");
+      if (!["pages/research/CompanyDetail.tsx", "components/CompanyDrawer.tsx", "jobDiscovery.ts"].includes(file)) {
+        expect(text, file).not.toContain("unknownAtsChip(");
+      }
     }
   });
 

@@ -54,6 +54,28 @@ def _observe(url: str, fetched_at: float) -> None:
 _TRANSIENT_STATUSES = frozenset({0, 403})
 _TRANSIENT_TTL_SECONDS = 3600
 
+# A host that throttles (429) or is briefly unavailable (503) and says when to come back is asked once more
+# after that wait, if the wait is short. One retry per request, never a loop; a longer wait, no stated wait,
+# or a second refusal is the answer, and the caller records it as a throttled source to revisit later.
+MAX_RETRY_AFTER_SECONDS = 15.0
+_RETRY_STATUSES = (429, 503)
+
+
+def retry_after_seconds(value: Optional[str], now: Optional[float] = None) -> Optional[float]:
+    """The wait a ``Retry-After`` header asks for (seconds, or an HTTP date), or None when it names none."""
+    if not value:
+        return None
+    text = value.strip()
+    try:
+        seconds = float(text)
+    except ValueError:
+        try:
+            from email.utils import parsedate_to_datetime
+            seconds = parsedate_to_datetime(text).timestamp() - (time.time() if now is None else now)
+        except (TypeError, ValueError, IndexError):
+            return None
+    return max(seconds, 0.0)
+
 
 class Fetcher:
     def __init__(
@@ -151,6 +173,11 @@ class Fetcher:
                     await asyncio.sleep(self.per_host_delay - gap)
                 try:
                     r = await self._client.get(url)
+                    wait = retry_after_seconds(r.headers.get("retry-after")) if r.status_code in _RETRY_STATUSES else None
+                    if wait is not None and wait <= MAX_RETRY_AFTER_SECONDS:
+                        self.stats["retried"] = self.stats.get("retried", 0) + 1
+                        await asyncio.sleep(wait)             # the host's own stated wait, inside its politeness lock
+                        r = await self._client.get(url)
                     status, body, final_url = r.status_code, r.text, str(r.url)
                 except (httpx.HTTPError, UnicodeDecodeError):
                     self.stats["errors"] += 1
@@ -197,6 +224,11 @@ class Fetcher:
                         await asyncio.sleep(self.per_host_delay - gap)
                     try:
                         r = await self._client.post(url, json=json_body)
+                        wait = retry_after_seconds(r.headers.get("retry-after")) if r.status_code in _RETRY_STATUSES else None
+                        if wait is not None and wait <= MAX_RETRY_AFTER_SECONDS:
+                            self.stats["retried"] = self.stats.get("retried", 0) + 1
+                            await asyncio.sleep(wait)
+                            r = await self._client.post(url, json=json_body)
                         status, text = r.status_code, r.text
                     except (httpx.HTTPError, UnicodeDecodeError):
                         self.stats["errors"] += 1

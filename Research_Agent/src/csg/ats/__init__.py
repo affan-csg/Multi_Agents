@@ -1,7 +1,7 @@
 """ATS detection and req fetching.
 
-Twelve providers: greenhouse, lever, ashby, workday, smartrecruiters,
-workable, bamboohr, rippling, oracle, ukg, recruitee, breezy. Adding a new one means: a provider module with
+Thirteen providers: greenhouse, lever, ashby, workday, smartrecruiters,
+workable, bamboohr, rippling, oracle, ukg, recruitee, breezy, adp. Adding a new one means: a provider module with
 verify()/fetch(), an entry in ADAPTERS, a BOARD_LINK_PATTERNS regex (if it
 has a stable board URL to recognize in HTML), and PROBEABLE_PROVIDERS only
 if a guessed token can be verified with a trustworthy "not found" signal
@@ -34,9 +34,10 @@ Expect roughly 30-40% of an arbitrary company list to resolve on GH/Lever/
 Ashby/Workable/BambooHR alone; Workday and SmartRecruiters add coverage for
 larger enterprises but only via a real board link (careers_page), never a
 guess. Some sites render careers entirely via client-side JS with no static
-link to find anywhere -- those remain undetectable without a JS-rendering
-fetcher, which this project deliberately does not run (see http.py); this is
-why several other major providers remain unsupported despite being common:
+link to find anywhere -- those are undetectable to the plain fetcher (http.py);
+an optional headless browser (js_render.py) opens such a page where one is
+installed, and a page it cannot open is reported as "JavaScript required".
+This is why several other major providers remain unsupported despite being common:
   - iCIMS, Taleo, Jobvite: no reliable public, unauthenticated API found on
     research, and (for Taleo/Jobvite) no confirmable live tenant to even
     validate a URL pattern against -- unlike every supported provider here,
@@ -60,11 +61,12 @@ import re
 from typing import Iterable, Optional
 from urllib.parse import urlparse
 
+from .. import js_render
 from ..aliases import official_aliases, stored_aliases
 from ..http import Fetcher
 from ..models import AtsProvider, Company, JobPosting
 from . import (
-    ashby, bamboohr, breezy, diagnostics, greenhouse, lever, oracle, ownership, recruitee, rippling,
+    adp, ashby, bamboohr, breezy, diagnostics, greenhouse, lever, oracle, ownership, recruitee, rippling,
     smartrecruiters, ukg, workable, workday,
 )
 
@@ -81,6 +83,7 @@ ADAPTERS = {
     "ukg": ukg,
     "recruitee": recruitee,
     "breezy": breezy,
+    "adp": adp,
 }
 
 # Providers whose board address the vendor provisions for a paying customer (a Workday
@@ -190,11 +193,23 @@ def _is_own_jobs_page(url: str, own_hosts: tuple[str, ...]) -> bool:
     return bool(_JOBS_PAGE_PATH_RE.search(parsed.path or ""))
 
 
+# The words a site puts on the link that leads to its careers page ("Careers", "Join our team").
+_CAREERS_LINK_TEXT = re.compile(
+    r"^(?:careers?|jobs?|join(?:\s+(?:us|our\s+team|the\s+team))?|work\s+(?:with|for)\s+us|we(?:'|’)?re\s+hiring"
+    r"|open\s+(?:roles|positions|jobs)|career\s+opportunities|current\s+openings)$", re.I)
+_ANCHOR = re.compile(r"<a\b[^>]*?\bhref\s*=\s*[\"']([^\"']+)[\"'][^>]*>(.*?)</a>", re.I | re.S)
+
+
 def _candidate_subpages(base_url: str, body: str) -> list[str]:
     """Same-domain links out of `body` whose path looks like a job listing
     page, not the board link itself (that's what BOARD_LINK_PATTERNS/
-    workday.LINK_RE already catch) -- e.g. "/careers/open-positions/"."""
+    workday.LINK_RE already catch) -- e.g. "/careers/open-positions/".
+
+    After those, the link the page itself labels as its careers page (a footer "Careers" or "Join our
+    team" at any path the guessed ones missed, on the company's own site or a sub-domain of it), so a
+    careers page that is not at "/careers" is still found from a page already read."""
     domain = urlparse(base_url).netloc
+    root = domain.lower().removeprefix("www.")
     strong: list[str] = []
     extra: list[str] = []
     seen: set[str] = {base_url}
@@ -209,7 +224,26 @@ def _candidate_subpages(base_url: str, body: str) -> list[str]:
             continue
         seen.add(url)
         (strong if named else extra).append(url)
-    return (strong + extra)[:MAX_SUBPAGES]
+    labelled: list[str] = []
+    for href, inner in _ANCHOR.findall(body):
+        text = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", inner)).strip()
+        if not (_CAREERS_LINK_TEXT.match(text) or _is_own_jobs_page(href, (root,))):
+            continue
+        href = href.strip()
+        if href.startswith(("#", "mailto:", "tel:", "javascript:")):
+            continue
+        url = urlparse(href)._replace(fragment="").geturl() if "://" in href else             f"https://{domain}{href if href.startswith('/') else '/' + href}"
+        host = (urlparse(url).hostname or "").lower().removeprefix("www.")
+        if urlparse(url).scheme not in ("http", "https") or not (host == root or host.endswith(f".{root}")):
+            continue  # not the company's own site
+        if url in seen or url.rstrip("/") in {u.rstrip("/") for u in seen}:
+            continue
+        parsed = urlparse(url)
+        if (parsed.hostname or "").lower().removeprefix("www.") == root and not parsed.query                 and parsed.path.rstrip("/") in {p.rstrip("/") for p in CAREERS_PATHS if p}:
+            continue  # a path every company is already tried at: scanned once, not twice
+        seen.add(url)
+        labelled.append(url)
+    return (strong + extra + labelled)[:MAX_SUBPAGES]
 
 
 def normalize_domain(raw: str) -> str:
@@ -371,6 +405,15 @@ async def _scan_body_for_board(
         if await diagnostics.checked_verify(fetcher, ukg, "ukg", token, step="careers_page", address=url):
             return "ukg", token, "careers_page", url
 
+    # An ADP Workforce Now cid names no company, so the link on the company's own page is the whole proof: one
+    # board, linked from a page of the company's. A page that links several is ambiguous and proves none of them.
+    adp_boards = adp.links(body)
+    if len(adp_boards) == 1 and await diagnostics.checked_verify(
+            fetcher, adp, "adp", adp_boards[0], step="careers_page", address=url):
+        return "adp", adp_boards[0], "careers_page", url
+    if len(adp_boards) > 1:
+        diagnostics.note_ambiguous_boards("adp", adp_boards, url)
+
     # Oracle's host does not name the company; the link on the company's own page does.
     linked = [oracle.encode_token(host, site) for host, site in oracle.links(body)
               if oracle.allowed_host(host, (domain, *aliases))]
@@ -398,6 +441,12 @@ async def _scan_urls(
     read_before: dict[str, str] = {}      # a page's fingerprint -> the first address that served it
     for url in urls:
         final_url = url
+        # A host that has only refused us (403/401 twice) or throttled us (429) is not asked again this
+        # run; the address is kept in the record as a source to review by hand.
+        blocked = diagnostics.host_blocked(url)
+        if blocked is not None:
+            diagnostics.note_skipped(url, blocked)
+            continue
         if get_page is not None:
             status, body, final_url = await get_page(url)
         else:
@@ -416,6 +465,12 @@ async def _scan_urls(
         # board only in its final address, not anywhere in the page it serves.
         if final_url and final_url != url and urlparse(final_url).netloc != urlparse(url).netloc:
             body = f"{body}\n<a href=\"{final_url}\"></a>"
+        # A page that is nearly all script draws its content in the browser: opened once in one, what the
+        # browser ends up with is scanned exactly like the page itself (same links, same checks).
+        if diagnostics.script_drawn(status, body):
+            drawn = await js_render.render(fetcher, url, why="script_drawn")
+            if drawn.ok:
+                body = f"{body}\n{drawn.augmented()}"
 
         found = await _scan_body_for_board(fetcher, url, body, domain, name, aliases)
         if found:
@@ -595,7 +650,40 @@ async def detect(
         return found
 
     # --- 2. token probe (not applicable to Workday -- shard is unguessable) ---
-    return await _probe_boards(fetcher, domain, name, aliases, hint_tokens)
+    probed = await _probe_boards(fetcher, domain, name, aliases, hint_tokens)
+    if probed:
+        return probed
+
+    # --- 3. nothing static, linked or guessed: a careers page that was read and showed no board may draw it
+    # with script. The one or two likeliest pages are opened in a browser (if one can be) and scanned like any
+    # page of the company's own. Never on a refused page, never on a host that has refused us. ---
+    return await _scan_rendered_pages(fetcher, owned, domain, name, aliases)
+
+
+def _careers_path(url: str) -> bool:
+    path = urlparse(url).path.rstrip("/").lower()
+    return bool(path) and (any(path == p.rstrip("/") for p in CAREERS_PATHS if p)
+                           or bool(_JOBS_PAGE_PATH_RE.search(path)))
+
+
+async def _scan_rendered_pages(
+    fetcher: Fetcher, owned: tuple[str, ...], domain: str, name: Optional[str], aliases: tuple[str, ...],
+) -> Optional[tuple[AtsProvider, str, str, Optional[str]]]:
+    if not js_render.enabled() or js_render.current() is None:
+        return None
+    for url in diagnostics.read_pages()[:12]:
+        if diagnostics.render_count() >= js_render.MAX_RENDERS or diagnostics.rendered_before(url):
+            continue
+        host = (urlparse(url).hostname or "").lower().removeprefix("www.")
+        if not _careers_path(url) or not any(host == d or host.endswith(f".{d}") for d in owned):
+            continue
+        drawn = await js_render.render(fetcher, url, why="no_board_found")
+        if not drawn.ok:
+            continue
+        found = await _scan_body_for_board(fetcher, url, drawn.augmented(), domain, name, aliases)
+        if found:
+            return found
+    return None
 
 
 def _exact_owner_names(domain: str, name: Optional[str]) -> set[str]:

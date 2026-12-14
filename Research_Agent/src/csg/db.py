@@ -589,6 +589,9 @@ def upsert_company(conn: SupabaseConn, c: Company) -> None:
 # carries no top-level status/source_url/candidate (so every other reader of
 # research_outcomes ignores it) and is left out of a snapshot's content hash.
 RUN_CLAIMS_KEY = "_run_claims"
+# What ``csg redetect-ats`` appends: ``{"entries": [...]}``, later readings of the company's job sources, kept beside the
+# run's own record and never part of a snapshot's content (see ``csg/redetect.py``).
+REDETECTIONS_KEY = "_ats_redetections"
 _CLAIMS_COLUMN = f"claims:research_outcomes->{RUN_CLAIMS_KEY}"
 _CLAIMS_CHUNK = 40
 

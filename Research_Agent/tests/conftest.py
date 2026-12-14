@@ -256,3 +256,13 @@ def disable_stage_retry(monkeypatch):
 @pytest.fixture(autouse=True)
 def no_live_job_search(monkeypatch):
     monkeypatch.setenv("RESEARCH_JOB_SEARCH", "false")
+
+
+# --- Browser rendering --------------------------------------------------------
+# Detection opens a script-drawn careers page in a headless browser when Playwright is installed (``csg.js_render``).
+# No test may start one by accident: it is off for every test; the tests of rendering hand in a stand-in
+# (or, for the one real-browser test, switch it on for themselves).
+
+@pytest.fixture(autouse=True)
+def no_browser_rendering(monkeypatch):
+    monkeypatch.setenv("RESEARCH_JS_RENDER", "false")

@@ -287,9 +287,38 @@ def test_a_board_the_company_linked_but_could_not_be_read_is_a_candidate():
                                        "detected_by": "careers_page", "state": "unreachable", "statuses": [403]}
 
 
+def test_a_cited_board_that_listed_openings_but_was_refused_as_unproven_is_still_remembered():
+    """bark.us: research cited ats.rippling.com/bark-technologies-inc, which listed 4 openings, but nothing
+    showed it is Bark's (its site refused every request), so detection dropped it and went on to guess an empty
+    Greenhouse board. The cited board left no trace; now it is a label, still never an ATS and never counted."""
+    log = diagnostics.Log(attempts=[
+        {"step": "cited_lead", "provider": "rippling", "token": "bark-technologies-inc", "result": "board"},
+        {"step": "cited_lead_fetch", "provider": "rippling", "token": "bark-technologies-inc",
+         "result": "read", "count": 4},
+        {"step": "token_probe", "provider": "greenhouse", "token": "bark", "result": "board"},
+        {"step": "token_probe_fetch", "provider": "greenhouse", "token": "bark", "result": "empty", "count": 0}])
+    record = _summary(log, ats_result=("greenhouse", "bark", "token_probe", None),
+                      ledger={"stages": {"ats": {"status": "empty", "provider": "greenhouse"}}})
+    assert record["ats_candidate"] == {"provider": "rippling", "token": "bark-technologies-inc",
+                                       "detected_by": "cited_lead", "state": "cited_unproven", "listed": 4}
+
+
+def test_a_cited_board_that_listed_nothing_or_does_not_exist_is_not_remembered_as_a_candidate():
+    empty = diagnostics.Log(attempts=[
+        {"step": "cited_lead", "provider": "greenhouse", "token": "qgenda", "result": "board"},
+        {"step": "cited_lead_fetch", "provider": "greenhouse", "token": "qgenda", "result": "empty", "count": 0}])
+    missing = diagnostics.Log(attempts=[
+        {"step": "cited_lead", "provider": "greenhouse", "token": "qgenda", "result": "not_a_board", "statuses": [404]}])
+    assert "ats_candidate" not in _summary(empty)
+    assert "ats_candidate" not in _summary(missing)
+
+
 def test_a_recorded_ats_has_no_candidate():
     log = diagnostics.Log(attempts=[{"step": "careers_page", "provider": "workday", "token": "t", "result": "unreachable"}])
     assert "ats_candidate" not in _summary(log, recorded="greenhouse")
+    cited = diagnostics.Log(attempts=[{"step": "cited_lead_fetch", "provider": "rippling", "token": "t",
+                                       "result": "read", "count": 3}])
+    assert "ats_candidate" not in _summary(cited, recorded="greenhouse")
 
 
 def test_the_stored_record_cannot_be_mistaken_for_a_research_field():

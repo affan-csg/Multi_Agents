@@ -181,3 +181,45 @@ def test_delete_research_run_raises_on_connection_failure():
     client = _client(handler)
     with pytest.raises(OutreachClientError, match="unreachable"):
         client.delete_research_run("run1")
+
+
+# --- the campaign call is slow by design and says so when it is cut short ------------------------
+
+def test_the_campaign_request_gets_its_own_longer_timeout_than_other_calls(monkeypatch):
+    monkeypatch.delenv("OUTREACH_CAMPAIGN_TIMEOUT_SECONDS", raising=False)
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen[request.url.path] = request.extensions["timeout"]
+        return httpx.Response(200, json={"campaign": {"campaign_id": "c"}, "item_count": 1})
+
+    client = _client(handler)
+    client.create_campaign(research_run_id="run-1", tiers=["A", "B"])
+    client._post("/import", {"run_id": "run-1"})
+
+    assert seen["/campaigns"]["read"] == 300.0                # drafting is synchronous: about ten seconds a prospect
+    assert seen["/import"]["read"] != 300.0                   # everything else keeps the client's own timeout
+
+
+def test_the_campaign_timeout_can_be_set_and_a_bad_value_falls_back(monkeypatch):
+    monkeypatch.setenv("OUTREACH_CAMPAIGN_TIMEOUT_SECONDS", "45")
+    assert OutreachClient("http://fake-outreach:8001").campaign_timeout == 45.0
+    for bad in ("soon", "0", "-5"):
+        monkeypatch.setenv("OUTREACH_CAMPAIGN_TIMEOUT_SECONDS", bad)
+        assert OutreachClient("http://fake-outreach:8001").campaign_timeout == 300.0
+
+
+def test_a_read_timeout_is_a_retryable_client_error_not_a_stray_httpx_exception():
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("The read operation timed out", request=request)
+
+    with pytest.raises(OutreachClientError, match="timed out") as error:
+        _client(handler).create_campaign(research_run_id="run-1", tiers=["A", "B"])
+    assert error.value.retryable is True
+
+
+def test_a_200_answer_that_is_not_json_is_a_retryable_client_error():
+    client = _client(lambda _request: httpx.Response(200, text="<html>502 from the proxy</html>"))
+    with pytest.raises(OutreachClientError, match="not JSON") as error:
+        client.create_campaign(research_run_id="run-1", tiers=["A", "B"])
+    assert error.value.retryable is True

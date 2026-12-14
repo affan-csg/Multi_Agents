@@ -60,7 +60,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Optional
 from urllib.parse import urlparse
 
-from . import ats, job_search, parent_board, recency, research_jobs
+from . import ats, job_search, js_render, parent_board, recency, research_jobs
 from .aliases import official_aliases, stored_aliases
 from .ats._common import Listing, parse_dt, parse_listed_date, strip_html
 from .http import Fetcher, observed_fetches
@@ -362,6 +362,7 @@ class _PageRead:
     entries: list[SectionEntry] = field(default_factory=list)
     external: list[Anchor] = field(default_factory=list)
     states_none: bool = False
+    rendered: bool = False          # the page draws its content with script and was read in a browser
 
 
 @dataclass
@@ -384,11 +385,25 @@ async def _read_listing(
     fetcher: Fetcher, company: Company, url: str, owner: _Owner,
 ) -> _PageRead:
     """One careers page: the structured jobs, job links and listing links it holds."""
+    # The host has refused us this run (detection or an earlier page): its status is the answer, and the
+    # request is not repeated. The address stays in the record's list of pages for a person to review.
+    blocked = ats.diagnostics.host_blocked(url)
+    if blocked is not None:
+        return _PageRead(status=blocked, final_url=url)
     status, body, final_url = await _page(fetcher, url)
+    ats.diagnostics.note_host_status(url, status)
     read = _PageRead(status=status, final_url=final_url, body=body or "")
     if status != 200 or not body or not owner.owns(final_url):
         return read
     read.fetched = True
+    # A careers page that is nearly all script says nothing to this reader. Opened once in a browser (when one
+    # can be: ``csg.js_render``), what the browser ends up with is read below exactly like any page, and only
+    # if the browser stayed on the company's own site. The page's address does not change.
+    if ats.diagnostics.script_drawn(status, body):
+        drawn = await js_render.render(fetcher, url, why="script_drawn")
+        if drawn.ok and owner.owns(drawn.final_url or final_url):
+            body = drawn.augmented()
+            read.body, read.rendered = body, True
     for item in jsonld_jobs(body):
         posting = _jsonld_to_posting(company, item, final_url, owner.aliases)
         if posting is None or not (owner.owns(posting.url)
@@ -396,7 +411,8 @@ async def _read_listing(
             continue
         _mark_validation(posting, ownership="verified", current="verified", source_url=final_url,
                          reason="listed by the company careers page with a matching employer",
-                         active_source="live_careers_listing", evidence={"discovered_via": VIA_CAREERS})
+                         active_source="live_careers_listing",
+                         evidence={"discovered_via": VIA_CAREERS, **({"rendered": True} if read.rendered else {})})
         read.structured.append(posting)
     every = anchors(final_url, body)
     own = [a for a in every if owner.owns(a.url)]
@@ -498,6 +514,10 @@ async def _scrape_careers_page_jobs(
                 and (parsed.path or "/") == "/" and not parsed.query)
 
     def take(read: _PageRead, listing_url: str) -> None:
+        if read.rendered:
+            note = f"careers page {read.final_url} draws its content with script; read in a browser"
+            if note not in result.notes:
+                result.notes.append(note)
         result.postings.extend(read.structured)
         for anchor in read.jobs:
             links.setdefault(anchor.key, anchor)

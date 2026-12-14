@@ -24,8 +24,12 @@ PROVIDER_NAMES: dict[str, str] = {
     "greenhouse": "Greenhouse", "lever": "Lever", "ashby": "Ashby", "workday": "Workday",
     "smartrecruiters": "SmartRecruiters", "workable": "Workable", "bamboohr": "BambooHR",
     "rippling": "Rippling", "oracle": "Oracle Recruiting", "ukg": "UKG Pro Recruiting",
-    "recruitee": "Recruitee", "breezy": "Breezy",
+    "recruitee": "Recruitee", "breezy": "Breezy", "adp": "ADP Workforce Now",
 }
+# Boards whose openings are all read from one board address: nothing confirms an opening has a page of its own,
+# so that address is shown as the listing it is (ADP's career center is a script application whose deep link
+# could not be verified).
+LISTING_ONLY_PROVIDERS = frozenset({"adp"})
 CAREERS_PAGE = "Careers page"
 GOOGLE_SEARCH = "Google Search"
 RESEARCH_LEAD = "Research lead"
@@ -69,7 +73,7 @@ def posting_url_kind(posting: JobPosting) -> str:
     if urlparse(url).scheme not in ("http", "https"):
         return URL_NONE
     if posting.source == "ats":
-        return URL_JOB
+        return URL_LISTING if (posting.ats_provider or "") in LISTING_ONLY_PROVIDERS else URL_JOB
     external_id = posting.external_id or ""
     if external_id.startswith("entry:"):
         return URL_LISTING

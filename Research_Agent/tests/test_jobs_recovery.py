@@ -470,3 +470,61 @@ def test_worker_dispatches_persisted_discovery(monkeypatch):
     assert job.total == 4
     assert request.region == "US"
     assert request.limit == 4
+
+
+def test_a_retryable_outreach_failure_does_not_turn_finished_research_into_a_failed_job(monkeypatch):
+    """The 2026-12-14 job ended `error` ("OutreachClientError: ... /outreach/campaigns: The read operation
+    timed out") although research, scoring, qualification and contacts had all finished. The hand-off is
+    optional: the job is done, and the result says exactly how far the hand-off got."""
+    from csg import discover
+    from csg.config import load_config
+    from csg.outreach_client import OutreachClientError
+    import csg.outreach_client as outreach_client_mod
+
+    class TimingOutClient:
+        def __init__(self, base_url):
+            pass
+
+        def import_prospects(self, run_id, *, tiers, idempotency_key=None):
+            return {"imported": 5, "domains": ["a.com"], "excluded_no_contact": []}
+
+        def create_campaign(self, *, name=None, research_run_id, tiers, campaign_id=None, limit=None):
+            raise OutreachClientError("Outreach Agent API unreachable: The read operation timed out", retryable=True)
+
+        def close(self):
+            pass
+
+    row = {"job_id": "job-handoff", "status": "pending", "worker_id": None, "lease_until": None,
+           "done": 0, "total": 0}
+    conn = FakeConn(row)
+    monkeypatch.setattr(api.db, "connect", lambda: conn)
+    monkeypatch.setattr(api.jobs, "worker_id", lambda: "worker-test")
+    monkeypatch.setattr(api, "_JOB_HEARTBEAT_INTERVAL_SECONDS", 3600)
+    monkeypatch.setattr(api, "load_config", load_config)
+    monkeypatch.setenv("OUTREACH_API_BASE", "http://fake-outreach:8001")
+    monkeypatch.setattr(outreach_client_mod, "OutreachClient", TimingOutClient)
+
+    async def finished_research_then_handoff(cfg, *_args, **kwargs):
+        stats = discover.DiscoveryStats(region="GA", run_id="run-1")
+        await discover._handoff_to_outreach(
+            cfg, "run-1", stats, kwargs.get("on_progress"),
+            checkpoint_load=kwargs.get("checkpoint_load"), checkpoint_save=kwargs.get("checkpoint_save"),
+            ensure_owned=kwargs.get("ensure_owned"),
+        )
+        return stats
+
+    monkeypatch.setattr(api.discover_mod, "run_discovery", finished_research_then_handoff)
+    saved = []
+    monkeypatch.setattr(api.jobs, "save_checkpoint", lambda *a, **k: saved.append((a[3], k.get("status"))) or True)
+    monkeypatch.setattr(api.jobs, "get_checkpoint", lambda *_a, **_k: None)
+
+    job = api.Job(job_id="job-handoff", kind="discover")
+    api._run_discover_job(job, api.DiscoverRequest(limit=2))
+
+    assert row["status"] == "done", row.get("error")
+    assert not row.get("error")
+    outreach = json.loads(row["result"]) if isinstance(row.get("result"), str) else row["result"]
+    outreach = outreach["outreach"]
+    assert outreach["stage"] == "campaign" and outreach["campaign_status"] == "unconfirmed"
+    assert outreach["imported"] == 5 and outreach["status"] == "incomplete"
+    assert saved == [("outreach_handoff", "started")]      # a resumed job may try the hand-off again

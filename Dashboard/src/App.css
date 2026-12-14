@@ -6189,3 +6189,5 @@ button.ghost:hover:not(:disabled) {
 /* A job title that opens the job itself. */
 .job-title-link { color: inherit; text-decoration: underline; text-decoration-color: var(--border, #cfd4de); text-underline-offset: 3px; }
 .job-title-link:hover { text-decoration-color: currentColor; }
+.meta-chip--blocked { border-color: #fcd34d; background: #fffbeb; color: #92400e; }
+.job-status-access { margin: 6px 0 0; word-break: break-all; }

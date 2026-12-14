@@ -310,7 +310,10 @@ def test_handoff_reuses_completed_checkpoint_without_remote_calls(monkeypatch):
     assert _FakeOutreachClient.instances == []
 
 
-def test_transient_handoff_error_is_raised_for_durable_retry(monkeypatch):
+def test_transient_handoff_error_is_recorded_not_raised_and_kept_open_for_a_retry(monkeypatch):
+    """A retryable Outreach failure used to be re-raised, which ended the whole research job as an
+    error although every research stage had finished. It is now only the hand-off's own report, and
+    its checkpoint stays "started" so a resumed job asks again."""
     from csg.outreach_client import OutreachClientError
 
     cfg = load_config()
@@ -324,14 +327,74 @@ def test_transient_handoff_error_is_raised_for_durable_retry(monkeypatch):
     saved = []
     stats = discover.DiscoveryStats(region="GA", run_id="run1")
 
-    with pytest.raises(OutreachClientError) as error:
-        asyncio.run(discover._handoff_to_outreach(
-            cfg, "run1", stats, on_progress=None,
-            checkpoint_save=lambda key, status, payload: saved.append((key, status, payload)) or True,
-        ))
+    asyncio.run(discover._handoff_to_outreach(                      # must not raise
+        cfg, "run1", stats, on_progress=None,
+        checkpoint_save=lambda key, status, payload: saved.append((key, status, payload)) or True,
+    ))
 
-    assert error.value.retryable is True
-    assert saved == [("outreach_handoff", "started", {"run_id": "run1"})]
+    assert stats.outreach == {
+        "error": "temporary outage", "retryable": True, "stage": "import", "status": "incomplete",
+    }
+    assert saved == [("outreach_handoff", "started", {"run_id": "run1"})]   # never "done": a retry is allowed
+    assert UnavailableClient.instances[0].closed is True
+
+
+def test_a_campaign_timeout_after_a_good_import_is_reported_as_unconfirmed_not_as_a_failed_run(monkeypatch):
+    """The 2026-12-14 run: /import succeeded, then POST /campaigns (synchronous drafting, about a minute
+    for five prospects) hit the client's read timeout. Outreach finished the campaign anyway."""
+    from csg.outreach_client import OutreachClientError
+
+    cfg = load_config()
+    monkeypatch.setenv("OUTREACH_API_BASE", "http://fake-outreach:8001")
+
+    class SlowCampaignClient(_FakeOutreachClient):
+        def create_campaign(self, *, name=None, research_run_id, tiers, campaign_id=None, limit=None):
+            self.campaign_calls.append((name, research_run_id, tuple(tiers), campaign_id))
+            raise OutreachClientError(
+                "Outreach Agent API unreachable at http://fake-outreach:8001/campaigns: The read operation timed out",
+                retryable=True,
+            )
+
+    _patch_outreach_client(monkeypatch, SlowCampaignClient)
+    saved = []
+    stats = discover.DiscoveryStats(region="GA", run_id="run1")
+
+    asyncio.run(discover._handoff_to_outreach(
+        cfg, "run1", stats, on_progress=None,
+        checkpoint_save=lambda key, status, payload: saved.append((key, status, payload)) or True,
+    ))
+
+    client = SlowCampaignClient.instances[0]
+    assert stats.outreach["stage"] == "campaign" and stats.outreach["status"] == "incomplete"
+    assert stats.outreach["retryable"] is True
+    assert stats.outreach["imported"] == 2                           # the import is known to have succeeded
+    assert stats.outreach["campaign_status"] == "unconfirmed"        # not "failed": Outreach may have finished
+    assert stats.outreach["campaign_id"] == client.campaign_calls[0][3]   # the id a retry or a person can look up
+    assert "item_count" not in stats.outreach                        # never invented
+    assert [status for _, status, _ in saved] == ["started"]
+
+
+def test_a_permanent_campaign_refusal_is_final_and_says_failed(monkeypatch):
+    from csg.outreach_client import OutreachClientError
+
+    cfg = load_config()
+    monkeypatch.setenv("OUTREACH_API_BASE", "http://fake-outreach:8001")
+
+    class RefusingClient(_FakeOutreachClient):
+        def create_campaign(self, **_kwargs):
+            raise OutreachClientError("POST /campaigns -> 400: no advanced prospects", retryable=False)
+
+    _patch_outreach_client(monkeypatch, RefusingClient)
+    saved = []
+    stats = discover.DiscoveryStats(region="GA", run_id="run1")
+
+    asyncio.run(discover._handoff_to_outreach(
+        cfg, "run1", stats, on_progress=None,
+        checkpoint_save=lambda key, status, payload: saved.append((key, status, payload)) or True,
+    ))
+
+    assert stats.outreach["campaign_status"] == "failed" and stats.outreach["retryable"] is False
+    assert [status for _, status, _ in saved] == ["started", "done"]    # asking again would fail the same way
 
 
 def test_handoff_reports_excluded_no_contact_companies(monkeypatch):
@@ -423,7 +486,9 @@ def test_handoff_failure_is_recorded_not_raised(monkeypatch):
     stats = discover.DiscoveryStats(region="GA", run_id="run1")
     asyncio.run(discover._handoff_to_outreach(cfg, "run1", stats, on_progress=None))  # must not raise
 
-    assert stats.outreach == {"error": "Outreach Agent API unreachable"}
+    assert stats.outreach == {
+        "error": "Outreach Agent API unreachable", "retryable": False, "stage": "import", "status": "incomplete",
+    }
     assert FailingClient.instances[0].closed is True  # client.close() still runs
 
 

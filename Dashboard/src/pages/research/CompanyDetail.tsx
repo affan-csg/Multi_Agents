@@ -8,7 +8,7 @@ import { HeldContacts } from "../../components/HeldContacts";
 import { CompanyLinks } from "../../components/CompanyLinks";
 import { JobDiscoveryStatus } from "../../components/JobDiscoveryStatus";
 import { OpenRolesTable } from "../../components/OpenRolesTable";
-import { ATS_UNKNOWN_TITLE, atsCandidate, jobDiscoveryView, type JobDiscoveryInput } from "../../jobDiscovery";
+import { jobDiscoveryView, unknownAtsChip, type JobDiscoveryInput } from "../../jobDiscovery";
 import { companyTypeLabel } from "./companyType";
 import { acceptedDepthValue, describeField } from "./fieldGaps";
 
@@ -97,7 +97,13 @@ export function CompanyDetail({ runId, domain, busy, onBack, onQualify, onContac
     job_discovery_notes: company.job_discovery_notes,
     research_outcomes: company.research_outcomes as Record<string, unknown> | null,
     verified: postings.length,
+    source_access: detail.job_source_status?.access ?? null,
   };
+  const unknownChip = unknownAtsChip({
+    ats_provider: company.ats_provider,
+    research_outcomes: company.research_outcomes as Record<string, unknown> | null,
+    job_source_status: detail.job_source_status,
+  });
   const jobView = jobDiscoveryView(jobInput);
   const qualificationFailed = !qualification && qualAttempt?.status === "failed";
   const withheld = withheldContactsMessage(detail);
@@ -130,11 +136,12 @@ export function CompanyDetail({ runId, domain, busy, onBack, onQualify, onContac
               )}
               {!company.ats_provider && company.hiring_signal === "unknown" ? (
                 <span
-                  className="meta-chip"
-                  title={atsCandidate(company)?.title ?? ATS_UNKNOWN_TITLE}
+                  className={`meta-chip${detail.job_source_status?.access ? " meta-chip--blocked" : ""}`}
+                  title={unknownChip.title}
+                  data-source-status={detail.job_source_status?.access?.status}
                 >
                   <Icon name="chart" size={14} />
-                  {atsCandidate(company)?.label ?? "ATS unknown"}
+                  {unknownChip.label}
                 </span>
               ) : (
                 <AtsBadge provider={company.ats_provider} method={company.job_discovery_method} />

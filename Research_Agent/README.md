@@ -251,9 +251,21 @@ missing.
 
 Unset `OUTREACH_API_BASE` (the default) and nothing changes about how a
 research run behaves — the hand-off is skipped, not attempted-and-failed.
-A hand-off failure (Outreach unreachable, etc.) is recorded on the run's
-result (`stats.outreach = {"error": ...}`) but never fails the research run
-itself, which already succeeded before this step runs.
+A hand-off failure (Outreach unreachable, a timeout, a 5xx, ...) is
+recorded on the run's result but never fails the research run itself, which
+already succeeded before this step runs: the job finishes `done` and
+`stats.outreach` says how far the hand-off got --
+`{"status": "incomplete", "stage": "import" | "campaign", "error": ..., "retryable": ...}`,
+plus `imported` once the import succeeded. A failure at the `campaign` stage
+is `campaign_status: "unconfirmed"` when retryable (a timeout does not mean
+nothing happened: `POST /campaigns` drafts synchronously and Outreach keeps
+going after the caller stops waiting) and `"failed"` when not; the
+deterministic `campaign_id` is included so it can be looked up in Outreach.
+A retryable failure leaves the hand-off checkpoint open, so resuming the job
+asks again (the import and the campaign id are idempotent). Because drafting
+takes about ten seconds per prospect, `POST /campaigns` waits up to
+`OUTREACH_CAMPAIGN_TIMEOUT_SECONDS` (default 300) instead of the 30 seconds
+every other call gets.
 
 The hand-off fires any time qualify + contacts actually ran for Tier A/B
 companies — the Dashboard's automatic path, **and** the CLI's
@@ -261,6 +273,40 @@ companies — the Dashboard's automatic path, **and** the CLI's
 *qualify/contacts* step differs in how it's triggered (automatic vs.
 explicit opt-in) between the two; once it runs, the Outreach hand-off follows
 the same way on either path.
+
+## Job sources that cannot be read, and how they are recovered
+
+A company whose job sources could not be read says so instead of "ATS unknown": **Blocked (403)**,
+**Rate limited (429)**, **Access denied**, **JavaScript required** or **Source unavailable**, with the
+reason, the affected address, the service behind the refusal when its page names one (Cloudflare,
+Akamai, ...) and when it may be asked again. It is worked out when the company is shown, from the stored
+detection record (`GET /companies/{domain}` returns `job_source_status`), and is never "no careers page"
+or "no open roles". What recovers a source, in the order it is tried and never beyond it:
+
+- **Safe retries.** A host that throttles (429) or is briefly unavailable (503) and sends a short
+  `Retry-After` is asked once more after that wait (`http.MAX_RETRY_AFTER_SECONDS`); a longer or missing wait
+  is the answer. A host that refuses (403/401) twice without ever serving a page, or throttles once, is not
+  asked again for the rest of the run, by detection or by job discovery; the addresses stay in the record
+  for review. Nothing tries another way past a refusal.
+- **ADP Workforce Now** (`ats/adp.py`) is read: a board the company's own careers page links
+  (`workforcenow.adp.com/.../recruitment.html?cid=...`) is read from the public JSON the page itself calls.
+  Confirmed against a live public board; the opening's own page address could not be confirmed, so every
+  opening carries the board address and is shown as a listing. A `cid` names no company: it counts only when
+  one page of the company's own links exactly one board. **Paycor Recruiting and TriNet Hire are still only
+  named** ("not supported"): no real response from either could be read, so no reader was built.
+- **Script-drawn pages** (`js_render.py`, optional, `pip install "Research_Agent[render]"` +
+  `playwright install chromium`, `RESEARCH_JS_RENDER`): a careers page that is nearly all script, or a careers
+  page that showed no board anywhere, is opened once in a headless browser and read like any other page
+  (same links, same ownership checks, at most 3 per company). Never a host that has refused us, a page
+  robots.txt disallows, a bare IP or internal name, or a redirect to another site. Without a browser the page
+  stays "JavaScript required" and the record says no browser ran.
+- **Older companies** with no record of why they have no ATS: `csg redetect-ats` (dry run by default; `--run`,
+  `--domain`, `--scope`, `--limit`, `--apply`) reads their sources again with plain HTTP, no model and no
+  Hunter, and **appends** the result to `research_outcomes._ats_redetections` (the newest 10 are kept). The
+  ATS, hiring signal, scores, postings and contacts are not touched. A company whose source refused us
+  recently is skipped until a cool-down passes (72 h after a 403/401, 1 h after a 429); there is no override.
+  `python scripts/unknown_ats_audit.py` (read only) lists every company with no confirmed job signal in one
+  category with its way forward.
 
 ## Config
 

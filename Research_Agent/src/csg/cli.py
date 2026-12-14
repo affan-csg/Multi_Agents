@@ -21,9 +21,10 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
-from . import (contacts as contacts_mod, db, discover as discover_mod, export, handoff, page_confirmation,
-               pipeline, qualify as qualify_mod, re_research as re_research_mod,
-               rescore as rescore_mod, snapshots)
+from . import (contacts as contacts_mod, db, discover as discover_mod, export, handoff, js_render as js_render_mod,
+               page_confirmation, pipeline, qualify as qualify_mod, re_research as re_research_mod,
+               redetect as redetect_mod, rescore as rescore_mod, snapshots, source_access as source_access_mod)
+from .http import Fetcher
 from .config import load_config
 from .discovery import DiscoveryError, research as research_mod
 from .job_outcomes import readable_notes
@@ -202,6 +203,78 @@ def resume_run(
                       f"[green]enriched[/green] {stats.enriched}\n")
         if stats.pipeline:
             _funnel(stats.pipeline)
+    finally:
+        conn.close()
+
+
+@app.command("redetect-ats")
+def redetect_ats(
+    run_id: Optional[str] = typer.Option(None, "--run", help="Only companies scored in this run."),
+    domain: list[str] = typer.Option([], "--domain", "-d", help="Only these companies (repeatable)."),
+    scope: str = typer.Option(redetect_mod.MISSING_EVIDENCE, "--scope",
+                              help="missing_evidence: no record of what detection saw (default); "
+                                   "unconfirmed: every company with no confirmed job signal."),
+    limit: int = typer.Option(25, "--limit", help="At most this many companies in one invocation."),
+    apply: bool = typer.Option(False, "--apply", help="Append the results to the companies. Without it nothing is written."),
+    config: Optional[Path] = typer.Option(None, "--config", "-c"),
+) -> None:
+    """Read the job sources of companies with no ATS and no record of why, again, and append what is seen.
+
+    Plain HTTP detection and job discovery (and a browser for a script-drawn page, if one is installed). No model,
+    no Hunter, no grounded search, no email. Without --apply it only prints what it found. With --apply the result
+    is ADDED to each company as a new entry in research_outcomes._ats_redetections: nothing stored is changed
+    (not the ATS, the hiring signal, the scores, the postings or the contacts). A company whose source refused or
+    throttled us recently is skipped until a cool-down passes; there is no way around that."""
+    if scope not in redetect_mod.SCOPES:
+        console.print(f"[red]--scope must be one of {', '.join(redetect_mod.SCOPES)}[/red]")
+        raise typer.Exit(2)
+    cfg = _cfg(config)
+    conn = db.connect()
+    try:
+        rows = db.select_all(conn, "companies", key="domain",
+                             select="domain,name,ats_provider,hiring_signal,last_checked,research_outcomes")
+        if run_id:
+            scored = {r["domain"] for r in conn.select("scores", run_id=f"eq.{run_id}", select="domain")}
+            rows = [r for r in rows if r["domain"] in scored]
+        if domain:
+            wanted = {d.lower().removeprefix("www.") for d in domain}
+            rows = [r for r in rows if r["domain"] in wanted]
+        chosen = redetect_mod.select(rows, scope)
+        if not chosen:
+            console.print("[green]nothing to re-detect[/green] for this scope.")
+            return
+        shown = chosen[:limit]
+        console.print(f"{len(chosen)} compan{'y' if len(chosen) == 1 else 'ies'} to re-detect"
+                      + (f"; reading the first {limit}" if len(chosen) > limit else "")
+                      + ("" if apply else "  [dim](dry run: nothing is written; add --apply to append the results)[/dim]"))
+
+        def line(item: dict) -> None:
+            state = item["state"]
+            if state == "cooling_down":
+                console.print(f"  {item['domain']:28} [yellow]cooling down[/yellow] until {item['retry_after']} (a source refused us)")
+            elif state == "failed":
+                console.print(f"  {item['domain']:28} [red]failed[/red] {item['error']}")
+            else:
+                result = (item["record"].get("result") or {})
+                access = source_access_mod.access_status({redetect_mod.KEY: {"entries": [item["record"]]}})
+                found = (f"{result.get('ats_provider')} board, {item['verified']} verified opening(s)" if result.get("ats_provider")
+                         else access["label"] if access else (result.get("outcome") or "nothing found"))
+                console.print(f"  {item['domain']:28} [green]{state}[/green] {found}")
+
+        async def go() -> list[dict]:
+            h = cfg.http
+            async with js_render_mod.session(), Fetcher(
+                user_agent=h["user_agent"], per_host_delay=float(h["per_host_delay_seconds"]),
+                timeout=float(h["timeout_seconds"]), cache_ttl_hours=float(h["cache_ttl_hours"]),
+                max_concurrency=int(h["max_concurrency"]),
+            ) as fetcher:
+                return await redetect_mod.run(fetcher, conn, shown, apply=apply, limit=limit, report=line)
+
+        summary = asyncio.run(go())
+        counts: dict[str, int] = {}
+        for item in summary:
+            counts[item["state"]] = counts.get(item["state"], 0) + 1
+        console.print("  ".join(f"{state}: {n}" for state, n in sorted(counts.items())))
     finally:
         conn.close()
 

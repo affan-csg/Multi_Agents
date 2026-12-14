@@ -1797,6 +1797,35 @@ def _campaign_name(run_id: str, stats: DiscoveryStats, imported_count: int) -> s
     return f"{region} — {tier_summary} ({when.strftime('%b')} {when.day}, {when.year})"
 
 
+def _handoff_campaign_id(run_id: str) -> str:
+    """The campaign a run's hand-off creates. Deterministic, so a hand-off asked twice (a timeout
+    that did not stop Outreach from finishing, a resumed job) reaches the same campaign."""
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"csg-research-run:{run_id}"))
+
+
+def _handoff_failure(
+    exc: Exception, *, retryable: bool, stage: str, run_id: str, imported: Optional[int],
+    excluded: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """What a failed hand-off says about itself on ``stats.outreach``: where it stopped and what
+    is known to have happened. Research is finished work either way; this is only the report.
+
+    A failure while asking for the campaign is "unconfirmed", not "failed": ``POST /campaigns``
+    is synchronous on Outreach's side, which keeps drafting after the caller stops waiting
+    (a timeout, a dropped connection), so the campaign may well exist."""
+    failure: dict[str, Any] = {
+        "error": str(exc), "retryable": retryable, "stage": stage, "status": "incomplete",
+    }
+    if imported is not None:
+        failure["imported"] = imported
+    if stage == "campaign":
+        failure["campaign_id"] = _handoff_campaign_id(run_id)
+        failure["campaign_status"] = "unconfirmed" if retryable else "failed"
+    if excluded:
+        failure["excluded_no_contact"] = excluded
+    return failure
+
+
 async def _handoff_to_outreach(
     cfg: Config, run_id: str, stats: DiscoveryStats, on_progress: Optional[ProgressFn],
     checkpoint_load: Optional[Callable[[str], Optional[dict[str, Any]]]] = None,
@@ -1812,9 +1841,13 @@ async def _handoff_to_outreach(
     that already exists for a low-quality LLM qualification. Skipped
     entirely, not failed, if OUTREACH_API_BASE isn't configured -- this is an
     optional integration, not a requirement to run Research standalone.
-    Failures are recorded on stats.outreach, never raised: the research run
-    (already scored, qualified, and contacted) must not be reported as
-    failed just because the downstream Outreach Agent is unreachable.
+    Failures are recorded on stats.outreach, never raised -- including a
+    retryable one (a timeout, a 5xx, a throttle): the research run (already
+    scored, qualified, and contacted) must not be reported as failed just
+    because the downstream Outreach Agent is slow or unreachable. A retryable
+    failure leaves the hand-off checkpoint at "started", so a resumed job asks
+    again (the import and the campaign id are idempotent); a permanent one is
+    recorded as done, because asking again would fail the same way.
     """
     base = cfg.outreach_api_base
     if not base:
@@ -1840,6 +1873,9 @@ async def _handoff_to_outreach(
     from .outreach_client import OutreachClient, OutreachClientError
 
     client = OutreachClient(base)
+    stage = "import"
+    imported_count: Optional[int] = None
+    excluded: list[dict[str, Any]] = []
     try:
         imported = _call_with_compatible_kwargs(
             client.import_prospects,
@@ -1866,11 +1902,12 @@ async def _handoff_to_outreach(
         if on_progress:
             on_progress("outreach", 1, 2, "drafting campaign")
 
+        stage = "campaign"
         created = _call_with_compatible_kwargs(
             client.create_campaign,
             name=_campaign_name(run_id, stats, imported_count),
             research_run_id=run_id, tiers=["A", "B"],
-            campaign_id=str(uuid.uuid5(uuid.NAMESPACE_URL, f"csg-research-run:{run_id}")),
+            campaign_id=_handoff_campaign_id(run_id),
             domains=stats.advanced_domains,
         )
         if ensure_owned:
@@ -1902,10 +1939,13 @@ async def _handoff_to_outreach(
         if on_progress:
             on_progress("outreach", 2, 2, "done")
     except OutreachClientError as exc:
-        if exc.retryable:
-            raise
-        stats.outreach = {"error": str(exc)}
-        if checkpoint_save and not checkpoint_save(
+        stats.outreach = _handoff_failure(
+            exc, retryable=exc.retryable, stage=stage, run_id=run_id, imported=imported_count,
+            excluded=excluded,
+        )
+        # A retryable failure keeps its "started" checkpoint, so a resumed job asks again; a
+        # permanent one is final.
+        if not exc.retryable and checkpoint_save and not checkpoint_save(
             handoff_key, "done", {"run_id": run_id, "result": stats.outreach},
         ):
             raise asyncio.CancelledError()

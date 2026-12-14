@@ -220,6 +220,8 @@ def test_a_recorded_ats_carries_no_vendor_hint():
     ('<a href="https://recruiting.paylocity.com/recruiting/jobs/All/x/Acme">Jobs</a>', "Paylocity"),
     ('<a href="https://jobs.jobvite.com/acme/jobs">Jobs</a>', "Jobvite"),
     ('<script src="https://acme.teamtailor.com/embed.js"></script>', "Teamtailor"),
+    # codoxo.com's careers page loads this script; it was "ATS unknown" with nothing said about why.
+    ('<script src="https://app.trinethire.com/embed/careers.js"></script>', "TriNet Hire"),
 ])
 def test_each_vendor_is_recognised_only_by_an_address_the_page_carries(html, vendor):
     assert [h["vendor"] for h in diagnostics.vendor_hints(html)] == [vendor]
@@ -253,3 +255,8 @@ def test_a_page_served_at_several_addresses_has_its_board_links_checked_once():
         "https://acme.com", "https://acme.com/careers", "https://acme.com/careers/", "https://acme.com/jobs")})
     assert run(ats.detect(fetcher, "acme.com", name="Acme Software")) is None
     assert fetcher.asked.count("https://api.lever.co/v0/postings/acme?mode=json") <= 2   # once for the page, once for guessing
+
+
+def test_a_lookalike_of_the_trinet_hire_address_is_not_a_hint():
+    assert diagnostics.vendor_hints('<script src="https://app.trinethire.com.evil.io/x.js"></script>') == []
+    assert diagnostics.vendor_hints("<p>We hire through TriNet Hire (trinethire.com)</p>") == []

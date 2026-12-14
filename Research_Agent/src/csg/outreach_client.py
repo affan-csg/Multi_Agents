@@ -21,6 +21,13 @@ If OUTREACH_API_BASE is unset, or Outreach is unreachable, or any call
 fails, the hand-off/cleanup is skipped -- this must never fail or block the
 research operation itself, which already succeeded before this runs (see
 discover.py and db.delete_run).
+
+POST /campaigns is synchronous on Outreach's side and drafts one email per
+prospect with an LLM (about ten seconds each), so it gets its own, longer read
+timeout (OUTREACH_CAMPAIGN_TIMEOUT_SECONDS, default 300 -- the Cloud Run
+request ceiling) instead of the 30 s every other call uses. Even so a timeout
+there does not mean nothing happened: Outreach keeps drafting after the caller
+stops waiting, and the campaign id is deterministic, so asking again is safe.
 """
 
 from __future__ import annotations
@@ -38,9 +45,32 @@ class OutreachClientError(RuntimeError):
         self.retryable = retryable
 
 
+DEFAULT_CAMPAIGN_TIMEOUT_SECONDS = 300.0
+
+
+def _campaign_timeout() -> float:
+    try:
+        value = float(os.environ.get("OUTREACH_CAMPAIGN_TIMEOUT_SECONDS", ""))
+    except ValueError:
+        return DEFAULT_CAMPAIGN_TIMEOUT_SECONDS
+    return value if value > 0 else DEFAULT_CAMPAIGN_TIMEOUT_SECONDS
+
+
+def _body(r: httpx.Response, method: str, base: str, path: str) -> dict[str, Any]:
+    """The JSON of a successful answer. A proxy's HTML page or a cut-off body is a client
+    error, not a stray ValueError that would escape the hand-off's error handling."""
+    try:
+        return r.json()
+    except ValueError as exc:
+        raise OutreachClientError(
+            f"{method} {base}{path} -> {r.status_code}: the answer was not JSON ({exc})", retryable=True,
+        ) from exc
+
+
 class OutreachClient:
-    def __init__(self, base_url: str, timeout: float = 30.0) -> None:
+    def __init__(self, base_url: str, timeout: float = 30.0, campaign_timeout: Optional[float] = None) -> None:
         self.base = base_url.rstrip("/")
+        self.campaign_timeout = campaign_timeout if campaign_timeout is not None else _campaign_timeout()
         headers = {}
         service_token = os.environ.get("RESEARCH_OUTREACH_SERVICE_TOKEN")
         if service_token:
@@ -52,9 +82,12 @@ class OutreachClient:
 
     def _post(
         self, path: str, json_body: dict[str, Any], *, headers: Optional[dict[str, str]] = None,
+        timeout: Optional[float] = None,
     ) -> dict[str, Any]:
         try:
-            request_options = {"headers": headers} if headers is not None else {}
+            request_options: dict[str, Any] = {"headers": headers} if headers is not None else {}
+            if timeout is not None:
+                request_options["timeout"] = timeout
             r = self._client.post(path, json=json_body, **request_options)
         except httpx.RequestError as exc:
             raise OutreachClientError(
@@ -65,7 +98,7 @@ class OutreachClient:
                 f"POST {self.base}{path} -> {r.status_code}: {r.text}",
                 retryable=r.status_code == 408 or r.status_code == 429 or r.status_code >= 500,
             )
-        return r.json()
+        return _body(r, "POST", self.base, path)
 
     def _get(self, path: str) -> dict[str, Any]:
         try:
@@ -79,7 +112,7 @@ class OutreachClient:
                 f"GET {self.base}{path} -> {r.status_code}: {r.text}",
                 retryable=r.status_code == 408 or r.status_code == 429 or r.status_code >= 500,
             )
-        return r.json()
+        return _body(r, "GET", self.base, path)
 
     def _delete(self, path: str) -> dict[str, Any]:
         try:
@@ -93,7 +126,7 @@ class OutreachClient:
                 f"DELETE {self.base}{path} -> {r.status_code}: {r.text}",
                 retryable=r.status_code == 408 or r.status_code == 429 or r.status_code >= 500,
             )
-        return r.json()
+        return _body(r, "DELETE", self.base, path)
 
     def import_prospects(
         self, run_id: str, *, tiers: list[str], idempotency_key: Optional[str] = None,
@@ -145,7 +178,7 @@ class OutreachClient:
             body["limit"] = limit
         if domains is not None:
             body["domains"] = domains
-        return self._post("/campaigns", body)
+        return self._post("/campaigns", body, timeout=self.campaign_timeout)
 
     def delete_research_run(self, run_id: str) -> dict[str, Any]:
         """Cascade-delete whatever Outreach imported for this run (campaigns,

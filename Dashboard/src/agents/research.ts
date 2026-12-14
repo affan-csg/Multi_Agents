@@ -485,7 +485,50 @@ export interface OutcomeCandidate {
   verification?: { result?: string; reason?: string } | null;
 }
 
+/** Why a company's job sources could not be read (Research_Agent csg/source_access.py), worked out from the
+ *  stored detection record each time the company is shown. Never a verdict on the company: a blocked source
+ *  is one to review by hand or try again, not "no careers page" and not "no open roles". */
+export type SourceAccessStatus =
+  | "blocked_403" | "rate_limited_429" | "access_denied" | "javascript_required" | "source_unavailable";
+
+export interface SourceAccessFinding {
+  status: SourceAccessStatus;
+  label: string;
+  kind: "careers_page" | "job_board";
+  /** The affected address (or a board name when a board has no address). */
+  url: string;
+  urls: string[];
+  http_status: number | null;
+  reason: string;
+}
+
+export interface SourceAccess extends SourceAccessFinding {
+  sources: SourceAccessFinding[];
+  /** Pages never requested because their host was already refusing us this run. */
+  requests_skipped: number;
+  manual_review: boolean;
+  next_step: string;
+  /** The service in front of a site that refused us (Cloudflare, Akamai, ...), when its refusal page names one. */
+  protection?: string;
+  /** When a refused or throttled source may be asked again (UTC, ISO); absent when the record has no time. */
+  retry_after?: string;
+}
+
+export interface JobSourceStatus {
+  access: SourceAccess | null;
+  /** A job-board vendor the company's pages link that Research cannot read (never an ATS). */
+  vendor: { vendor: string; host?: string; url?: string; page?: string; readable?: boolean } | null;
+  /** A board seen but not confirmed as the company's (never an ATS, never counted). */
+  candidate: {
+    provider?: string | null; token?: string | null; state?: string; listed?: number;
+    /** A page that linked several boards of one vendor: which is the company's cannot be told. */
+    boards?: string[]; page?: string;
+  } | null;
+}
+
 export interface CompanyDetail {
+  /** Absent from an older Research. */
+  job_source_status?: JobSourceStatus;
   company: {
     domain: string;
     name: string | null;

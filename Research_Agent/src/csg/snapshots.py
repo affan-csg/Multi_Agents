@@ -397,6 +397,7 @@ def build(
     # stays the same snapshot whichever run re-entered the company.
     if isinstance(payload.get("research_outcomes"), dict):
         payload["research_outcomes"].pop(db.RUN_CLAIMS_KEY, None)
+        payload["research_outcomes"].pop(db.REDETECTIONS_KEY, None)
     assessment = _jsonable(assessment) if assessment else None
     names, emails, profiles = _hunter_identity(contacts, assessment)
 

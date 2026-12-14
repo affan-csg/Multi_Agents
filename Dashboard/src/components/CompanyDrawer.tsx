@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { researchApi, type CompanyDetail } from "../agents/research";
 import { AtsBadge, Avatar, DrawerSkeleton, Icon } from "./ui";
+import { unknownAtsChip } from "../jobDiscovery";
 
 interface Props {
   runId: string;
@@ -57,7 +58,17 @@ export function CompanyDrawer({ runId, domain, onClose, onOpenFull }: Props) {
                 </span>
               )}
               {detail.company.industry && <span className="meta-chip">{detail.company.industry}</span>}
-              <AtsBadge provider={detail.company.ats_provider} method={detail.company.job_discovery_method} />
+              {!detail.company.ats_provider && detail.company.hiring_signal === "unknown" && detail.job_source_status?.access ? (
+                <span
+                  className="meta-chip meta-chip--blocked"
+                  title={unknownAtsChip({ ats_provider: null, job_source_status: detail.job_source_status }).title}
+                  data-source-status={detail.job_source_status.access.status}
+                >
+                  {detail.job_source_status.access.label}
+                </span>
+              ) : (
+                <AtsBadge provider={detail.company.ats_provider} method={detail.company.job_discovery_method} />
+              )}
               {detail.outreach_ready && (
                 <span className="meta-chip" title="Has a verified contact email">
                   <Icon name="send" size={14} />

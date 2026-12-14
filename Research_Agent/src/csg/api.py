@@ -26,7 +26,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, model_validator
 
 from . import contacts as contacts_mod, db, dedupe as dedupe_mod, discover as discover_mod, qualify as qualify_mod, handoff
-from . import job_display
+from . import job_display, source_access
 from . import rescore as rescore_mod
 from . import snapshots
 from . import export_excel, export_pdf
@@ -1300,6 +1300,9 @@ def company_detail(run_id: str, domain: str) -> dict[str, Any]:
         flags = Prospect.compute_outreach_flags(people)
         research_assessment = db.latest_research_assessment(conn, domain)
         company_payload = company.model_dump()
+        # Why this company's job sources could not be read (blocked, throttled, script-rendered, an unsupported
+        # vendor), worked out from the stored detection record each time it is shown; nothing is stored.
+        source_state = source_access.source_status(company_payload.get("research_outcomes"), company.ats_provider)
         company_payload["research_outcomes"] = present_stored_enrichment_summary(
             company_payload.get("research_outcomes") or {},
         )
@@ -1308,6 +1311,7 @@ def company_detail(run_id: str, domain: str) -> dict[str, Any]:
         dossier = build_dossier(company, postings=postings)
         payload = {
             "company": company_payload,
+            "job_source_status": source_state,
             "research_dossier": dossier_summary(dossier),
             "score": scores[0] if scores else None,
             "postings": [{**p.model_dump(mode="json"), **job_display.describe_posting(p)} for p in postings],

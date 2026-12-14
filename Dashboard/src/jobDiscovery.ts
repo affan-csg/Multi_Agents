@@ -10,6 +10,8 @@
  * The labels match Research_Agent/src/csg/job_outcomes.py (a Python test fails on drift).
  */
 
+import type { JobSourceStatus, SourceAccess } from "./agents/research";
+
 export type JobDiscoveryOutcome =
   | "verified_ats"
   | "verified_careers_page"
@@ -48,9 +50,12 @@ export type JobDiscoveryKind =
   | "failed"            // an error stopped a stage
   | "stale"             // roles were confirmed when discovery ran, none is current now
   | "unknown_legacy"    // an older run that did not record why
-  | "none_legacy";
+  | "none_legacy"
+  | "blocked";          // the company's site or job board refused, throttled or could not be shown (Research's source_access)
 
 export interface JobDiscoveryView {
+  /** Set when `kind` is "blocked": the finding to show with its address and reason. */
+  access?: SourceAccess;
   kind: JobDiscoveryKind;
   outcome: JobDiscoveryOutcome | null;
   tone: "ok" | "neutral" | "warn" | "error";
@@ -86,6 +91,8 @@ export interface JobDiscoveryInput {
   research_outcomes?: Record<string, unknown> | null;
   /** Postings the page lists (the API returns only verified ones). */
   verified?: number;
+  /** Why the company's sources could not be read, from the API's `job_source_status.access`. */
+  source_access?: SourceAccess | null;
 }
 
 const LEADING_SLUG = /^\s*outcome=([a-z_]+)\s*(?:;\s*)?/;
@@ -168,6 +175,33 @@ function reasonsFor(ledger: Ledger | null): string[] {
   return reasons;
 }
 
+/** What a person can do about a source that could not be read, and which other sources had the same trouble. */
+function blockedReasons(access: SourceAccess): string[] {
+  const reasons = [access.next_step];
+  const others = access.sources.filter((source) => source.url !== access.url || source.status !== access.status);
+  for (const source of others) reasons.push(`${source.label}: ${source.reason}`);
+  if (access.requests_skipped > 0) {
+    reasons.push(
+      `${plural(access.requests_skipped, "address", "addresses")} on that site ${access.requests_skipped === 1 ? "was" : "were"} not requested ` +
+        "again once it refused; they are kept in the record for review.",
+    );
+  }
+  return reasons;
+}
+
+/** The address as a link only when it is a web address; a board name is shown as text. */
+export function isWebAddress(value: string | null | undefined): value is string {
+  return typeof value === "string" && /^https?:\/\//i.test(value);
+}
+
+/** Tooltip and label for the chip that replaces "ATS unknown" when the cause is known. */
+export function sourceAccessChip(access: SourceAccess): { label: string; title: string } {
+  return {
+    label: access.label,
+    title: `${access.reason} Affected address: ${access.url}. ${NOT_A_ZERO}`,
+  };
+}
+
 const VIA: Partial<Record<JobDiscoveryOutcome, string>> = {
   verified_ats: "read from the company's job board",
   verified_careers_page: "confirmed on the company's own careers pages",
@@ -218,6 +252,15 @@ export function jobDiscoveryView(input: JobDiscoveryInput): JobDiscoveryView {
       ...base, kind: "failed", tone: "error",
       headline: "Job discovery failed",
       detail: `A technical error stopped job discovery before it could finish. ${NOT_A_ZERO}${leads}`,
+    };
+  }
+  if (outcome === "incomplete_sources_inaccessible" && input.source_access) {
+    const access = input.source_access;
+    return {
+      ...base, access, kind: "blocked", tone: "warn",
+      headline: `${access.kind === "job_board" ? "Job board" : "Careers site"} not read: ${access.label}`,
+      detail: `${access.reason} ${NOT_A_ZERO}${leads}`,
+      reasons: blockedReasons(access),
     };
   }
   if (outcome === "incomplete_sources_inaccessible") {
@@ -336,6 +379,7 @@ export const PROVIDER_NAME: Record<string, string> = {
   ukg: "UKG Pro Recruiting",
   recruitee: "Recruitee",
   breezy: "Breezy",
+  adp: "ADP Workforce Now",
 };
 export const CAREERS_PAGE_LABEL = "Careers page";
 export const GOOGLE_SEARCH_LABEL = "Google Search";
@@ -371,6 +415,9 @@ const CANDIDATE_STATE_TITLE: Record<string, string> = {
   cited_unproven: "Research cited a board at this address, but nothing shows it is this company's, so nothing was counted.",
   unreachable: "The company's pages point to this board, but it could not be read (refused, throttled or unavailable).",
   rejected: "The company's pages point to this board, but it answered our request with an error, so it could not be read.",
+  ambiguous:
+    "The company's careers page links more than one board from this vendor, and such a board's address names no company, " +
+    "so none could be shown to be this company's and nothing was counted.",
 };
 
 /** `research_outcomes._ats_detection.ats_candidate`, when there is one and the company has no ATS recorded;
@@ -378,14 +425,27 @@ const CANDIDATE_STATE_TITLE: Record<string, string> = {
 export function atsCandidate(input: {
   ats_provider?: string | null;
   research_outcomes?: Record<string, unknown> | null;
+  /** The API's read-time view of the stored record; it also explains records saved before a vendor or a cited
+   *  board was recognised. When it is present it is used instead of reading the raw record here. */
+  job_source_status?: JobSourceStatus | null;
 }): AtsCandidate | null {
   if (input.ats_provider) return null;
-  const record = input.research_outcomes?._ats_detection;
+  const record = input.job_source_status
+    ? { ats_candidate: input.job_source_status.candidate, ats_vendor_hint: input.job_source_status.vendor }
+    : input.research_outcomes?._ats_detection;
   const raw = record && typeof record === "object" ? (record as Record<string, unknown>).ats_candidate : null;
   if (!raw || typeof raw !== "object") {
     const hint = record && typeof record === "object" ? (record as Record<string, unknown>).ats_vendor_hint : null;
     const vendor = hint && typeof hint === "object" ? (hint as Record<string, unknown>).vendor : null;
     if (typeof vendor !== "string" || !vendor) return null;
+    if (hint && (hint as Record<string, unknown>).readable === true) {
+      // A board Research reads now, on a company nobody has re-checked since: not "not supported".
+      return {
+        label: `${vendor} (not yet re-checked)`,
+        title: `The company's careers page links a ${vendor} job board that Research can read now, but this company ` +
+          `was last checked before that. Re-detecting it (csg redetect-ats) will read the board; nothing is counted until then. ${NOT_A_ZERO}`,
+      };
+    }
     return {
       label: `${vendor} (not supported)`,
       title: `The company's careers page links a ${vendor} job board. Research cannot read that kind of board yet, ` +
@@ -400,6 +460,20 @@ export function atsCandidate(input: {
     label: `${name} (unconfirmed)`,
     title: `${CANDIDATE_STATE_TITLE[state] ?? "Seen, but not confirmed as this company's board."} ${NOT_A_ZERO}`,
   };
+}
+
+/** What the ATS chip of a company with no ATS and no confirmed job signal says, most specific cause first: the
+ *  source that refused or could not be shown ("Blocked (403)"), else the vendor or board its pages show
+ *  ("ADP (not supported)", "Rippling (unconfirmed)"), else that nothing identified one. */
+export function unknownAtsChip(input: {
+  ats_provider?: string | null;
+  research_outcomes?: Record<string, unknown> | null;
+  job_source_status?: JobSourceStatus | null;
+}): { label: string; title: string } {
+  const access = input.job_source_status?.access;
+  if (access) return sourceAccessChip(access);
+  const candidate = atsCandidate(input);
+  return candidate ?? { label: "ATS unknown", title: ATS_UNKNOWN_TITLE };
 }
 
 export type UrlKind = "job" | "listing" | "none";

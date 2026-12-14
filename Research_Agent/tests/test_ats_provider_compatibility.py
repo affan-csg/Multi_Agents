@@ -1,7 +1,7 @@
 """Job boards saved by a newer release must not break this one after a rollback.
 
 The release after this one reads UKG Pro Recruiting, Recruitee and Breezy boards and
-stores "ukg", "recruitee" or "breezy" as the provider on companies and job postings.
+stores "ukg", "recruitee", "breezy" or "adp" as the provider on companies and job postings.
 Without accepting those values this release cannot load those rows at all (company
 page, rescore and exports fail for the company). The same was done for Oracle in
 ``test_oracle_record_compatibility.py``.
@@ -25,6 +25,7 @@ NEW_PROVIDERS = {
     "ukg": "netspi.rec.pro.ukg.net/NET1500NSPI/944d4e9c-f503-4e74-bb8b-f79214e2a5e1",
     "recruitee": "example",
     "breezy": "example",
+    "adp": "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d",
 }
 
 

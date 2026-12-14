@@ -36,11 +36,14 @@ from __future__ import annotations
 
 import asyncio
 import re
+import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Iterator, Optional
 from urllib.parse import urlparse
+
+from . import adp
 
 KEY = "_ats_detection"
 VERSION = 1
@@ -83,6 +86,13 @@ class Log:
     # Boards already asked a second time in this run: one board is paused for once, however many
     # places (the careers page, a cited address, a job page's link) meet it.
     retried: set[tuple[str, str]] = field(default_factory=set)
+    # What each host has answered this run: see ``host_blocked``.
+    hosts: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # A careers page that linked several boards of one vendor whose address names no company (ADP): which
+    # of them is the company's cannot be told from the page, so none is accepted.
+    ambiguous: list[dict[str, Any]] = field(default_factory=list)
+    # Pages opened in a browser (``csg.js_render``) or asked for and not opened, and why.
+    renders: list[dict[str, Any]] = field(default_factory=list)
 
 
 _LOG: ContextVar[Optional[Log]] = ContextVar("csg_ats_detection_log", default=None)
@@ -117,6 +127,95 @@ def read_pages(stored_outcomes: Any = None) -> list[str]:
         if isinstance(url, str) and page.get("status") == 200 and not page.get("same_as") and url not in found:
             found.append(url)
     return found
+
+
+# --------------------------------------------------------------------------
+# hosts that refuse us
+# --------------------------------------------------------------------------
+
+# Two refusals (403, 401) from a host that has never answered a page are a block, not a missing
+# path: a bot wall refuses everything, so the other guessed paths on that host would only be refused
+# the same way (and cost a request and a politeness delay each). One throttle (429) is enough to
+# stop asking that host for the rest of the run. A host that has answered any page is never stopped:
+# a path-specific 403 (greenlight.com refuses /jobs and serves /careers) says nothing about the rest.
+REFUSALS_BEFORE_BLOCK = 2
+_REFUSED = (401, 403)
+
+
+def _site(url: str) -> str:
+    return (urlparse(url if "://" in url else f"//{url}").hostname or "").lower().removeprefix("www.")
+
+
+def note_host_status(url: str, status: int) -> None:
+    """Remember what a host answered, so a host that only refuses is not asked again this run."""
+    log = _LOG.get()
+    if log is None:
+        return
+    entry = log.hosts.setdefault(_site(url), {"refused": 0, "ok": False, "blocked": None, "skipped": 0,
+                                              "blocked_at": None})
+    if status == 200:
+        entry["ok"] = True
+        entry["refused"] = 0
+    elif status in _REFUSED:
+        entry["refused"] += 1
+        if entry["refused"] >= REFUSALS_BEFORE_BLOCK and not entry["ok"] and entry["blocked"] is None:
+            entry["blocked"] = status
+            entry["blocked_at"] = time.time()
+    elif status == 429 and entry["blocked"] is None:
+        entry["blocked"] = 429
+        entry["blocked_at"] = time.time()
+
+
+def host_blocked(url: str) -> Optional[int]:
+    """The status that stops this run asking the url's host again (403, 401 or 429), else None.
+    Always None outside a recording, so nothing outside a run is ever held back."""
+    log = _LOG.get()
+    entry = log.hosts.get(_site(url)) if log is not None else None
+    return entry["blocked"] if entry and entry["blocked"] is not None and not entry["ok"] else None
+
+
+def note_skipped(url: str, status: int, step: str = "careers_scan") -> None:
+    """A page that was not requested because its host was already refusing us. Kept in the record, with
+    the status that stopped it, so the address is not lost: it is a source to review by hand, not a miss."""
+    log = _LOG.get()
+    if log is None:
+        return
+    entry = log.hosts.get(_site(url))
+    if entry is not None:
+        entry["skipped"] += 1
+    note_page(step=step, url=url, status=status, bytes=0, skipped="host_blocked")
+
+
+def note_ambiguous_boards(provider: str, tokens: list[str], address: str) -> None:
+    """A page linked more than one board of a vendor whose board address names no company."""
+    log = _LOG.get()
+    if log is not None and len(log.ambiguous) < 4:
+        log.ambiguous.append({"provider": provider, "boards": list(tokens)[:6], "page": address})
+
+
+MAX_RENDER_NOTES = 8
+
+
+def note_render(url: str, state: str, *, why: str, status: Optional[int] = None, detail: Optional[str] = None,
+                chars: Optional[int] = None) -> None:
+    """A page that was opened in a browser, or was asked for and not opened (``state`` says which)."""
+    log = _LOG.get()
+    if log is None or len(log.renders) >= MAX_RENDER_NOTES:
+        return
+    entry = {"url": url[:300], "state": state, "why": why, "status": status, "detail": detail, "chars": chars}
+    log.renders.append({k: v for k, v in entry.items() if v is not None})
+
+
+def render_count() -> int:
+    """Pages opened (or tried) in a browser for this record so far."""
+    log = _LOG.get()
+    return sum(1 for r in log.renders if r.get("state") in ("rendered", "timeout", "error", "refused")) if log else 0
+
+
+def rendered_before(url: str) -> bool:
+    """Whether this record already asked for the page to be opened in a browser."""
+    log = _LOG.get()
+    return bool(log) and any(r.get("url") == url[:300] for r in log.renders)
 
 
 def note_attempt(**entry: Any) -> None:
@@ -306,7 +405,7 @@ UNSUPPORTED_VENDORS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
         ("Taleo", r"(?:^|\.)taleo\.net$"),
         ("SAP SuccessFactors", r"(?:^|\.)successfactors\.(?:com|eu)$"),
         ("Paylocity", r"^recruiting\.paylocity\.com$"),
-        ("ADP", r"^(?:workforcenow|recruiting)\.adp\.com$"),
+        ("ADP", r"^(?:workforcenow(?:\.cloud)?|recruiting)\.adp\.com$"),
         ("Paycom", r"(?:^|\.)paycomonline\.net$"),
         ("JazzHR", r"(?:^|\.)applytojob\.com$"),
         ("Teamtailor", r"(?:^|\.)teamtailor\.com$"),
@@ -319,22 +418,75 @@ UNSUPPORTED_VENDORS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
         ("Paycor Recruiting", r"(?:^|\.)recruitingbypaycor\.com$"),
         ("Personio", r"^jobs\.personio\.(?:de|com)$"),
         ("Zoho Recruit", r"(?:^|\.)zohorecruit\.com$"),
+        ("TriNet Hire", r"(?:^|\.)trinethire\.com$"),
+        # Detection only, like every vendor here: no adapter, so none of these is an ATS Research reads.
+        # (ADP is read only at its Workforce Now recruitment address with a board id; see ``vendor_hints``.)
+        ("ADP", r"^myjobs\.adp\.com$"),
+        ("JobScore", r"(?:^|\.)jobscore\.com$"),
+        ("Trakstar Hire", r"^(?:hire\.trakstar\.com|[a-z0-9-]+\.recruiterbox\.com)$"),
+        ("Freshteam", r"(?:^|\.)freshteam\.com$"),
+        ("Gem", r"^jobs\.gem\.com$"),
+        ("Cornerstone", r"(?:^|\.)csod\.com$"),
+        ("BrassRing", r"(?:^|\.)brassring\.com$"),
+        ("isolved Hire", r"(?:^|\.)isolvedhire\.com$"),
+        ("Homerun", r"^[a-z0-9-]+\.homerun\.co$"),
     ))
 _ADDRESS = re.compile(r"(?:href|src|action|data-src)\s*=\s*[\"']([^\"']+)", re.I)
 
 
-def vendor_hints(body: str) -> list[dict[str, str]]:
-    """Unsupported job-board vendors whose address the page itself carries, once each."""
-    found: dict[str, str] = {}
-    for address in _ADDRESS.findall(body or ""):
+# A full address written into a script or a JSON blob the page carries ("https://workforcenow.adp.com/...").
+# It must have its scheme: a vendor named in prose, or a bare "icims.com", is never a hint.
+_WRITTEN_ADDRESS = re.compile(r"https?://[a-z0-9][a-z0-9.-]*[a-z0-9](?:[/?#][^\s\"'<>)\\]*)?", re.I)
+MAX_VENDOR_URL = 300
+
+
+def vendor_hints(body: str, *, with_url: bool = False) -> list[dict[str, str]]:
+    """Unsupported job-board vendors whose address the page itself carries, once each. With ``with_url`` each
+    hint also keeps the full address (the ADP ``cid``, the TriNet company), which is what anyone reviewing the
+    page by hand, or building a reader for that vendor, needs and what the host alone loses."""
+    text = (body or "").replace("\\/", "/")
+    found: dict[str, tuple[str, str]] = {}
+    for address in [*_ADDRESS.findall(text), *_WRITTEN_ADDRESS.findall(text)]:
         host = (urlparse(address if "://" in address or address.startswith("//") else f"//{address}"
                          ).hostname or "").lower()
         if not host:
             continue
         for name, pattern in UNSUPPORTED_VENDORS:
             if name not in found and pattern.search(host):
-                found[name] = host
-    return [{"vendor": name, "host": host} for name, host in found.items()]
+                # ADP's Workforce Now recruitment address with a board id is read (``ats.adp``): it is a board,
+                # not a vendor we cannot read. Every other ADP address (another host, no board id) still is one.
+                if name == "ADP" and adp.LINK_RE.search((address if "://" in address else f"https://{address}")
+                                                         .replace("&#38;", "&")):
+                    continue
+                found[name] = (host, address)
+    hints = [{"vendor": name, "host": host} for name, (host, _) in found.items()]
+    if with_url:
+        for hint in hints:
+            address = found[hint["vendor"]][1]
+            hint["url"] = (address if "://" in address else f"https://{address.lstrip('/')}")[:MAX_VENDOR_URL]
+    return hints
+
+
+# What a bot wall serves in place of the page (a 200 that is not the careers page).
+_BLOCK_PAGE = re.compile(
+    r"access denied|attention required|just a moment|verify you are (?:a )?human|are you a robot"
+    r"|pardon our interruption|request blocked|you have been blocked|checking your browser", re.I)
+_STRIP = re.compile(r"<(script|style|noscript|template)\b[^>]*>.*?</\1>|<!--.*?-->", re.I | re.S)
+_TAGS = re.compile(r"<[^>]+>")
+JS_SHELL_TEXT_CHARS = 250
+
+
+def _visible_text(body: str) -> str:
+    return re.sub(r"\s+", " ", _TAGS.sub(" ", _STRIP.sub(" ", body or ""))).strip()
+
+
+def script_drawn(status: int, body: Any, *, text: Optional[str] = None) -> bool:
+    """A page that is nearly all script and says almost nothing to a reader that does not run the script
+    (and is not a bot wall's page, told apart by the words it serves)."""
+    if status != 200 or not isinstance(body, str) or not body or "<script" not in body.lower():
+        return False
+    text = _visible_text(body) if text is None else text
+    return len(text) < JS_SHELL_TEXT_CHARS and not (len(body) < 30000 and bool(_BLOCK_PAGE.search(text)))
 
 
 def page_signals(url: str, status: int, body: str, final_url: Optional[str] = None,
@@ -348,17 +500,61 @@ def page_signals(url: str, status: int, body: str, final_url: Optional[str] = No
         if host and host != own and host not in hosts:
             hosts.append(host)
     hints = {param: (body or "").count(f"{param}=") for param in _JOB_ID_PARAMS if f"{param}=" in (body or "")}
+    text = _visible_text(body) if status == 200 and body else ""
+    # A page that is nearly all script and says almost nothing to a reader that does not run the script: the
+    # jobs, if any, are drawn in the browser. A bot wall's page is told apart by the words it serves.
+    block_page = bool(body) and status == 200 and len(body) < 30000 and bool(_BLOCK_PAGE.search(text))
+    js_shell = script_drawn(status, body, text=text)
     return {"step": "careers_scan", "url": url, "status": status, "bytes": len(body or ""),
             "final_host": own if final_url and final_url != url else None,
             "script_hosts": hosts[:MAX_HOSTS] or None, "job_id_params": hints or None,
-            "same_as": same_as, "vendor_hints": vendor_hints(body)[:4] or None}
+            "same_as": same_as, "vendor_hints": vendor_hints(body, with_url=True)[:4] or None,
+            "text_chars": len(text) if status == 200 and body else None,
+            "js_shell": True if js_shell else None,
+            "block_page": True if block_page else None}
+
+
+# Who stands in front of a site that refuses us, told from what the refusal page itself says. A fact for the
+# person reviewing the source by hand (which service to ask for access), never a reason to try another way in.
+_PROTECTION: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (name, re.compile(pattern, re.I)) for name, pattern in (
+        ("Cloudflare", r"cloudflare|cdn-cgi/|cf-ray|__cf_chl"),
+        ("Akamai", r"akamai|errors\.edgesuite\.net|reference\s*#\s*\d+\.[0-9a-f]+"),
+        ("DataDome", r"datadome|captcha-delivery\.com"),
+        ("PerimeterX", r"perimeterx|px-captcha|_pxhd|human security"),
+        ("Imperva", r"incapsula|imperva|_incap_"),
+        ("Sucuri", r"sucuri"),
+        ("AWS WAF", r"awswaf|aws waf|x-amzn-waf"),
+        ("Kasada", r"kasada|ips\.js"),
+    ))
+_REFUSAL_STATUSES = (401, 403, 429, 503)
+
+
+def protection_service(status: int, body: Any) -> Optional[str]:
+    """The service a refusal page names, when it names one."""
+    if status not in _REFUSAL_STATUSES or not isinstance(body, str) or not body:
+        return None
+    sample = body[:20000]
+    return next((name for name, pattern in _PROTECTION if pattern.search(sample)), None)
+
+
+def _iso(moment: float) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(moment))
 
 
 def record_page(url: str, status: int, body: Any, final_url: Optional[str] = None,
                 same_as: Optional[str] = None) -> None:
     """Keep what a careers page showed. Never raises: a page this cannot read is simply not recorded."""
     try:
-        note_page(**page_signals(url, status, body if status == 200 else "", final_url, same_as))
+        signals = page_signals(url, status, body if status == 200 else "", final_url, same_as)
+        service = protection_service(status, body)
+        if service:
+            signals["protection"] = service
+        note_page(**signals)
+    except Exception:
+        pass
+    try:
+        note_host_status(url, status)
     except Exception:
         pass
 
@@ -405,6 +601,13 @@ def _candidate(log: Log, ats_result: Optional[tuple], ledger: dict[str, Any]) ->
             continue
         return {"provider": attempt.get("provider"), "token": attempt.get("token"),
                 "detected_by": attempt.get("step"), "state": state, "statuses": statuses or None}
+    # A board research cited that answered with openings but could not show it is this company's:
+    # detection drops it (nothing it lists may be counted), so only this attempt remembers it.
+    for attempt in log.attempts:
+        if (attempt.get("step") == "cited_lead_fetch" and attempt.get("result") == READ
+                and attempt.get("count")):
+            return {"provider": attempt.get("provider"), "token": attempt.get("token"),
+                    "detected_by": "cited_lead", "state": "cited_unproven", "listed": attempt.get("count")}
     return None
 
 
@@ -425,6 +628,15 @@ def summarize(
         record["ats_vendor_hint"] = hint
     if log.not_a_board:
         record["probes_not_a_board"] = dict(sorted(log.not_a_board.items()))
+    blocked = {host: {"status": entry["blocked"], "skipped": entry["skipped"],
+                      **({"at": _iso(entry["blocked_at"])} if entry.get("blocked_at") else {})}
+               for host, entry in log.hosts.items() if entry["blocked"] is not None and not entry["ok"]}
+    if blocked:
+        record["blocked_hosts"] = blocked
+    if log.ambiguous:
+        record["ambiguous_boards"] = log.ambiguous
+    if log.renders:
+        record["renders"] = log.renders
     if log.dropped:
         record["dropped"] = log.dropped
     if candidate:

@@ -46,7 +46,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Callable, Optional
 
-from . import ats, db, delivery, page_confirmation, research_jobs, run_report, snapshots
+from . import ats, db, delivery, js_render, page_confirmation, research_jobs, run_report, snapshots
 from .config import Config
 from .db import SupabaseConn
 from .http import Fetcher
@@ -417,7 +417,7 @@ async def run(
     conn.commit()
 
     confirming = (cfg.raw.get("page_confirmation") or {}).get("enabled", True)
-    async with page_confirmation.PageReader() as pages, Fetcher(
+    async with js_render.session(), page_confirmation.PageReader() as pages, Fetcher(
         user_agent=h["user_agent"],
         per_host_delay=float(h["per_host_delay_seconds"]),
         timeout=float(h["timeout_seconds"]),

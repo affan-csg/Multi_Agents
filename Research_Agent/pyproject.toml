@@ -18,6 +18,11 @@ dependencies = [
     "reportlab>=4.2",
 ]
 
+[project.optional-dependencies]
+# Browser rendering of script-drawn careers pages (csg/js_render.py). Optional: without it such a page is
+# reported as "JavaScript required". After installing: `playwright install chromium`.
+render = ["playwright>=1.40"]
+
 [project.scripts]
 csg = "csg.cli:app"
 
