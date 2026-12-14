@@ -384,10 +384,13 @@ short result is reported, not treated as a failure.
 
 **Identity.** The normalized domain is the identity (scheme, `www.`, port, path,
 case and trailing dot are ignored; see [src/csg/dedupe.py](src/csg/dedupe.py)).
-A company name is only a fallback: it is honored when the normalized name is at
-least 5 characters, exactly one stored company has it, and that company is not
-known to be in another state or outside the US (a same-named company elsewhere
-is a different company). The `companies.domain` primary key and the atomic
+A domain a company is proven to own (a redirect its new site confirms, stored in
+`research_outcomes._identity.aliases`) is the same identity, and stored companies
+that are aliases of each other are one company. A company name is only a
+fallback: it is honored when the normalized name is at least 5 characters, the
+name belongs to one company, and that company was not found by another region and
+is not known to be in another state or outside the US (a same-named company
+elsewhere is a different company). The `companies.domain` primary key and the atomic
 `claim_company` insert are unchanged, so concurrent jobs can never create two
 rows for one domain.
 
@@ -397,12 +400,25 @@ in the meantime):
 
 | A candidate matches a stored company that is... | Result |
 |---|---|
-| scored under this same run id | kept (a resume or re-run of the run) |
+| scored under this same run id, named for this run on the saved company (`research_outcomes._run_claims`; no job needed), or already researched by this run's job (an `enrich:` checkpoint) | kept (a resume or re-run of the run; a worker that stopped before scoring loses nothing) |
 | qualified in any run, suppressed, or disqualified | left out, in every state |
 | in a state this run covers (qualified or not) | left out: `researched_in_state` |
 | of no known state, and this same region's search already surfaced it | left out: `same_search_unlocated` |
-| in another state, or outside the US | eligible again; stored research is reused |
+| found by this run's own region, wherever its headquarters is (another state, outside the US) | left out: `researched_in_region` |
+| found by another region, with a headquarters outside this run's states | eligible again; stored research is reused |
 | of no known state, found under another region (or none) | eligible again; counted as `unlocated_matches` |
+
+A region is never researched twice for one company, whatever its headquarters
+turned out to be; another region may still research it. A company with no stored
+region claims nothing: only its stated state can exclude it.
+
+**One company, one record.** Inside a discovery batch a second domain, proven
+alias or name of a company the batch already holds is left out before research
+(`same_company_in_batch`). After research has said who each company is (its
+proven aliases and legal name), a second record of one company is dropped before
+it is saved or scored, keeping the one already scored under the run, and a record
+whose proven alias is a stored company this run excludes is that company
+([discovery/identity.py](src/csg/discovery/identity.py)).
 
 The state of a stored company is only what research accepted for its
 headquarters (`hq_state`, else the headquarters value), normalized from codes,
@@ -430,6 +446,15 @@ exhausted), `RESEARCH_DISCOVERY_EXCLUDE_PROMPT_MAX` (300 names per prompt).
 Each round is checkpointed, so a quota pause resumes without repeating a paid
 round. `RESEARCH_DISCOVERY_EXCLUDE_RESEARCHED=false` restores the original
 single pass and the settled-only duplicate rule.
+
+A run that saved researched companies and stopped before scoring them (a worker restart, or a command-line run, which has no job) is finished from what it saved:
+
+```
+csg resume-run RUN_ID --dry-run   # list the companies the run saved but never scored
+csg resume-run RUN_ID             # score them: no search, no repeated research
+```
+
+The companies are found from the run's name on each saved company, not from job checkpoints. A company saved by an older version, with no checkpoint, carries no such name and is never guessed to belong to a run. Run counters are read back from what was saved; a figure that cannot be (the "no ATS board found" count for a company scored before detection recorded it) is reported as unavailable, never estimated.
 
 **Result fields:** `discovery_target`, `eligible_found`, `discovery_shortfall`,
 `discovery_rounds`, `discovery_stop_reason` (`target_reached`, `exhausted`,

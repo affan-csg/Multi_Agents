@@ -58,7 +58,6 @@ describe("ResearchAssessmentPanel", () => {
     expect(html).toContain("SMB");
     expect(html).toContain("Startup</strong><span class=\"assessment-state state-match\">Match");
     expect(html).toContain("System Integrator</strong><span class=\"assessment-state state-conflicted\">Conflicted");
-    expect(html).toContain("Unknown");
     expect(html).toContain("Verified");
     expect(html).not.toContain("Inferred");
     expect(html).not.toContain("Unavailable");
@@ -170,11 +169,61 @@ describe("ResearchAssessmentPanel", () => {
     expect(controls).toContain("Filter by evidence status");
   });
 
+  describe("hiring models with nothing found", () => {
+    const empty = (model: "onshore" | "nearshore" | "offshore") => ({
+      model, openness: "unknown" as const, evidence_status: "unavailable" as const, confidence: null, evidence_ids: [],
+      regional_hiring: "unknown" as const, regional_hiring_evidence_status: "unavailable" as const,
+      regional_hiring_evidence_ids: [],
+    });
+    const none = { ...assessment, hiring_model_assessments: [empty("onshore"), empty("nearshore"), empty("offshore")] };
+
+    it("says once that nothing was found, and never repeats empty evidence, confidence or Not Found", () => {
+      const block = renderToStaticMarkup(<ResearchAssessmentPanel assessment={none} />)
+        .split("<h4>Hiring models</h4>")[1].split("assessment-readiness")[0];
+      expect(block.match(/Regional hiring: No evidence found/g)).toHaveLength(3);
+      expect(block).toContain("Openness to external staffing has not been assessed for this company, so none is shown.");
+      expect(block.match(/Openness to external staffing has not been assessed/g)).toHaveLength(1);
+      expect(block).not.toContain("No linked evidence recorded");
+      expect(block).not.toContain("Confidence: Not reported");
+      expect(block).not.toContain("Not Found");
+      expect(block).not.toContain("External staffing openness:");
+      expect(block).not.toContain("Verified");           // nothing unavailable is presented as found
+    });
+
+    it("shows regional evidence where it exists and no openness line while openness was never assessed", () => {
+      const onshore = { ...empty("onshore"), regional_hiring: "open" as const,
+        regional_hiring_evidence_status: "verified" as const, regional_hiring_evidence_ids: ["size"] };
+      const block = renderToStaticMarkup(<ResearchAssessmentPanel assessment={{
+        ...assessment, hiring_model_assessments: [onshore, empty("nearshore"), empty("offshore")] }} />)
+        .split("<h4>Hiring models</h4>")[1].split("assessment-readiness")[0];
+      expect(block).toContain("Regional hiring: Open");
+      expect(block).toContain("Regional evidence: Verified");
+      expect(block).toContain("https://example.com/about");
+      expect(block.match(/Regional hiring: No evidence found/g)).toHaveLength(2);
+      expect(block).not.toContain("No linked evidence recorded");
+      expect(block).not.toContain("External staffing openness:");
+    });
+
+    it("shows openness, its evidence and its confidence together once they were assessed, and no note", () => {
+      const block = renderToStaticMarkup(<ResearchAssessmentPanel assessment={assessment} />)
+        .split("<h4>Hiring models</h4>")[1].split("assessment-readiness")[0];
+      expect(block).toContain("External staffing openness: Open · Evidence: Verified · Confidence: Low");
+      expect(block).not.toContain("has not been assessed for this company");
+      expect(block.match(/External staffing openness:/g)).toHaveLength(1);   // only the model that has it
+    });
+
+    it("summaries say not assessed or no evidence instead of Unknown (Not Found)", () => {
+      const html = renderToStaticMarkup(<AssessmentSummary assessment={none} />);
+      expect(html).toContain("Onshore — US talent: Regional: no evidence found · Staffing not assessed");
+      expect(html).not.toContain("Not Found");
+    });
+  });
+
   it("shows regional hiring separately from external-staffing openness in summaries", () => {
     const html = renderToStaticMarkup(<AssessmentSummary assessment={assessment} />);
 
-    expect(html).toContain("Onshore — US talent: Regional Open (Verified) · Staffing Unknown (Not Found)");
-    expect(html).toContain("Nearshore — LATAM talent: Regional Open (Verified) · Staffing Unknown (Not Found)");
+    expect(html).toContain("Onshore — US talent: Regional Open (Verified) · Staffing not assessed");
+    expect(html).toContain("Nearshore — LATAM talent: Regional Open (Verified) · Staffing not assessed");
     expect(html).toContain("Offshore — Pakistan talent: Regional Open (Verified) · Staffing Open (Verified)");
   });
 

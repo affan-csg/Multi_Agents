@@ -87,7 +87,7 @@ def test_a_job_data_conflict_reason_names_the_outcome_in_words():
     (reason,) = handoff.job_data_reasons(co, [])
     assert reason["code"] == "job_data_conflict"
     assert not RAW_SLUG.search(reason["detail"])
-    assert reason["detail"].startswith("Incomplete: some sources could not be read")
+    assert reason["detail"].startswith("Incomplete: no open role was confirmed (a source may have been unreadable")
     assert "conflict: the board is empty but the careers pages list 2 jobs" in reason["detail"]
 
 

@@ -129,6 +129,17 @@ describe("discovery found-versus-requested", () => {
     expect(result.message).toContain("27 short");
   });
 
+  it("names companies skipped for this region's own research and for being the same company twice", () => {
+    const { parts } = describeDiscoveryTarget({
+      region: "West Coast", discovery_target: 10, eligible_found: 10, discovery_stop_reason: "target_reached",
+      excluded_before_discovery: { researched_in_state: 0, same_search_unlocated: 0, researched_in_region: 4,
+        same_company_in_batch: 2, settled: 0 },
+    });
+    const text = parts.join(" | ");
+    expect(text).toContain("4 already researched for this region, wherever their headquarters are");
+    expect(text).toContain("2 that were the same company as another one found in this run");
+  });
+
   it("keeps the unlocated-company exclusion apart from confirmed state matches", () => {
     const { parts } = describeDiscoveryTarget({
       region: "GA", discovery_target: 10, eligible_found: 10, discovery_stop_reason: "target_reached",
@@ -183,7 +194,7 @@ describe("run job-discovery statistics", () => {
 
   it("explains the companies without a confirmed signal by cause, not as 'after ATS, careers-page and web checks'", () => {
     const { message } = describeDiscoverResult(run);
-    expect(message).toContain("6 of 10 companies had no confirmed job signal (5 with sources that could not be read or a web search that was not run, 1 where nothing was found, 1 with a technical error)");
+    expect(message).toContain("6 of 10 companies had no confirmed job signal (5 where no open role was confirmed and a source may have been unreadable or a web search not run, 1 where nothing was found, 1 with a technical error)");
     expect(message).toContain("not a confirmed zero");
     expect(message).not.toContain("after ATS, careers-page, and web checks");
   });
@@ -191,7 +202,7 @@ describe("run job-discovery statistics", () => {
   it("shows how job discovery concluded and the unverified leads kept apart from verified roles", () => {
     const { message } = describeDiscoverResult(run);
     expect(message).toContain("Job discovery: 3 with verified open roles (2 via job board, 1 via careers pages)");
-    expect(message).toContain("5 incomplete (sources could not be read or the web search was not run)");
+    expect(message).toContain("5 incomplete (no open role confirmed; a source may have been unreadable or the web search not run)");
     expect(message).toContain("1 failed with a technical error");
     expect(message).toContain("5 unverified leads kept for reference, not counted");
   });

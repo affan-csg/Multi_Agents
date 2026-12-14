@@ -18,7 +18,7 @@ from csg.config import load_config
 from csg.discovery import exclusion, web_search
 from csg.discovery.base import CompanyCandidate
 from csg.discovery.exclusion import (
-    EXCLUDED_SAME_SEARCH, EXCLUDED_SETTLED, EXCLUDED_STATE, FRESH, OWN_RUN, REELIGIBLE,
+    EXCLUDED_REGION, EXCLUDED_SAME_SEARCH, EXCLUDED_SETTLED, EXCLUDED_STATE, FRESH, OWN_RUN, REELIGIBLE,
     ExclusionCounts, ResearchedIndex,
 )
 from csg.geo_scope import run_scope
@@ -39,6 +39,8 @@ ROWS = [
     {"domain": "same-search.com", "name": "Same Search Works", "region": "GA", "hq_state": None, "last_checked": "2026-04-01"},
     {"domain": "other-search.com", "name": "Other Search Works", "region": "East Coast", "hq_state": None},
     {"domain": "no-location.com", "name": "No Location Works", "region": None, "hq_state": None},
+    # Found by another region's search, headquartered where this run does not look.
+    {"domain": "other-region-tx.com", "name": "Other Region Works", "region": "East Coast", "hq_state": "TX"},
 ]
 
 
@@ -53,8 +55,11 @@ def _decide(index, domain, name=None, conn=None):
 
 @pytest.mark.parametrize("domain, verdict, unlocated", [
     ("in-state.com", EXCLUDED_STATE, False),
-    ("other-state.com", REELIGIBLE, False),
-    ("foreign.com", REELIGIBLE, False),
+    # Found by this run's own region: researched once for it, wherever its headquarters turned out to be.
+    ("other-state.com", EXCLUDED_REGION, False),
+    ("foreign.com", EXCLUDED_REGION, False),
+    # Found by another region, headquartered outside this run's states: free to research here.
+    ("other-region-tx.com", REELIGIBLE, False),
     ("same-search.com", EXCLUDED_SAME_SEARCH, True),
     ("other-search.com", REELIGIBLE, True),
     ("no-location.com", REELIGIBLE, True),
@@ -109,8 +114,9 @@ def test_a_name_is_honored_only_where_the_same_company_is_plausible():
     index = _index()
     assert index.match("x.io", "In State Works, Inc.").stored.domain == "in-state.com"         # same state
     assert index.match("x.io", "Same Search Works").stored.domain == "same-search.com"         # unlocated
-    assert index.match("x.io", "Other State Works") is None                                    # another state
-    assert index.match("x.io", "Foreign Works") is None                                        # outside the US
+    assert index.match("x.io", "Other State Works").stored.domain == "other-state.com"         # this region's own search
+    assert index.match("x.io", "Foreign Works").stored.domain == "foreign.com"                 # this region's own search
+    assert index.match("x.io", "Other Region Works") is None                                   # another region, another state
     assert index.match("in-state.com", "Other State Works").matched_by == "domain"             # domain first
 
 
@@ -132,9 +138,11 @@ def test_two_stored_companies_with_one_name_make_the_name_ambiguous():
 
 def test_prompt_hint_lists_only_what_this_run_excludes_most_recent_first():
     names = _index().prompt_exclusions()
-    assert [d for _, d in names] == ["same-search.com", "in-state.com"]    # not other-state, foreign, ...
+    # what this run excludes: its states, its own region's unlocated and elsewhere-headquartered companies
+    assert [d for _, d in names] == ["same-search.com", "in-state.com", "other-state.com", "foreign.com"]
     assert names[0] == ("Same Search Works", "same-search.com")
-    assert _index(own={"in-state.com"}).prompt_exclusions() == [("Same Search Works", "same-search.com")]
+    assert [d for _, d in _index(own={"in-state.com"}).prompt_exclusions()] == [
+        "same-search.com", "other-state.com", "foreign.com"]
     assert _index().prompt_exclusions(limit=1) == [("Same Search Works", "same-search.com")]
     assert _index().prompt_exclusions(limit=0) == []
 
@@ -150,8 +158,9 @@ def test_counts_keep_state_matches_and_unlocated_matches_apart():
     index, counts = _index(), ExclusionCounts()
     for domain in ("in-state.com", "same-search.com", "other-search.com", "no-location.com", "other-state.com"):
         counts.add(_decide(index, domain))
-    assert counts.as_dict() == {"researched_in_state": 1, "same_search_unlocated": 1, "settled": 0}
-    assert counts.unlocated_matches == 2 and counts.excluded == 2
+    assert counts.as_dict() == {"researched_in_state": 1, "same_search_unlocated": 1, "researched_in_region": 1,
+                                "same_company_in_batch": 0, "settled": 0}
+    assert counts.unlocated_matches == 2 and counts.excluded == 3
 
 
 @pytest.mark.parametrize("value, expected", [("", True), ("true", True), ("false", False), ("0", False), ("Off", False)])

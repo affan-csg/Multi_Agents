@@ -55,6 +55,10 @@ export interface ExcludedBeforeDiscovery {
   researched_in_state?: number;
   /** A company with no known state that this same region's search already surfaced. Not a claim about its state. */
   same_search_unlocated?: number;
+  /** Found by this run's own region in an earlier run, wherever its headquarters turned out to be. */
+  researched_in_region?: number;
+  /** A second record of a company this run's search already returned (same domain, alias or name). */
+  same_company_in_batch?: number;
   /** Qualified in any earlier run, suppressed or disqualified. */
   settled?: number;
 }
@@ -63,7 +67,12 @@ export interface RunResult {
   run_id: string;
   companies: number;
   suppressed: number;
-  no_ats: number;
+  /** Companies whose ATS detection found no board. null = unavailable: a restarted run skipped
+   *  companies whose detection result was never saved, so the count is not known and is never
+   *  estimated (see no_ats_unavailable). */
+  no_ats: number | null;
+  /** How many companies' detection result could not be recovered (only after a restart). */
+  no_ats_unavailable?: number;
   ats_found: number;
   no_reqs: number;
   /** Every posting stored: verified openings plus unverified leads. */

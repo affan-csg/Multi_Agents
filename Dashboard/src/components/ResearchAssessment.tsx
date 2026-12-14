@@ -9,6 +9,8 @@ import {
   ASSESSMENT_CATEGORIES,
   ASSESSMENT_HIRING_MODELS,
   formatAssessmentValue,
+  opennessAssessed,
+  regionalHiringText,
 } from "./assessmentFilterLogic";
 import { presentedEnrichmentStatus } from "../discoverResult";
 import { describeField } from "../pages/research/fieldGaps";
@@ -348,15 +350,26 @@ export function ResearchAssessmentPanel({
             const row = modelRows.get(model);
             return (
               <article className="assessment-item" key={model}>
-                <div className="assessment-item-head"><strong>{label}</strong><span className={`assessment-state state-${row?.regional_hiring || "not_assessed"}`}>{row ? `Regional hiring: ${formatAssessmentValue(row.regional_hiring)}` : "Not assessed"}</span></div>
-                <p>Regional evidence: {row ? formatAssessmentValue(row.regional_hiring_evidence_status) : "Not available"}</p>
-                {row && <EvidenceReferences ids={row.regional_hiring_evidence_ids} evidenceById={evidenceById} />}
-                <p>External staffing openness: {row ? formatAssessmentValue(row.openness) : "Not assessed"} · Evidence: {row ? formatAssessmentValue(row.evidence_status) : "Not available"} · Confidence: {row?.confidence ? formatAssessmentValue(row.confidence) : "Not reported"}</p>
-                {row && <EvidenceReferences ids={row.evidence_ids} evidenceById={evidenceById} />}
+                <div className="assessment-item-head"><strong>{label}</strong><span className={`assessment-state state-${row?.regional_hiring || "not_assessed"}`}>{row ? `Regional hiring: ${regionalHiringText(row)}` : "Not assessed"}</span></div>
+                {row && row.regional_hiring_evidence_ids.length > 0 && (
+                  <>
+                    <p>Regional evidence: {formatAssessmentValue(row.regional_hiring_evidence_status)}</p>
+                    <EvidenceReferences ids={row.regional_hiring_evidence_ids} evidenceById={evidenceById} />
+                  </>
+                )}
+                {row && opennessAssessed(row) && (
+                  <>
+                    <p>External staffing openness: {formatAssessmentValue(row.openness)} · Evidence: {formatAssessmentValue(row.evidence_status)}{row.confidence ? ` · Confidence: ${formatAssessmentValue(row.confidence)}` : ""}</p>
+                    <EvidenceReferences ids={row.evidence_ids} evidenceById={evidenceById} />
+                  </>
+                )}
               </article>
             );
           })}
         </div>
+        {!ASSESSMENT_HIRING_MODELS.some(([model]) => { const row = modelRows.get(model); return !!row && opennessAssessed(row); }) && (
+          <p className="assessment-muted">Openness to external staffing has not been assessed for this company, so none is shown.</p>
+        )}
       </div>
 
       <div className="assessment-block assessment-readiness">
@@ -431,7 +444,16 @@ export function AssessmentSummary({ assessment }: { assessment: CompanyResearchA
   });
   const hiringModels = ASSESSMENT_HIRING_MODELS.map(([model, label]) => {
     const row = assessment.hiring_model_assessments.find((item) => item.model === model);
-    const status = row ? `Regional ${formatAssessmentValue(row.regional_hiring)} (${formatAssessmentValue(row.regional_hiring_evidence_status)}) · Staffing ${formatAssessmentValue(row.openness)} (${formatAssessmentValue(row.evidence_status)})` : "Not assessed";
+    let status = "Not assessed";
+    if (row) {
+      const regional = row.regional_hiring_evidence_ids.length > 0
+        ? `Regional ${formatAssessmentValue(row.regional_hiring)} (${formatAssessmentValue(row.regional_hiring_evidence_status)})`
+        : `Regional: ${regionalHiringText(row).toLowerCase()}`;
+      const staffing = opennessAssessed(row)
+        ? `Staffing ${formatAssessmentValue(row.openness)} (${formatAssessmentValue(row.evidence_status)})`
+        : "Staffing not assessed";
+      status = `${regional} · ${staffing}`;
+    }
     return <span key={model} className={`assessment-state state-${row?.regional_hiring || "not_assessed"}`}>{label}: {status}</span>;
   });
   return <div className="assessment-summary">{categories}{hiringModels}<span className={`assessment-state state-${assessment.readiness_status}`}>{formatAssessmentValue(assessment.readiness_status)}</span></div>;

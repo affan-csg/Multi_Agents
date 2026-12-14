@@ -15,27 +15,38 @@ A candidate that matches a stored company is judged in this order:
   4. stored location unknown and the same search region
      already surfaced it                                  -> excluded
                                                              (``same_search_unlocated``)
-  5. anything else (another state, outside the US, or
-     unlocated under another region)                      -> eligible again
+  5. stored under this run's own region, wherever its
+     headquarters turned out to be (another state, outside
+     the US)                                              -> excluded
+                                                             (``researched_in_region``)
+  6. anything else (another region's company whose
+     headquarters is not in this run's states, or one
+     with no stored region and no known state)            -> eligible again
                                                              (``reeligible``): the
                                                              pre-existing behavior, with
                                                              its stored research reused
 
-Rule 3 does not depend on qualification, score or tier. Rule 4 is kept apart from
-rule 3 on purpose: it does not claim the company is in the state. A discovery
-region or a city hub is where Gemini looked, not where a company is.
+Rule 3 does not depend on qualification, score or tier. Rules 4 and 5 say nothing about
+where the company is: a discovery region or a city hub is where Gemini looked, not
+where a company is. They say that this region's search already researched it, and a
+region is never researched twice for one company. A company stored under another
+region, or under no region, is not claimed by them (``same_region`` needs a stored
+region); different regions stay free to research it.
 
-The domain is the identity. A name is only a fallback and is honored only where a
-same-named company could plausibly be the same company (see ``match``).
+The domain is the identity. A domain a company is proven to own (a stored alias) is the
+same identity. A name is only a fallback and is honored only where a same-named company
+could plausibly be the same company (see ``match``); stored companies that are aliases of
+each other are one company, so a name they share is not ambiguous.
 """
 
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Iterable, Optional
 
 from .. import db
+from ..aliases import stored_aliases
 from ..dedupe import normalize_domain, normalize_name
 from ..geo_scope import Location, RunScope, row_location
 
@@ -45,11 +56,16 @@ REELIGIBLE = "reeligible"
 EXCLUDED_SETTLED = "settled"
 EXCLUDED_STATE = "researched_in_state"
 EXCLUDED_SAME_SEARCH = "same_search_unlocated"
+EXCLUDED_REGION = "researched_in_region"
+EXCLUDED_SAME_BATCH = "same_company_in_batch"
 
 ELIGIBLE = frozenset({FRESH, OWN_RUN, REELIGIBLE})
-EXCLUDED = frozenset({EXCLUDED_SETTLED, EXCLUDED_STATE, EXCLUDED_SAME_SEARCH})
+EXCLUDED = frozenset({EXCLUDED_SETTLED, EXCLUDED_STATE, EXCLUDED_SAME_SEARCH, EXCLUDED_REGION})
 
 _COLUMNS = "domain,name,region,hq_state,headquarters,last_checked"
+# The proven aliases live inside research_outcomes, which is far too large to read for every
+# company: only the identity record is asked for.
+_IDENTITY_COLUMN = "identity:research_outcomes->_identity"
 
 # How many already-researched companies are named in a discovery prompt. Every
 # candidate is still checked in code; the list only improves what Gemini returns.
@@ -77,6 +93,8 @@ class Stored:
     name_key: str
     location: Location
     last_checked: Optional[str]
+    aliases: tuple[str, ...] = ()      # domains this company is proven to own
+    group: tuple[str, ...] = ()        # this company and every stored company it is the same as
 
 
 @dataclass(frozen=True)
@@ -102,7 +120,9 @@ class ExclusionCounts:
     """Why candidates were left out before research, for the run result."""
     researched_in_state: int = 0
     same_search_unlocated: int = 0
+    researched_in_region: int = 0
     settled: int = 0
+    same_company_in_batch: int = 0   # a second record of a company this batch already holds
     unlocated_matches: int = 0   # eligible, but matched a company with no known state
 
     def add(self, decision: Decision) -> None:
@@ -110,6 +130,8 @@ class ExclusionCounts:
             self.researched_in_state += 1
         elif decision.verdict == EXCLUDED_SAME_SEARCH:
             self.same_search_unlocated += 1
+        elif decision.verdict == EXCLUDED_REGION:
+            self.researched_in_region += 1
         elif decision.verdict == EXCLUDED_SETTLED:
             self.settled += 1
         elif decision.verdict == REELIGIBLE and decision.unlocated:
@@ -117,12 +139,25 @@ class ExclusionCounts:
 
     @property
     def excluded(self) -> int:
-        return self.researched_in_state + self.same_search_unlocated + self.settled
+        return (self.researched_in_state + self.same_search_unlocated + self.researched_in_region
+                + self.settled + self.same_company_in_batch)
 
     def as_dict(self) -> dict[str, int]:
         return {"researched_in_state": self.researched_in_state,
                 "same_search_unlocated": self.same_search_unlocated,
+                "researched_in_region": self.researched_in_region,
+                "same_company_in_batch": self.same_company_in_batch,
                 "settled": self.settled}
+
+
+def _row_aliases(row: dict[str, Any]) -> tuple[str, ...]:
+    """The domains a stored company is proven to own: the projected identity record, or
+    the identity inside a full row."""
+    identity = row.get("identity")
+    if isinstance(identity, dict):
+        found = [a for a in identity.get("aliases") or [] if isinstance(a, str) and a]
+        return tuple(dict.fromkeys(a.lower() for a in found))
+    return tuple(stored_aliases(row)) if isinstance(row.get("research_outcomes"), dict) else ()
 
 
 class ResearchedIndex:
@@ -138,18 +173,49 @@ class ResearchedIndex:
         self.legacy = legacy
         self._own = {normalize_domain(d) for d in own}
         self._by_domain: dict[str, Stored] = {}
+        self._by_alias: dict[str, Stored] = {}
         self._by_name: dict[str, list[Stored]] = {}
+        built: list[Stored] = []
         for row in sorted(rows, key=lambda r: r["domain"]):
             key = normalize_name(row.get("name"))
-            stored = Stored(row["domain"], row.get("name"), key, row_location(row), row.get("last_checked"))
+            stored = Stored(row["domain"], row.get("name"), key, row_location(row, scope.resolve),
+                            row.get("last_checked"), _row_aliases(row))
+            built.append(stored)
             self._by_domain.setdefault(normalize_domain(row["domain"]), stored)
-            if key:
-                self._by_name.setdefault(key, []).append(stored)
+        # Companies proven to be one (an alias that is itself a stored company) share a group.
+        parent: dict[str, str] = {normalize_domain(s.domain): normalize_domain(s.domain) for s in built}
+
+        def find(item: str) -> str:
+            while parent[item] != item:
+                parent[item] = parent[parent[item]]
+                item = parent[item]
+            return item
+
+        for stored in built:
+            for alias in stored.aliases:
+                other = normalize_domain(alias)
+                if other in parent:
+                    parent[find(other)] = find(normalize_domain(stored.domain))
+        members: dict[str, list[str]] = {}
+        for stored in built:
+            members.setdefault(find(normalize_domain(stored.domain)), []).append(stored.domain)
+        for stored in built:
+            grouped = replace(stored, group=tuple(sorted(members[find(normalize_domain(stored.domain))])))
+            self._by_domain[normalize_domain(stored.domain)] = grouped
+            for alias in stored.aliases:
+                self._by_alias.setdefault(normalize_domain(alias), grouped)
+            if grouped.name_key:
+                self._by_name.setdefault(grouped.name_key, []).append(grouped)
 
     @classmethod
     def load(cls, conn: Any, scope: RunScope, own: Iterable[str] = (), *, legacy: bool = False) -> "ResearchedIndex":
-        """One paged read of the whole `companies` table (see db.select_all)."""
-        return cls(db.select_all(conn, "companies", key="domain", select=_COLUMNS), scope, own, legacy=legacy)
+        """One paged read of the whole `companies` table (see db.select_all), with each
+        company's proven aliases when the database can project them."""
+        try:
+            rows = db.select_all(conn, "companies", key="domain", select=f"{_COLUMNS},{_IDENTITY_COLUMN}")
+        except db.SupabaseError:
+            rows = db.select_all(conn, "companies", key="domain", select=_COLUMNS)   # no aliases, never no index
+        return cls(rows, scope, own, legacy=legacy)
 
     def __len__(self) -> int:
         return len(self._by_domain)
@@ -157,14 +223,20 @@ class ResearchedIndex:
     def match(self, domain: Optional[str], name: Optional[str] = None) -> Optional[Match]:
         """The stored company this candidate is, if any.
 
-        The normalized domain decides. A name is a fallback only, and only when:
-        the stored company is not known to be in another state or outside the US
-        (a same-named company elsewhere is a different company); and exactly one
-        stored company has that name key (an ambiguous name proves nothing).
+        The normalized domain decides, then a domain the stored company is proven to
+        own (an alias). A name is a fallback only, and only when: the stored company is
+        not known to be in another state or outside the US (a same-named company
+        elsewhere is a different company); and the name belongs to one company (an
+        ambiguous name proves nothing; stored companies that are aliases of each other
+        are one company).
         """
         stored = self._by_domain.get(normalize_domain(domain))
         if stored is not None:
             return Match(stored, "domain")
+        if not self.legacy:
+            stored = self._by_alias.get(normalize_domain(domain))
+            if stored is not None:
+                return Match(stored, "alias")
         key = normalize_name(name)
         if not key:
             return None
@@ -172,9 +244,11 @@ class ResearchedIndex:
         if self.legacy:  # the original rule: the first stored company with that name
             return Match(named[0], "name") if named else None
         usable = [s for s in named if self._name_may_match(s)]
-        return Match(usable[0], "name") if len(usable) == 1 else None
+        return Match(usable[0], "name") if usable and len({s.group for s in usable}) == 1 else None
 
     def _name_may_match(self, stored: Stored) -> bool:
+        if self.scope.same_region(stored.location):
+            return True        # this region's own search surfaced it
         if stored.location.kind == "state":
             return self.scope.covers(stored.location)
         return stored.location.kind == "unlocated"
@@ -187,20 +261,23 @@ class ResearchedIndex:
                 "unlocated": stored.location.kind == "unlocated"}
         if normalize_domain(stored.domain) in self._own:
             return Decision(OWN_RUN, **base)
-        if stored.domain in settled:
+        if settled.intersection(stored.group or (stored.domain,)):
             return Decision(EXCLUDED_SETTLED, **base)
         if not self.legacy:
             if self.scope.covers(stored.location):
                 return Decision(EXCLUDED_STATE, **base)
             if self.scope.same_search(stored.location):
                 return Decision(EXCLUDED_SAME_SEARCH, **base)
+            if self.scope.same_region(stored.location):
+                return Decision(EXCLUDED_REGION, **base)
         return Decision(REELIGIBLE, **base)
 
     def classify(self, conn: Any, candidates: list[Any]) -> list[Decision]:
         """A decision per candidate (anything with `.domain` and `.name`), using one
         settled lookup for every company they matched."""
         matches = [self.match(c.domain, c.name) for c in candidates]
-        settled = db.settled_domains(conn, sorted({m.stored.domain for m in matches if m is not None}))
+        settled = db.settled_domains(conn, sorted({d for m in matches if m is not None
+                                                   for d in (m.stored.group or (m.stored.domain,))}))
         return [self.decide(m, c.domain, settled) for c, m in zip(candidates, matches)]
 
     def prompt_exclusions(self, limit: Optional[int] = None) -> list[tuple[str, str]]:
@@ -211,7 +288,8 @@ class ResearchedIndex:
             return []
         chosen = [s for s in self._by_domain.values()
                   if s.domain not in self._own
-                  and (self.scope.covers(s.location) or self.scope.same_search(s.location))]
+                  and (self.scope.covers(s.location) or self.scope.same_search(s.location)
+                       or self.scope.same_region(s.location))]
         chosen.sort(key=lambda s: s.domain)
         chosen.sort(key=lambda s: s.last_checked or "", reverse=True)
         return [(s.name or s.domain.split(".")[0], s.domain) for s in chosen[:cap]]

@@ -26,7 +26,10 @@ Three things live here:
 * ``summarize``: the record stored under ``research_outcomes["_ats_detection"]``,
   including ``ats_candidate``, a board seen but not confirmed. A candidate is a
   label for a person to read ("Rippling, unconfirmed"). It is never counted,
-  never scored and never written to ``ats_provider``.
+  never scored and never written to ``ats_provider``;
+* ``vendor_hints``: a job-board vendor Research cannot read (iCIMS, Jobvite, ...) whose address
+  a careers page literally carries. Said as a fact about the page ("links an iCIMS job board"),
+  so an ATS nobody supports is told apart from no ATS at all. Never a provider, never a count.
 """
 
 from __future__ import annotations
@@ -229,6 +232,8 @@ async def checked_fetch(
             result = READ
         else:
             result = UNREACHABLE if any(_refused_or_down(s) for s in recorder.statuses) else EMPTY
+            if result == UNREACHABLE:
+                postings = _marked_unreadable(postings)
         total = getattr(postings, "reported_total", None)
         note_attempt(step=step, provider=provider, token=token, result=result, count=count,
                      board_total=total if isinstance(total, int) and total != count else None,
@@ -236,6 +241,16 @@ async def checked_fetch(
     except Exception:
         pass            # what was read is returned as it came, whatever it was
     return postings
+
+
+def _marked_unreadable(postings: Any) -> Any:
+    """The same (empty) read, marked as not having been read. The caller still gets an empty list."""
+    from ._common import Listing
+
+    if isinstance(postings, Listing):
+        postings.unreadable = True
+        return postings
+    return Listing(postings, unreadable=True)
 
 
 def note_failure(step: str, provider: str, token: str, exc: BaseException, address: Optional[str] = None) -> None:
@@ -263,8 +278,49 @@ def _host(url: str, base: str) -> str:
     return (urlparse(absolute if "://" in absolute else f"https:{absolute}").hostname or "").lower().removeprefix("www.")
 
 
-def page_signals(url: str, status: int, body: str, final_url: Optional[str] = None) -> dict[str, Any]:
-    """Facts about one fetched page that say what could be read from it, kept small."""
+# Job-board vendors with no adapter here. Each is matched only on an address the page itself
+# carries (a link, a script, a frame), never guessed, and only to say what the page links.
+UNSUPPORTED_VENDORS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (name, re.compile(pattern, re.I)) for name, pattern in (
+        ("iCIMS", r"(?:^|\.)icims\.com$"),
+        ("Jobvite", r"(?:^|\.)jobvite\.com$"),
+        ("Taleo", r"(?:^|\.)taleo\.net$"),
+        ("SAP SuccessFactors", r"(?:^|\.)successfactors\.(?:com|eu)$"),
+        ("Paylocity", r"^recruiting\.paylocity\.com$"),
+        ("ADP", r"^(?:workforcenow|recruiting)\.adp\.com$"),
+        ("Paycom", r"(?:^|\.)paycomonline\.net$"),
+        ("JazzHR", r"(?:^|\.)applytojob\.com$"),
+        ("Teamtailor", r"(?:^|\.)teamtailor\.com$"),
+        ("Pinpoint", r"(?:^|\.)pinpointhq\.com$"),
+        ("Dayforce", r"(?:^|\.)dayforcehcm\.com$"),
+        ("Phenom", r"(?:^|\.)phenompeople\.com$"),
+        ("Eightfold", r"(?:^|\.)eightfold\.ai$"),
+        ("Avature", r"(?:^|\.)avature\.net$"),
+        ("Comeet", r"(?:^|\.)comeet\.(?:co|com)$"),
+        ("Personio", r"^jobs\.personio\.(?:de|com)$"),
+        ("Zoho Recruit", r"(?:^|\.)zohorecruit\.com$"),
+    ))
+_ADDRESS = re.compile(r"(?:href|src|action|data-src)\s*=\s*[\"']([^\"']+)", re.I)
+
+
+def vendor_hints(body: str) -> list[dict[str, str]]:
+    """Unsupported job-board vendors whose address the page itself carries, once each."""
+    found: dict[str, str] = {}
+    for address in _ADDRESS.findall(body or ""):
+        host = (urlparse(address if "://" in address or address.startswith("//") else f"//{address}"
+                         ).hostname or "").lower()
+        if not host:
+            continue
+        for name, pattern in UNSUPPORTED_VENDORS:
+            if name not in found and pattern.search(host):
+                found[name] = host
+    return [{"vendor": name, "host": host} for name, host in found.items()]
+
+
+def page_signals(url: str, status: int, body: str, final_url: Optional[str] = None,
+                 same_as: Optional[str] = None) -> dict[str, Any]:
+    """Facts about one fetched page that say what could be read from it, kept small.
+    ``same_as`` names the page already read that served this exact content."""
     own = (urlparse(final_url or url).hostname or "").lower().removeprefix("www.")
     hosts: list[str] = []
     for source in _SCRIPT_SRC.findall(body or ""):
@@ -274,13 +330,15 @@ def page_signals(url: str, status: int, body: str, final_url: Optional[str] = No
     hints = {param: (body or "").count(f"{param}=") for param in _JOB_ID_PARAMS if f"{param}=" in (body or "")}
     return {"step": "careers_scan", "url": url, "status": status, "bytes": len(body or ""),
             "final_host": own if final_url and final_url != url else None,
-            "script_hosts": hosts[:MAX_HOSTS] or None, "job_id_params": hints or None}
+            "script_hosts": hosts[:MAX_HOSTS] or None, "job_id_params": hints or None,
+            "same_as": same_as, "vendor_hints": vendor_hints(body)[:4] or None}
 
 
-def record_page(url: str, status: int, body: Any, final_url: Optional[str] = None) -> None:
+def record_page(url: str, status: int, body: Any, final_url: Optional[str] = None,
+                same_as: Optional[str] = None) -> None:
     """Keep what a careers page showed. Never raises: a page this cannot read is simply not recorded."""
     try:
-        note_page(**page_signals(url, status, body if status == 200 else "", final_url))
+        note_page(**page_signals(url, status, body if status == 200 else "", final_url, same_as))
     except Exception:
         pass
 
@@ -336,7 +394,15 @@ def summarize(
     """The record kept in ``research_outcomes[KEY]``. No top-level ``status``, ``source_url`` or
     ``candidate``: other readers of ``research_outcomes`` look for those on field outcomes."""
     candidate = None if recorded_provider else _candidate(log, ats_result, ledger or {})
-    record: dict[str, Any] = {"version": VERSION, "attempts": log.attempts, "pages": log.pages}
+    # Whether detection itself found a board, before job discovery went on to other sources: the
+    # one fact the run's "no ATS board found" counter is made of. Kept as a plain boolean so a
+    # restarted run can count it from the record instead of guessing it from the provider.
+    record: dict[str, Any] = {"version": VERSION, "board_detected": bool(ats_result),
+                              "attempts": log.attempts, "pages": log.pages}
+    hint = next(({**h, "page": page.get("url")} for page in log.pages
+                 for h in page.get("vendor_hints") or []), None)
+    if hint and not recorded_provider:
+        record["ats_vendor_hint"] = hint
     if log.not_a_board:
         record["probes_not_a_board"] = dict(sorted(log.not_a_board.items()))
     if log.dropped:

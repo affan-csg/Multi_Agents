@@ -46,7 +46,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Callable, Optional
 
-from . import ats, db, delivery, page_confirmation, research_jobs, snapshots
+from . import ats, db, delivery, page_confirmation, research_jobs, run_report, snapshots
 from .config import Config
 from .db import SupabaseConn
 from .http import Fetcher
@@ -64,6 +64,9 @@ class Stats:
     suppressed: int = 0
     ats_found: int = 0
     no_ats: int = 0
+    # Companies a restart skipped whose "no board detected" fact was never saved (scored before
+    # that record existed). When any, the run's no-ATS figure is unknown, not the count above.
+    no_ats_unavailable: int = 0
     no_reqs: int = 0
     reqs_fetched: int = 0        # every posting stored: verified openings and unverified leads
     reqs_verified: int = 0       # of those, openings confirmed current (the ones scoring counts)
@@ -89,6 +92,12 @@ class Stats:
     # Scores saved although their snapshot lineage could not be recorded. They
     # are never qualified or handed to Outreach (see snapshots.lineage_missing).
     lineage_missing: int = 0
+
+    @property
+    def no_ats_reported(self) -> Optional[int]:
+        """The run's "no ATS board detected" count, or None when part of it cannot be known.
+        Never a partial count presented as the whole."""
+        return None if self.no_ats_unavailable else self.no_ats
 
 
 def _accepted_kwargs(func: Callable, **wanted: object) -> dict[str, object]:
@@ -376,10 +385,12 @@ async def run(
     db.start_run(conn, run_id, cfg.raw.get("profile", "default"), len(companies), label=label)
 
     work = []
+    scored_before: list[str] = []
     for c in companies:
         if ensure_owned:
             ensure_owned()
         if c.domain in already_scored:
+            scored_before.append(c.domain)
             stats.company_outcomes.append({
                 "domain": c.domain,
                 "outcome": "skipped",
@@ -456,6 +467,11 @@ async def run(
                     on_progress(done, len(work), c.domain)
 
         await asyncio.gather(*(guarded(c) for c in work))
+
+    # A restart skips what an earlier segment of this run already scored. The run's counters are
+    # about the whole run, so what those companies contributed is read back from what they saved.
+    if scored_before:
+        run_report.recover_prior_results(conn, run_id, scored_before, stats)
 
     incomplete = sum(
         1 for o in stats.company_outcomes

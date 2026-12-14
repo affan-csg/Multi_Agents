@@ -103,10 +103,14 @@ export function describeDiscoveryTarget(run: Partial<RunResult>): { parts: strin
   const skipped = run.excluded_before_discovery ?? {};
   const state = skipped.researched_in_state ?? 0;
   const sameSearch = skipped.same_search_unlocated ?? 0;
+  const region = skipped.researched_in_region ?? 0;
+  const sameBatch = skipped.same_company_in_batch ?? 0;
   const settled = skipped.settled ?? 0;
   const left: string[] = [];
   if (state) left.push(`${state} already researched in this state`);
   if (sameSearch) left.push(`${sameSearch} already found by this region's search with no known state`);
+  if (region) left.push(`${region} already researched for this region, wherever their headquarters are`);
+  if (sameBatch) left.push(`${sameBatch} that were the same company as another one found in this run`);
   if (settled) left.push(`${settled} already qualified, suppressed or disqualified`);
   if (left.length) parts.push(`Skipped ${left.join(", ")}`);
   if (run.unlocated_matches) {

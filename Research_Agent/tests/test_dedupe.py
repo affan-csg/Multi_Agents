@@ -1206,7 +1206,9 @@ def test_discovery_tops_up_until_the_target_of_new_companies_is_reached(env):
     assert sorted(env.enriched) == ["new-a.com", "new-b.com", "new-c.com"]   # the old ones cost nothing
     assert stats.eligible_found == 3 and stats.discovery_target == 3
     assert stats.discovery_stop_reason == "target_reached" and stats.discovery_rounds == 2
-    assert stats.excluded_before_discovery == {"researched_in_state": 3, "same_search_unlocated": 0, "settled": 0}
+    assert stats.excluded_before_discovery == {
+        "researched_in_state": 3, "same_search_unlocated": 0, "researched_in_region": 0,
+        "same_company_in_batch": 0, "settled": 0}
     assert stats.discovery_shortfall == 0
     assert [c["round_index"] for c in env.provider_calls] == [0, 1]
     assert env.provider_calls[0]["limit"] == 3
@@ -1312,12 +1314,24 @@ def test_finished_discovery_restores_how_it_was_found(env):
 # -- who is excluded ----------------------------------------------------------
 
 def test_known_state_decides_not_the_discovery_region(env):
-    # Found by a Georgia search, but research placed its headquarters in Texas.
-    _seed(env, "tx.com", "Lone Star Works", hq_state="TX", region="GA")
+    # Found by ANOTHER region's search, and research placed its headquarters in Texas: a Georgia
+    # run does not look in Texas, so the company may be researched here.
+    _seed(env, "tx.com", "Lone Star Works", hq_state="TX", region="East Coast")
     env.found = [("tx.com", "Lone Star Works")]
     stats = env.run("disc-GA")
     assert stats.reeligible == 1 and stats.excluded_before_discovery["researched_in_state"] == 0
+    assert stats.excluded_before_discovery["researched_in_region"] == 0
     assert [c["domain"] for c in env.companies] == ["tx.com"]           # same row, no second company
+
+
+def test_a_company_this_regions_search_already_researched_is_never_researched_again_wherever_it_is(env):
+    # Found by a Georgia search; research placed its headquarters in Texas. Region is the search
+    # that researched it, and a region is never researched twice for one company.
+    _seed(env, "tx.com", "Lone Star Works", hq_state="TX", region="GA")
+    env.found = [("tx.com", "Lone Star Works")]
+    stats = env.run("disc-GA")
+    assert stats.excluded_before_discovery["researched_in_region"] == 1 and stats.eligible_found == 0
+    assert stats.reeligible == 0 and env.enriched == []
 
 
 def test_state_names_and_codes_are_the_same_state(env):
@@ -1329,7 +1343,8 @@ def test_state_names_and_codes_are_the_same_state(env):
 
 
 def test_company_headquartered_outside_the_us_is_never_in_a_us_state(env):
-    _seed(env, "ca.com", "Maple Works", hq_state="Ontario", country="Canada")
+    # Researched under another region: its headquarters is not in any state this run covers.
+    _seed(env, "ca.com", "Maple Works", hq_state="Ontario", country="Canada", region="East Coast")
     env.found = [("ca.com", "Maple Works")]
     stats = env.run("disc-2")
     assert stats.reeligible == 1 and stats.excluded_before_discovery["researched_in_state"] == 0

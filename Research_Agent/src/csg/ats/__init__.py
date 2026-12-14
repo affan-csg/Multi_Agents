@@ -55,6 +55,7 @@ scope decision, not an oversight -- see workday.py's module docstring.
 from __future__ import annotations
 
 import difflib
+import hashlib
 import re
 from typing import Iterable, Optional
 from urllib.parse import urlparse
@@ -394,15 +395,23 @@ async def _scan_urls(
     URL resolves, so a later URL's subpages are never collected once found."""
     subpages: list[str] = []
     get_page = getattr(fetcher, "get_page", None)
+    read_before: dict[str, str] = {}      # a page's fingerprint -> the first address that served it
     for url in urls:
         final_url = url
         if get_page is not None:
             status, body, final_url = await get_page(url)
         else:
             status, body = await fetcher.get(url)
-        diagnostics.record_page(url, status, body, final_url)
+        same_as = None
+        if status == 200 and isinstance(body, str) and body:
+            fingerprint = hashlib.sha1(body.encode("utf-8", "ignore")).hexdigest()
+            same_as = read_before.setdefault(fingerprint, url)
+            same_as = None if same_as == url else same_as
+        diagnostics.record_page(url, status, body, final_url, same_as)
         if status != 200 or not body:
             continue
+        if same_as is not None:
+            continue        # the page served at this address was already scanned: nothing new on it
         # A careers address that redirects straight to a hosted board names the
         # board only in its final address, not anywhere in the page it serves.
         if final_url and final_url != url and urlparse(final_url).netloc != urlparse(url).netloc:

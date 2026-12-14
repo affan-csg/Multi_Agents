@@ -55,6 +55,22 @@ const VALUE_LABELS: Record<string, string> = {
   unverified_pipeline: "In Pipeline",
 };
 
+/** Whether anyone assessed this model's openness to external staffing: a value other than unknown, linked
+ *  evidence or a stated confidence. Research's automatic pipeline assesses regional hiring only. */
+export function opennessAssessed(row: {
+  openness: string;
+  evidence_ids: string[];
+  confidence: string | null;
+}): boolean {
+  return row.openness !== "unknown" || row.evidence_ids.length > 0 || !!row.confidence;
+}
+
+/** What regional hiring says, without presenting a missing finding as one: no evidence is "no evidence found". */
+export function regionalHiringText(row: { regional_hiring: string; regional_hiring_evidence_ids: string[] }): string {
+  if (row.regional_hiring === "unknown" && row.regional_hiring_evidence_ids.length === 0) return "No evidence found";
+  return formatAssessmentValue(row.regional_hiring);
+}
+
 export function formatAssessmentValue(value: string): string {
   return VALUE_LABELS[value] ?? value.replace(/_/g, " ").replace(/\b\w/g, (letter) => letter.toUpperCase());
 }

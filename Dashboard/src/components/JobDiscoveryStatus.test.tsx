@@ -16,7 +16,8 @@ describe("JobDiscoveryStatus", () => {
     expect(out).toContain("Job discovery incomplete.");
     expect(out).toContain("not a confirmed zero");
     expect(out).toContain("The grounded web search was not run");
-    expect(out).toContain("Incomplete: some sources could not be read, or the web search was not run. ATS not detected");
+    expect(out).toContain("Incomplete: no open role was confirmed (a source may have been unreadable, or the web search was not run). ATS not detected");
+    expect(out).toContain("Some sources refused or could not be read.");
     expect(out).toContain('data-kind="incomplete"');
     expect(out).not.toMatch(NEVER);
   });

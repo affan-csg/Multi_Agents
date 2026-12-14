@@ -47,7 +47,7 @@ def _funnel(s: pipeline.Stats) -> None:
     t.add_column(justify="right")
     t.add_row("companies", str(s.companies))
     t.add_row("suppressed", str(s.suppressed))
-    t.add_row("no ATS board found", str(s.no_ats))
+    t.add_row("no ATS board found", "unavailable" if s.no_ats_reported is None else str(s.no_ats))
     t.add_row("ATS resolved", str(s.ats_found))
     t.add_row("  board empty (0 reqs)", str(s.no_reqs))
     t.add_row("reqs stored", str(s.reqs_fetched))
@@ -164,6 +164,44 @@ def discover(
 
         if confirmed_top:
             _print_auto_qualify_result(stats)
+    finally:
+        conn.close()
+
+
+@app.command("resume-run")
+def resume_run(
+    run_id: str = typer.Argument(..., help="The run that stopped before scoring what it saved."),
+    config: Optional[Path] = typer.Option(None, "--config", "-c"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Only list the companies the run saved but never scored."),
+) -> None:
+    """Finish a run that saved researched companies and stopped before scoring them.
+
+    The companies are found from the run's own record on each saved company, so no job or
+    checkpoint is needed (a command-line run has none). Discovery is not repeated and nothing
+    already researched is researched again: stored research that is complete is reused as it is.
+    Companies this run already scored are left alone, and the run keeps its id."""
+    cfg = _cfg(config)
+    conn = db.connect()
+    try:
+        domains = db.unscored_run_companies(conn, run_id)
+        if not domains:
+            console.print(f"[green]nothing to resume:[/green] run {run_id} has no saved company left unscored "
+                          "(a run saved by an older version leaves no such record; resume it from the "
+                          "Dashboard, which has its job's checkpoints).")
+            return
+        console.print(f"run {run_id} saved {len(domains)} compan{'y' if len(domains) == 1 else 'ies'} "
+                      f"it never scored: {', '.join(domains)}")
+        if dry_run:
+            return
+        try:
+            stats = asyncio.run(discover_mod.resume_stalled(cfg, run_id, domains, conn=conn))
+        except DiscoveryError as exc:
+            console.print(f"[red]resume failed:[/red] {exc}")
+            raise typer.Exit(1)
+        console.print(f"[green]reused[/green] {stats.enrich_skipped} already researched   "
+                      f"[green]enriched[/green] {stats.enriched}\n")
+        if stats.pipeline:
+            _funnel(stats.pipeline)
     finally:
         conn.close()
 

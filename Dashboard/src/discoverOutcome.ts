@@ -12,6 +12,8 @@ const REASON_LABEL: Record<string, string> = {
   already_settled: "already in a terminal research state",
   researched_in_state: "already researched in this state",
   same_search_unlocated: "already found by this region's search (no known state)",
+  researched_in_region: "already researched for this region (wherever its headquarters is)",
+  same_company_in_batch: "the same company as another one found in this run",
   no_confirmed_job_signal: "no confirmed current job signal",
   no_open_postings: "no open postings were found",
   no_validated_current_postings: "no validated current postings were available",
@@ -21,7 +23,8 @@ const REASON_LABEL: Record<string, string> = {
 // How job discovery concluded, as a phrase for "scored without usable job data (...)".
 const JOB_OUTCOME_PHRASE: Record<string, string> = {
   no_open_jobs_found: "no open roles were found",
-  incomplete_sources_inaccessible: "job discovery was incomplete: sources could not be read or the web search was not run",
+  incomplete_sources_inaccessible:
+    "job discovery was incomplete: no open role was confirmed (a source may have been unreadable, or the web search was not run)",
   failed_technical_error: "job discovery failed with a technical error",
 };
 

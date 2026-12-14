@@ -93,7 +93,23 @@ class FakeConn:
             rows = rows[:limit]
         if self.row_cap:
             rows = rows[:self.row_cap]
-        return [dict(r) for r in rows]
+        return [self._project(r, select) for r in rows]
+
+    @staticmethod
+    def _project(row, select):
+        """The whole row, plus each `alias:column->key->key` PostgREST JSON-path column the
+        select asks for (null where the path is absent), as the real server returns it."""
+        out = dict(row)
+        for part in (select or "").split(","):
+            alias, colon, path = part.partition(":")
+            if not colon or "->" not in path:
+                continue
+            column, *keys = path.split("->")
+            value = row.get(column)
+            for key in keys:
+                value = value.get(key) if isinstance(value, dict) else None
+            out[alias.strip()] = value
+        return out
 
     def update(self, table, values, **filters):
         for r in self._filter(table, filters):

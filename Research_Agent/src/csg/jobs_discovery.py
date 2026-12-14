@@ -61,7 +61,7 @@ from urllib.parse import urlparse
 
 from . import ats, job_search, parent_board, recency, research_jobs
 from .aliases import official_aliases, stored_aliases
-from .ats._common import parse_dt, parse_listed_date, strip_html
+from .ats._common import Listing, parse_dt, parse_listed_date, strip_html
 from .http import Fetcher, observed_fetches
 from .job_links import (
     Anchor, SectionEntry, anchors, board_scope, has_apply_control, is_external_board_host, is_job_link, is_listing_link, jsonld_jobs,
@@ -347,6 +347,9 @@ class _Scrape:
     inaccessible: list[str] = field(default_factory=list)    # addresses that refused or failed
     states_none: bool = False          # a page said, in so many words, that nothing is open
     readable: bool = False             # at least one careers page was read
+    dedicated: bool = False            # one of them is a page of its own, not the home page or a repeat of it
+    generic: list[str] = field(default_factory=list)   # addresses that answered with a page already read
+    no_careers_page: bool = False      # pages answered, but none is a careers page
 
 
 async def _read_listing(
@@ -445,6 +448,13 @@ async def _scrape_careers_page_jobs(
     links: dict[str, Anchor] = {}
     section: dict[str, SectionEntry] = {}
     fetched_any, followed, boards_read = False, set(), 0
+    home_hosts = {d.lower().removeprefix("www.") for d in (company.domain, *aliases)}
+    read_bodies: dict[str, str] = {}      # a page's fingerprint -> the first address that served it
+
+    def is_home(address: str) -> bool:
+        parsed = urlparse(address or "")
+        return ((parsed.hostname or "").lower().removeprefix("www.") in home_hosts
+                and (parsed.path or "/") == "/" and not parsed.query)
 
     def take(read: _PageRead, listing_url: str) -> None:
         result.postings.extend(read.structured)
@@ -466,7 +476,15 @@ async def _scrape_careers_page_jobs(
                 result.inaccessible.append(url)
             if not read.fetched:
                 continue
+            fingerprint = hashlib.sha1(read.body.encode("utf-8", "ignore")).hexdigest()
+            if fingerprint in read_bodies:
+                # The same page under another address (a catch-all, or a path that lands on the home
+                # page): read once, never counted as a second careers page.
+                result.generic.append(url)
+                continue
+            read_bodies[fingerprint] = url
             fetched_any = result.readable = True
+            result.dedicated = result.dedicated or not (is_home(url) or is_home(read.final_url))
             result.pages[read.final_url] = read.body
             take(read, read.final_url)
             # Hosted boards the company's own page links are the company's boards.
@@ -482,6 +500,7 @@ async def _scrape_careers_page_jobs(
                 if _inaccessible(more.status):
                     result.inaccessible.append(hosted.url)
                 if more.fetched:
+                    result.dedicated = True      # a job board the company's own page links
                     result.pages[more.final_url] = more.body
                     take(more, more.final_url)
                     if more.jobs or more.structured or more.entries:
@@ -494,6 +513,7 @@ async def _scrape_careers_page_jobs(
                 if _inaccessible(more.status):
                     result.inaccessible.append(listing.url)
                 if more.fetched:
+                    result.dedicated = True      # a listing page the careers page itself links
                     result.pages[more.final_url] = more.body
                     take(more, more.final_url)
                 if more.jobs or more.structured or more.entries:
@@ -542,6 +562,13 @@ async def _scrape_careers_page_jobs(
 
     if not fetched_any and not result.error:
         result.error = "no careers page reachable (all candidate paths 404/unreachable)"
+    elif fetched_any and not result.dedicated and not result.postings and not links and not result.error:
+        # Something answered, but only the home page and pages that repeat it: there is no careers page
+        # to say anything, so "reachable but no jobs found" would be a claim about a page that is not there.
+        result.no_careers_page = True
+        result.error = ("no careers page found: only the company's home page"
+                        + (", or a page that answers every address," if result.generic else "")
+                        + " answered")
     return result
 
 
@@ -604,7 +631,13 @@ async def _ats_postings(
         _mark_validation(p, ownership="verified" if shown else "unverified",
                          current="verified" if shown else "unverified", source_url=p.url,
                          reason=reason, active_source="live_ats_board", evidence=evidence)
-    return _deduplicate_postings(postings)
+    return Listing(_deduplicate_postings(postings), unreadable=bool(getattr(postings, "unreadable", False)))
+
+
+def _unreadable(postings: object) -> bool:
+    """The board was asked and nothing came back because it refused, throttled or was down
+    (``ats.diagnostics.checked_fetch``): an empty listing that says nothing about its openings."""
+    return not postings and bool(getattr(postings, "unreadable", False))
 
 
 def _unproven(postings: list[JobPosting]) -> bool:
@@ -748,6 +781,34 @@ def _merge(run: _Run) -> list[JobPosting]:
                 merged.append(posting)
                 held.append(posting.title)
     return merged
+
+
+def _causes(run: _Run, outcome: str, merged: list[JobPosting]) -> list[str]:
+    """Why no role was confirmed, from what each stage recorded. Empty when one was, or when a source
+    the company controls was read and says it has none. These say what happened; they never change
+    the outcome, the hiring signal or a count."""
+    if outcome in (OUTCOME_ATS, OUTCOME_CAREERS, OUTCOME_GROUNDED) or (outcome == OUTCOME_NONE and run.quiet):
+        return []
+    stages = run.stages
+    causes: list[str] = []
+    if run.failures:
+        causes.append("technical_error")
+    if run.inaccessible:
+        causes.append("source_unreadable")
+    careers = (stages.get("careers_page") or {}).get("status")
+    if careers == "no_careers_page":
+        causes.append("no_careers_page")
+    elif careers == "unreachable":
+        causes.append("careers_pages_unreachable")
+    if (stages.get("ats") or {}).get("status") == "unproven":
+        causes.append("board_unproven")
+    if (stages.get("ats") or {}).get("status") == "not_detected":
+        causes.append("ats_not_detected")
+    if run.unmatched() or any(not is_current_validated_posting(p) for p in merged):
+        causes.append("roles_unconfirmed")
+    if (stages.get("grounded") or {}).get("status") == "not_run":
+        causes.append("web_search_not_run")
+    return causes
 
 
 def _ledger(run: _Run, outcome: str, signal: str, merged: list[JobPosting]) -> dict[str, Any]:
@@ -1000,6 +1061,13 @@ async def discover_jobs(
                 run.url = _main_careers_page(board_url, company)
                 run.stage("ats", "done", provider=provider, token=token, found=len(postings))
                 run.notes.extend(_coverage_notes(postings, provider))
+            elif _unreadable(postings):
+                # Refused, throttled or down: the board was not read, so it is not known to be empty. It
+                # is a source that could not be read, and it never shows the company has no openings.
+                run.inaccessible.append(f"{provider} board '{token}'")
+                run.stage("ats", "unreachable", provider=provider, token=token)
+                run.notes.append(f"the {provider} board '{token}' could not be read (refused, rate-limited or "
+                                 "unavailable), which is not the same as a board with no openings")
             else:
                 run.empty_board = True
                 run.stage("ats", "empty", provider=provider, token=token)
@@ -1047,6 +1115,9 @@ async def discover_jobs(
         except Exception as exc:
             postings = []
             run.notes.append(f"linked ATS fetch failed ({classify_error(exc)})")
+        if _unreadable(postings):
+            run.inaccessible.append(f"{provider} board '{token}'")
+            run.notes.append(f"the {provider} board '{token}' linked from the job pages could not be read")
         if postings and not _unproven(postings):
             run.notes.append(f"{provider} board '{token}' linked from the company's job pages")
             run.notes.extend(_coverage_notes(postings, provider))
@@ -1071,7 +1142,9 @@ async def discover_jobs(
         run.stage("careers_page", "done", found=len(careers_postings), confirmed=confirmed)
     elif scraped.error:
         run.notes.append(scraped.error)
-        run.stage("careers_page", "failed" if run.failures and "careers_page" in run.failures else "unreachable",
+        run.stage("careers_page",
+                  "failed" if run.failures and "careers_page" in run.failures
+                  else "no_careers_page" if scraped.no_careers_page else "unreachable",
                   error=scraped.error[:200])
     else:
         run.notes.append("careers page reachable but no jobs found")
@@ -1235,6 +1308,7 @@ def _finish(
         run.stages["grounded"] = earlier
     ledger = _ledger(run, outcome, signal, merged)
     ledger["verified_by"] = verified_by
+    ledger["causes"] = _causes(run, outcome, merged)
     company.research_outcomes = {**(company.research_outcomes or {}), LEDGER_KEY: ledger}
     ats.remember_oracle_board(company, board)
     print(f"[jobs_discovery] {domain}: {outcome} -> {len(counted)} counted, {unverified} unverified, "

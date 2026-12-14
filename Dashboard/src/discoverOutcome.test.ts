@@ -66,9 +66,16 @@ describe("formatCompanyOutcome: how job discovery concluded", () => {
     job_data_reason: "no_confirmed_job_signal", ...extra,
   });
 
+  it("names the new reasons a company was not researched again", () => {
+    const duplicate = (reason: string) => formatCompanyOutcome({ domain: "acme.example", outcome: "duplicate", reason } as never).message;
+    expect(duplicate("researched_in_region")).toContain("already researched for this region (wherever its headquarters is)");
+    expect(duplicate("same_company_in_batch")).toContain("the same company as another one found in this run");
+  });
+
   it("says why a company was scored without job data, by outcome", () => {
     expect(formatCompanyOutcome(scored({ job_discovery_outcome: "incomplete_sources_inaccessible" })).message).toBe(
-      "acme.example: scored without usable job data (job discovery was incomplete: sources could not be read or the web search was not run).");
+      "acme.example: scored without usable job data (job discovery was incomplete: no open role was confirmed " +
+      "(a source may have been unreadable, or the web search was not run)).");
     expect(formatCompanyOutcome(scored({ job_discovery_outcome: "no_open_jobs_found" })).message).toContain("no open roles were found");
     expect(formatCompanyOutcome(scored({ job_discovery_outcome: "failed_technical_error" })).message).toContain("failed with a technical error");
   });

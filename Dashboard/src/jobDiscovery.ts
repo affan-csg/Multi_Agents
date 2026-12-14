@@ -24,7 +24,7 @@ export const OUTCOME_LABEL: Record<JobDiscoveryOutcome, string> = {
   verified_grounded_search:
     "Verified: open roles found by a grounded web search and confirmed on the employer's own source",
   no_open_jobs_found: "No open roles found",
-  incomplete_sources_inaccessible: "Incomplete: some sources could not be read, or the web search was not run",
+  incomplete_sources_inaccessible: "Incomplete: no open role was confirmed (a source may have been unreadable, or the web search was not run)",
   failed_technical_error: "Technical failure: job discovery hit an error before it could finish",
 };
 
@@ -146,6 +146,12 @@ function reasonsFor(ledger: Ledger | null): string[] {
   if (stages.careers_page?.status === "unreachable") {
     reasons.push("None of the company's careers pages could be reached.");
   }
+  if (stages.careers_page?.status === "no_careers_page") {
+    reasons.push("No careers page was found: only the company's home page (or a page that repeats it) answered.");
+  }
+  if (stages.ats?.status === "unreachable") {
+    reasons.push("The company's job board refused or could not be read, so it is not known whether it has openings.");
+  }
   if (stages.ats?.status === "unproven") {
     reasons.push("A job board was found, but nothing showed it belongs to this company, so its openings were not counted.");
   }
@@ -167,6 +173,15 @@ const VIA: Partial<Record<JobDiscoveryOutcome, string>> = {
   verified_careers_page: "confirmed on the company's own careers pages",
   verified_grounded_search: "found by a grounded web search and confirmed on the employer's own source",
 };
+
+/** Whether any source refused, failed or could not be reached, from what the stages recorded. */
+function sourcesUnreadable(ledger: Ledger | null): boolean {
+  if (!ledger) return false;
+  const stages = ledger.stages ?? {};
+  return count(ledger.inaccessible) > 0
+    || stages.careers_page?.status === "unreachable"
+    || stages.ats?.status === "unreachable";
+}
 
 export function jobDiscoveryView(input: JobDiscoveryInput): JobDiscoveryView {
   const ledger = ledgerOf(input);
@@ -209,8 +224,10 @@ export function jobDiscoveryView(input: JobDiscoveryInput): JobDiscoveryView {
     return {
       ...base, kind: "incomplete", tone: "warn",
       headline: "Job discovery incomplete",
-      detail: `Not every source could be checked. ${NOT_A_ZERO}${leads}`,
-      reasons: reasons.length ? reasons : ["Some sources could not be read or confirmed."],
+      detail: `${sourcesUnreadable(ledger)
+        ? "Some sources refused or could not be read."
+        : "No source the company controls confirmed an open role."} ${NOT_A_ZERO}${leads}`,
+      reasons: reasons.length ? reasons : ["No source confirmed an open role."],
     };
   }
   if (outcome === "no_open_jobs_found" && signal === "none") {
@@ -276,7 +293,7 @@ export function describeJobDiscoveryRun(
   }
   if (n("no_open_jobs_found")) parts.push(`${n("no_open_jobs_found")} with no open roles found`);
   if (n("incomplete_sources_inaccessible")) {
-    parts.push(`${n("incomplete_sources_inaccessible")} incomplete (sources could not be read or the web search was not run)`);
+    parts.push(`${n("incomplete_sources_inaccessible")} incomplete (no open role confirmed; a source may have been unreadable or the web search not run)`);
   }
   if (n("failed_technical_error")) parts.push(`${n("failed_technical_error")} failed with a technical error`);
   if (!parts.length) return null;
@@ -292,7 +309,7 @@ export function describeUnconfirmedCauses(outcomes: Record<string, number> | und
   const add = (n: unknown, text: string) => {
     if (count(n)) causes.push(`${count(n)} ${text}`);
   };
-  add(outcomes.incomplete_sources_inaccessible, "with sources that could not be read or a web search that was not run");
+  add(outcomes.incomplete_sources_inaccessible, "where no open role was confirmed and a source may have been unreadable or a web search not run");
   add(outcomes.no_open_jobs_found, "where nothing was found");
   add(outcomes.failed_technical_error, "with a technical error");
   return causes.length ? ` (${causes.join(", ")})` : "";
@@ -356,7 +373,8 @@ const CANDIDATE_STATE_TITLE: Record<string, string> = {
   rejected: "The company's pages point to this board, but it answered our request with an error, so it could not be read.",
 };
 
-/** `research_outcomes._ats_detection.ats_candidate`, when there is one and the company has no ATS recorded. */
+/** `research_outcomes._ats_detection.ats_candidate`, when there is one and the company has no ATS recorded;
+ *  else the unsupported job-board vendor its careers page links (`ats_vendor_hint`), said as that. */
 export function atsCandidate(input: {
   ats_provider?: string | null;
   research_outcomes?: Record<string, unknown> | null;
@@ -364,7 +382,16 @@ export function atsCandidate(input: {
   if (input.ats_provider) return null;
   const record = input.research_outcomes?._ats_detection;
   const raw = record && typeof record === "object" ? (record as Record<string, unknown>).ats_candidate : null;
-  if (!raw || typeof raw !== "object") return null;
+  if (!raw || typeof raw !== "object") {
+    const hint = record && typeof record === "object" ? (record as Record<string, unknown>).ats_vendor_hint : null;
+    const vendor = hint && typeof hint === "object" ? (hint as Record<string, unknown>).vendor : null;
+    if (typeof vendor !== "string" || !vendor) return null;
+    return {
+      label: `${vendor} (not supported)`,
+      title: `The company's careers page links a ${vendor} job board. Research cannot read that kind of board yet, ` +
+        `so no openings were counted. ${NOT_A_ZERO}`,
+    };
+  }
   const candidate = raw as Record<string, unknown>;
   const name = providerName(typeof candidate.provider === "string" ? candidate.provider : null);
   if (!name) return null;

@@ -546,6 +546,17 @@ def upsert_company(conn: SupabaseConn, c: Company) -> None:
             value = _empty_evidence_value(field)
         row[field] = value
 
+    # Which runs saved the company is never lost to a writer that holds an older copy of its
+    # research (one restored from a checkpoint, rebuilt from a snapshot): runs only accumulate.
+    if existing is not None and isinstance(row.get("research_outcomes"), dict):
+        saved_runs = run_claims(existing.research_outcomes)
+        if saved_runs:
+            incoming_runs = run_claims(row["research_outcomes"])
+            row["research_outcomes"] = {
+                **row["research_outcomes"],
+                RUN_CLAIMS_KEY: {"run_ids": saved_runs + [i for i in incoming_runs if i not in saved_runs]},
+            }
+
     _PENDING_CLASSIFICATION_EVIDENCE[c.domain] = row["classification_evidence"]
     optional_fields = ("classification_evidence", "research_evidence", "research_outcomes")
     last_error: Optional[SupabaseError] = None
@@ -569,6 +580,97 @@ def upsert_company(conn: SupabaseConn, c: Company) -> None:
             )
     if last_error is not None:
         raise last_error
+
+
+# Which runs saved a company, kept on the company row itself. A run that stops after saving
+# its researched companies but before scoring them leaves nothing else that names it: scores
+# do not exist yet, and job checkpoints exist only for a job (a command-line run has none).
+# The record is bookkeeping about runs, not research: it is never a fact about the company,
+# carries no top-level status/source_url/candidate (so every other reader of
+# research_outcomes ignores it) and is left out of a snapshot's content hash.
+RUN_CLAIMS_KEY = "_run_claims"
+_CLAIMS_COLUMN = f"claims:research_outcomes->{RUN_CLAIMS_KEY}"
+_CLAIMS_CHUNK = 40
+
+
+def run_claims(outcomes: Any) -> list[str]:
+    """The runs recorded as having saved this company, oldest first."""
+    record = outcomes.get(RUN_CLAIMS_KEY) if isinstance(outcomes, dict) else None
+    ids = record.get("run_ids") if isinstance(record, dict) else None
+    return [i for i in ids if isinstance(i, str) and i] if isinstance(ids, list) else []
+
+
+def with_run_claim(outcomes: Any, run_id: str) -> dict[str, Any]:
+    """`outcomes` with `run_id` added to the runs that saved the company. Earlier runs stay:
+    a company a later run re-entered is still the earlier run's."""
+    current = dict(outcomes) if isinstance(outcomes, dict) else {}
+    ids = run_claims(current)
+    if run_id not in ids:
+        ids.append(run_id)
+    current[RUN_CLAIMS_KEY] = {"run_ids": ids}
+    return current
+
+
+def record_run_claim(conn: SupabaseConn, domain: str, run_id: str) -> bool:
+    """Record on an already-stored company that `run_id` saved it. Touches that one key of
+    `research_outcomes` and nothing else; returns whether anything was written."""
+    rows = conn.select("companies", domain=f"eq.{domain}", select="research_outcomes", limit=1)
+    if not rows:
+        return False
+    outcomes = rows[0].get("research_outcomes")
+    if run_id in run_claims(outcomes):
+        return False
+    conn.update("companies", {"research_outcomes": with_run_claim(outcomes, run_id)}, domain=f"eq.{domain}")
+    return True
+
+
+def claimed_by_run(conn: SupabaseConn, run_id: str, domains: list[str]) -> set[str]:
+    """Which of `domains` this run saved, by the record each company carries."""
+    wanted = list(dict.fromkeys(domains))
+    found: set[str] = set()
+    for start in range(0, len(wanted), _CLAIMS_CHUNK):
+        part = f"in.({','.join(wanted[start:start + _CLAIMS_CHUNK])})"
+        try:
+            rows = conn.select("companies", domain=part, select=f"domain,{_CLAIMS_COLUMN}")
+        except SupabaseError:
+            rows = conn.select("companies", domain=part, select="domain,research_outcomes")
+        for row in rows:
+            claims = row.get("claims")
+            ids = (claims.get("run_ids") if isinstance(claims, dict)
+                   else run_claims(row.get("research_outcomes")))
+            if run_id in (ids or []):
+                found.add(row["domain"])
+    return found
+
+
+def run_saved_domains(conn: SupabaseConn, run_id: str) -> set[str]:
+    """Every company this run recorded saving, scored or not: one paged read of the table,
+    asking only for the small run record of each company (the whole record when the database
+    cannot project inside it)."""
+    try:
+        rows = select_all(conn, "companies", key="domain", select=f"domain,{_CLAIMS_COLUMN}")
+    except SupabaseError:
+        rows = select_all(conn, "companies", key="domain", select="domain,research_outcomes")
+    saved: set[str] = set()
+    for row in rows:
+        claims = row.get("claims")
+        ids = claims.get("run_ids") if isinstance(claims, dict) else run_claims(row.get("research_outcomes"))
+        if run_id in (ids or []):
+            saved.add(row["domain"])
+    return saved
+
+
+def unscored_run_companies(conn: SupabaseConn, run_id: str) -> list[str]:
+    """Companies this run saved that it never scored, found from the run's own record on
+    each company: no job or checkpoint is needed, so a run that had none (a command-line run)
+    can be resumed from what it saved. Read-only; hand the result to ``discover.resume_stalled``
+    to finish them from their stored research."""
+    saved = run_saved_domains(conn, run_id)
+    if not saved:
+        return []
+    scored = {r["domain"] for r in select_all(
+        conn, "scores", key="domain", select="domain", run_id=f"eq.{run_id}")}
+    return sorted(saved - scored)
 
 
 def claim_company(conn: SupabaseConn, c: Company) -> bool:

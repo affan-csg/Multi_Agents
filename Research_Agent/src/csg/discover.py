@@ -29,6 +29,7 @@ import asyncio
 import inspect
 import os
 import uuid
+from types import SimpleNamespace
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Optional
@@ -39,7 +40,7 @@ from .config import Config
 from .db import SupabaseConn
 from .discovery import (DiscoveryError, WebSearchProvider, deduplicate_and_resolve,
                         enrich_company_firmographics)
-from .discovery import exclusion, reply_journal, site_profile
+from .discovery import exclusion, identity, reply_journal, site_profile
 from .discovery.research import (
     ENRICH_REQUEST_VERSION, completed_enrichment_stages, enrichment_completeness,
     is_field_level_enrichment_reason, operational_stage_failures,
@@ -435,6 +436,9 @@ class DiscoveryStats:
     surfaced; not a claim about its state) and settled."""
     unlocated_matches: int = 0
     """Eligible candidates that matched a stored company with no known state."""
+    same_company_in_batch: int = 0
+    """Records dropped because the batch already held the same company (a shared
+    domain, a proven alias or the same name): researched at most once, never scored twice."""
     reeligible: int = 0
     """Previously discovered companies that were never qualified (or hand-off
     eligible) and so re-entered scoring/qualification in this run."""
@@ -490,6 +494,7 @@ class DiscoveryStats:
             "discovery_error": self.discovery_error,
             "excluded_before_discovery": self.excluded_before_discovery,
             "unlocated_matches": self.unlocated_matches,
+            "same_company_in_batch": self.same_company_in_batch,
             "company_outcomes": [
                 *self.company_outcomes,
                 *(self.pipeline.company_outcomes if self.pipeline else []),
@@ -500,7 +505,10 @@ class DiscoveryStats:
             "existing_matches": self.existing_matches,
             "companies": p.companies if p else 0,
             "suppressed": p.suppressed if p else 0,
-            "no_ats": p.no_ats if p else 0,
+            # None = unavailable: a restart skipped companies whose detection result was never
+            # saved, so the count is not known (never estimated from the recorded provider).
+            "no_ats": p.no_ats_reported if p else 0,
+            "no_ats_unavailable": p.no_ats_unavailable if p else 0,
             "ats_found": p.ats_found if p else 0,
             "no_reqs": p.no_reqs if p else 0,
             "reqs_fetched": p.reqs_fetched if p else 0,
@@ -999,6 +1007,64 @@ def _restore_discovery_stats(stats: DiscoveryStats, checkpoint: Optional[dict[st
             setattr(stats, name, saved[name])
 
 
+def _own_run_domains(
+    conn: SupabaseConn, run_id: str, domains: list[str],
+    checkpoint_load: Optional[Callable[[str], Optional[dict[str, Any]]]],
+) -> tuple[set[str], set[str]]:
+    """(the companies that belong to THIS run, those of them already scored under it).
+
+    Belonging is what stops a restart taking the run's own companies for duplicates.
+
+    A company is the run's own when it was scored under the run id, when the run recorded
+    saving it (``db.run_claims``, written with the company when the run persists it), or when
+    this run's job already researched it: an ``enrich:<domain>`` checkpoint exists in
+    whatever state. The last two are what cover a worker that stopped after saving researched
+    companies but before scoring them; scores alone cannot, and without them those companies
+    look like another run's research and are dropped as duplicates after a restart. The
+    record on the company needs no job, so it holds for a command-line run too; the
+    checkpoints still cover a company saved before the record existed."""
+    scored = {r["domain"] for r in db.select_all(
+        conn, "scores", key="domain", select="domain", run_id=f"eq.{run_id}")}
+    own = set(scored) | db.claimed_by_run(conn, run_id, domains)
+    if checkpoint_load is not None:
+        for domain in domains:
+            if domain in own:
+                continue
+            try:
+                saved = checkpoint_load(f"enrich:{domain}")
+            except Exception:
+                saved = None
+            if saved:
+                own.add(domain)
+    return own, scored
+
+
+def _same_company_in_pairs(
+    pairs: list[tuple[CompanyCandidate, Company]], scored: set[str],
+) -> tuple[list[tuple[CompanyCandidate, Company]], list[dict[str, Any]]]:
+    """One company, one record, after research has said who each company is.
+
+    Research records a company's proven aliases (a redirect its new site confirms) and its
+    legal name, so two domains of one company can be told apart from two companies here even
+    when discovery named them differently. The record already scored under this run is kept;
+    otherwise the first. Returns the pairs to carry on with, and an outcome for each dropped."""
+    registry = identity.IdentityRegistry()
+    order = sorted(range(len(pairs)), key=lambda i: (pairs[i][1].domain not in scored, i))
+    dropped_at: dict[int, identity.SameCompany] = {}
+    for i in order:
+        company = pairs[i][1]
+        who = identity.researched_identity(company)
+        same = registry.claim(company.domain, who["name"] or pairs[i][0].name, who["aliases"], who["legal_name"])
+        if same is not None:
+            dropped_at[i] = same
+    kept = [pair for i, pair in enumerate(pairs) if i not in dropped_at]
+    outcomes = [{
+        "domain": pairs[i][1].domain, "outcome": "duplicate", "reason": exclusion.EXCLUDED_SAME_BATCH,
+        "matched_by": same.via, "duplicate_of": same.domain,
+    } for i, same in sorted(dropped_at.items())]
+    return kept, outcomes
+
+
 async def _discover_candidates(
     provider: Any, conn: SupabaseConn, cfg: Config, region: str, limit: int, run_id: str,
     stats: DiscoveryStats, on_progress: Optional[ProgressFn],
@@ -1024,8 +1090,12 @@ async def _discover_candidates(
         return deduplicate_and_resolve(await provider.discover(region=region, limit=limit))
 
     scope = geo_scope.run_scope(cfg, region)
+    # What this run already saved is its own, scored or not: a rerun that searches again (no
+    # discovery manifest to reuse) must not drop those companies as researched by someone else
+    # and research others in their place.
     own = {r["domain"] for r in db.select_all(
         conn, "scores", key="domain", select="domain", run_id=f"eq.{run_id}")}
+    own |= db.run_saved_domains(conn, run_id)
     index = exclusion.ResearchedIndex.load(conn, scope, own)
     stored_hint = index.prompt_exclusions()
 
@@ -1043,6 +1113,9 @@ async def _discover_candidates(
             if k in exclusion.ExclusionCounts.__dataclass_fields__})
         rounds, stalled = int(partial.get("rounds", 0)), int(partial.get("stalled", 0))
     eligible_keys = {normalize_domain(c.domain) for c in eligible}
+    same_batch = identity.IdentityRegistry()
+    for held in eligible:
+        same_batch.hold(held.domain, held.name)
     cap = exclusion.prompt_exclude_max()
     last_returned = last_added = 0
     stop: Optional[str] = None
@@ -1089,10 +1162,16 @@ async def _discover_candidates(
                 rejected.append((candidate.name or candidate.domain, candidate.domain))
                 continue
             key = normalize_domain(decision.domain)
-            if key not in eligible_keys and len(eligible) < limit:
-                eligible_keys.add(key)
-                eligible.append(candidate)
-                added += 1
+            if key in eligible_keys or len(eligible) >= limit:
+                continue
+            # One company is researched once per batch, whichever of its domains or names came back.
+            if same_batch.claim(candidate.domain, candidate.name) is not None:
+                counts.same_company_in_batch += 1
+                rejected.append((candidate.name or candidate.domain, candidate.domain))
+                continue
+            eligible_keys.add(key)
+            eligible.append(candidate)
+            added += 1
         rounds += 1
         last_returned, last_added = len(returned), added
         stalled = 0 if added else stalled + 1
@@ -1209,11 +1288,13 @@ async def run_discovery(
         # matched, never re-created. Domains this run already scored are its own
         # (a resumed/re-run run_id), not duplicates. See discovery/exclusion.py:
         # a company researched in this run's state, or settled anywhere
-        # (qualified, suppressed, disqualified), is a duplicate; one stored under
-        # another state, or with no known state, stays eligible and re-enters.
+        # (qualified, suppressed, disqualified), is a duplicate; one found by this
+        # run's own region is too, wherever its headquarters is; one stored under
+        # another region, or with no known region or state, stays eligible and
+        # re-enters. A company this run's job already researched is the run's own
+        # (see _own_run_domains), never a duplicate of itself after a restart.
         scope = geo_scope.run_scope(cfg, region)
-        own = {r["domain"] for r in db.select_all(
-            conn, "scores", key="domain", select="domain", run_id=f"eq.{rid}")}
+        own, scored_here = _own_run_domains(conn, rid, [c.domain for c in candidates], checkpoint_load)
         index = exclusion.ResearchedIndex.load(conn, scope, own, legacy=not exclusion.enabled())
         matches: dict[str, Match] = {}
         match_reasons: dict[str, str] = {}
@@ -1259,6 +1340,32 @@ async def run_discovery(
             {"domain": domain, "outcome": "failed", "reason": "lineage_unavailable"}
             for domain in lineage_blocked
         )
+        # Research now says who each company is. A second record of one company (a shared
+        # name, a proven alias, the same legal name) is never scored twice; a record whose
+        # alias is a stored company this run excludes is that company, not a new one.
+        pairs, same_company = _same_company_in_pairs(pairs, scored_here)
+        for domain_ in [o["domain"] for o in same_company]:
+            researched.add(domain_)
+        stats.company_outcomes.extend(same_company)
+        stats.same_company_in_batch += len(same_company)
+        stats.eligible_found = max(stats.eligible_found - len(same_company), 0)
+        kept_pairs = []
+        for candidate_, company_ in pairs:
+            alias_hit = None
+            if company_.domain not in own:
+                who = identity.researched_identity(company_)
+                probes = [SimpleNamespace(domain=a, name=None) for a in who["aliases"]]
+                for decision_ in index.classify(conn, probes) if probes else []:
+                    if not decision_.eligible:
+                        alias_hit = decision_
+                        break
+            if alias_hit is None:
+                kept_pairs.append((candidate_, company_))
+                continue
+            matches.setdefault(alias_hit.domain, Match(alias_hit.domain, "alias"))
+            match_reasons.setdefault(alias_hit.domain, alias_hit.verdict)
+            stats.eligible_found = max(stats.eligible_found - 1, 0)
+        pairs = kept_pairs
         stats.enrichment_summary = _enrichment_summaries([company for _, company in pairs])
         stats.enriched = max(0, sum(
             summary.get("status") == "complete"
@@ -1291,11 +1398,19 @@ async def run_discovery(
         for candidate, company in pairs:
             if ensure_owned:
                 ensure_owned()
-            if (not db.claim_company(conn, company) and company.domain not in own
+            # The run's name goes on the company as it is saved, in the same write, so a stop
+            # after this point still leaves a record of whose company it is (see db.RUN_CLAIMS_KEY).
+            company.research_outcomes = db.with_run_claim(company.research_outcomes, rid)
+            claimed_now = db.claim_company(conn, company)
+            if (not claimed_now and company.domain not in own
                     and company.domain not in reeligible):
                 matches[company.domain] = Match(company.domain, "domain")
                 stats.eligible_found = max(stats.eligible_found - 1, 0)
                 continue
+            if not claimed_now:
+                # An existing row this run goes on with (its own, or a re-eligible company):
+                # name the run on it now rather than at scoring, which a stop could precede.
+                db.record_run_claim(conn, company.domain, rid)
             claimed_pairs.append((candidate, company))
             rows.append({
                 "domain": candidate.domain,

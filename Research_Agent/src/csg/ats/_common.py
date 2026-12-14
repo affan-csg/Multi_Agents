@@ -23,15 +23,20 @@ class Listing(list):
 
     ``reported_total`` is the board's own count of openings and ``listed`` how
     many of them were read. A listing that read fewer is incomplete and has to
-    be reported as such, never presented as every opening.
+    be reported as such, never presented as every opening. An empty listing that
+    ``unreadable`` marks was not read at all, which is different from a board that
+    has no openings.
     """
 
     def __init__(self, postings: Any = (), *, reported_total: Optional[int] = None,
-                 listed: Optional[int] = None, url: Optional[str] = None) -> None:
+                 listed: Optional[int] = None, url: Optional[str] = None, unreadable: bool = False) -> None:
         super().__init__(postings)
         self.reported_total = reported_total
         self.listed = len(self) if listed is None else listed
         self.url = url
+        # True when the board refused the read, throttled it or was down and nothing came back:
+        # an empty listing then says nothing about whether the board has openings.
+        self.unreadable = unreadable
 
     @property
     def complete(self) -> bool:

@@ -90,7 +90,26 @@ describe("the company status tells the outcomes apart", () => {
 
   it("an incomplete discovery with no recorded cause still says it is incomplete", () => {
     const view = jobDiscoveryView(company("incomplete_sources_inaccessible", "unknown"));
-    expect(view.reasons).toEqual(["Some sources could not be read or confirmed."]);
+    expect(view.reasons).toEqual(["No source confirmed an open role."]);
+  });
+
+  it("says a source was unreadable only when one was, never for an empty or missing page", () => {
+    const nothingRefused = jobDiscoveryView(company("incomplete_sources_inaccessible", "unknown", {
+      inaccessible: 0, stages: { careers_page: { status: "no_careers_page" }, ats: { status: "empty" } } }));
+    expect(nothingRefused.detail).toContain("No source the company controls confirmed an open role.");
+    expect(nothingRefused.detail).not.toMatch(/refused|could not be read/);
+    expect(nothingRefused.reasons.join(" ")).toContain("No careers page was found");
+
+    const refused = jobDiscoveryView(company("incomplete_sources_inaccessible", "unknown", {
+      inaccessible: 1, stages: { ats: { status: "unreachable" } } }));
+    expect(refused.detail).toContain("Some sources refused or could not be read.");
+    expect(refused.reasons.join(" ")).toContain("job board refused or could not be read");
+  });
+
+  it("a board that refused is its own reason even when no source was counted as unreadable", () => {
+    const view = jobDiscoveryView(company("incomplete_sources_inaccessible", "unknown", {
+      stages: { ats: { status: "unreachable" } } }));
+    expect(view.detail).toContain("Some sources refused or could not be read.");
   });
 
   it("a board nothing showed was the company's, and a stage error, are named", () => {
@@ -174,7 +193,7 @@ describe("run statistics", () => {
     }, 6);
     expect(text).toBe(
       "Job discovery: 12 with verified open roles (7 via job board, 4 via careers pages, 1 via web search); " +
-      "3 with no open roles found; 5 incomplete (sources could not be read or the web search was not run); " +
+      "3 with no open roles found; 5 incomplete (no open role confirmed; a source may have been unreadable or the web search not run); " +
       "1 failed with a technical error. 6 unverified leads kept for reference, not counted.");
   });
 
@@ -186,7 +205,7 @@ describe("run statistics", () => {
 
   it("splits the companies without a confirmed signal by cause", () => {
     expect(describeUnconfirmedCauses({ incomplete_sources_inaccessible: 5, no_open_jobs_found: 2, failed_technical_error: 1, verified_ats: 9 }))
-      .toBe(" (5 with sources that could not be read or a web search that was not run, 2 where nothing was found, 1 with a technical error)");
+      .toBe(" (5 where no open role was confirmed and a source may have been unreadable or a web search not run, 2 where nothing was found, 1 with a technical error)");
   });
 });
 
@@ -216,6 +235,22 @@ describe("a board seen but not confirmed", () => {
 
   it("falls back to a general note for a state this version does not know", () => {
     expect(atsCandidate(seen("a_new_state"))?.title).toMatch(/not confirmed as this company's board/i);
+  });
+
+  it("names an unsupported job-board vendor the careers page links, as that and never as the company's ATS", () => {
+    const hinted = (vendor: string) => ({
+      ats_provider: null,
+      research_outcomes: { _ats_detection: { version: 1, attempts: [], ats_vendor_hint: { vendor, host: "x.example", page: "p" } } },
+    });
+    const candidate = atsCandidate(hinted("iCIMS"));
+    expect(candidate?.label).toBe("iCIMS (not supported)");
+    expect(candidate?.title).toMatch(/cannot read that kind of board/i);
+    expect(candidate?.title).toContain(NOT_A_ZERO);
+    expect(atsCandidate({ ...hinted("iCIMS"), ats_provider: "greenhouse" })).toBeNull();
+    // A board that was seen, even unconfirmed, is named before a vendor hint.
+    const both = { ats_provider: null, research_outcomes: { _ats_detection: {
+      ats_candidate: { provider: "workday", state: "unreachable" }, ats_vendor_hint: { vendor: "iCIMS" } } } };
+    expect(atsCandidate(both)?.label).toBe("Workday (unconfirmed)");
   });
 
   it("is not shown when an ATS is recorded or nothing was seen", () => {

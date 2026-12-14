@@ -18,8 +18,8 @@ Pure functions; nothing here reads or writes the database.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
-from typing import Any, Optional
+from dataclasses import dataclass, field
+from typing import Any, Callable, Optional
 
 US_STATES: dict[str, str] = {
     "AL": "Alabama", "AK": "Alaska", "AZ": "Arizona", "AR": "Arkansas", "CA": "California",
@@ -98,14 +98,19 @@ class Location:
     region: str = ""             # the stored discovery region key; not a location
 
 
-def row_location(row: dict[str, Any]) -> Location:
+def row_location(row: dict[str, Any], resolve: Optional[Callable[[Optional[str]], str]] = None) -> Location:
     """Read a `companies` row's location from its accepted headquarters.
 
     `hq_state` is copied from the accepted headquarters value, so it is read
     first; the headquarters envelope is the fallback for rows written before that
     copy existed. A stated non-US country wins over any state text.
+
+    `resolve` names the stored discovery region the way the run names its own
+    ("west coast", "West  Coast" and "West Coast" are one region). A row with no
+    region keeps "": nothing is claimed about which search surfaced it.
     """
-    region = region_key(row.get("region"))
+    raw_region = row.get("region")
+    region = region_key(resolve(raw_region) if resolve and raw_region else raw_region)
     envelope = row.get("headquarters")
     value = envelope.get("value") if isinstance(envelope, dict) else None
     hq = value if isinstance(value, dict) else {}
@@ -123,10 +128,21 @@ class RunScope:
     region: str                  # canonical region name, as stored on companies
     key: str                     # comparison key of `region`
     states: frozenset[str]
+    # Names a stored region the way this run names its own; None compares keys as stored.
+    resolve: Optional[Callable[[Optional[str]], str]] = field(default=None, compare=False, repr=False)
 
     def covers(self, location: Location) -> bool:
         """A company whose stored state is one this run covers."""
         return location.kind == "state" and location.state in self.states
+
+    def same_region(self, location: Location) -> bool:
+        """A company this run's own region already surfaced, wherever its headquarters is.
+
+        Region here is the search the company was found by (``companies.region``), never
+        a location: a company found under this region is researched once for it, even
+        when its accepted headquarters turns out to be in another state or country.
+        A company with no stored region says nothing, so nothing is claimed."""
+        return bool(self.key) and bool(location.region) and location.region == self.key
 
     def same_search(self, location: Location) -> bool:
         """An unlocated company that this same search region already surfaced.
@@ -156,4 +172,5 @@ def run_scope(cfg: Any, region: Optional[str]) -> RunScope:
         single = normalize_state(canonical)
         if single:
             states.add(single)
-    return RunScope(region=canonical, key=region_key(canonical), states=frozenset(states))
+    return RunScope(region=canonical, key=region_key(canonical), states=frozenset(states),
+                    resolve=resolve if callable(resolve) else None)

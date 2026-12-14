@@ -393,6 +393,10 @@ def build(
     """
     # status/dq_reason are pipeline outcomes and belong to score records.
     payload = _jsonable(company.model_dump(mode="json", exclude={"status", "dq_reason"}))
+    # Which runs saved the company is bookkeeping, not research: a snapshot of unchanged research
+    # stays the same snapshot whichever run re-entered the company.
+    if isinstance(payload.get("research_outcomes"), dict):
+        payload["research_outcomes"].pop(db.RUN_CLAIMS_KEY, None)
     assessment = _jsonable(assessment) if assessment else None
     names, emails, profiles = _hunter_identity(contacts, assessment)
 

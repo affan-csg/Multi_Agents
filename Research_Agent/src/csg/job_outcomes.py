@@ -19,7 +19,7 @@ OUTCOME_LABELS: dict[str, str] = {
     "verified_careers_page": "Verified: open roles confirmed on the company's own careers pages",
     "verified_grounded_search": "Verified: open roles found by a grounded web search and confirmed on the employer's own source",
     "no_open_jobs_found": "No open roles found",
-    "incomplete_sources_inaccessible": "Incomplete: some sources could not be read, or the web search was not run",
+    "incomplete_sources_inaccessible": "Incomplete: no open role was confirmed (a source may have been unreadable, or the web search was not run)",
     "failed_technical_error": "Technical failure: job discovery hit an error before it could finish",
 }
 
