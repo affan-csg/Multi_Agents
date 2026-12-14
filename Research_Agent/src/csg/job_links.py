@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import html
 import re
+import unicodedata
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from typing import Optional
@@ -240,20 +241,217 @@ class DetailPage:
     state: str            # 'open' | 'closed' | 'unconfirmed'
     title: str = ""
     description: str = ""
+    location: Optional[str] = None     # only when the page states it plainly next to the title (see detail_location)
 
 
 def read_detail_page(body: str, listed_title: str) -> DetailPage:
     """What a job's own page shows. 'open' needs a matching heading and a way to apply."""
     visible = _plain(_DROP.sub(" ", body or ""))
-    heading = next((_plain(m.group(1)) for m in _H1.finditer(body or "") if _plain(m.group(1))), "")
+    heading_match = next((m for m in _H1.finditer(body or "") if _plain(m.group(1))), None)
+    heading = _plain(heading_match.group(1)) if heading_match else ""
     if _CLOSED.search(visible):
         return DetailPage("closed", heading)
     wanted, shown = normalize_label(listed_title), normalize_label(heading)
     same = bool(shown) and not is_navigation_label(heading) and (
         not wanted or shown in wanted or wanted.startswith(shown))
     if same and _APPLY.search(body or "") and (wanted or _ROLE_NOUN.search(heading)):
-        return DetailPage("open", heading, visible[:6000])
+        return DetailPage("open", heading, visible[:6000], detail_location(body, heading_match.end()))
     return DetailPage("unconfirmed", heading)
+
+
+# --------------------------------------------------------------------------
+# where a job is, when its own page says so plainly
+# --------------------------------------------------------------------------
+
+_EMPLOYMENT = re.compile(
+    r"^(?:full[- ]?time|part[- ]?time|contract(?:or)?|temporary|temp|permanent|freelance|internship|intern|"
+    r"seasonal|per diem)(?:\s+(?:employee|position|role))?$", re.I)
+_WORK_MODES = frozenset({"remote", "hybrid", "on-site", "onsite", "on site", "in office", "in-office"})
+_LOCATION_LABEL = re.compile(r"^(?:job |work |office )?locations?\s*:?\s*(.*)$", re.I)
+_SEPARATOR = re.compile(r"\s*[·•|‧⋅]\s*")
+_NOT_A_PLACE = re.compile(
+    r"\b(?:posted|apply|ago|salary|benefits?|responsibilit|requirements?|about|description|overview|"
+    r"experience|equal opportunity|http|www)\b|[@$]|\d{5,}", re.I)
+_ABBREVIATED = re.compile(r"(?:\b[A-Z]\.){2,}$")
+_TAG_SPLIT = re.compile(r"<[^>]+>")
+_SKIPPED_BLOCKS = re.compile(r"<(script|style|noscript|svg)\b[^>]*>.*?</\1>", re.I | re.S)
+_NODES_AFTER_HEADING = 14
+_CHARS_AFTER_HEADING = 2500
+
+
+def _clean_place(text: str) -> Optional[str]:
+    """A phrase that reads as a place or a work mode, else None. Short, no sentence, no job words."""
+    text = re.sub(r"\s+", " ", text or "").strip(" \t,;:-–—")
+    words = text.split()
+    if not text or len(text) > 80 or len(words) > 8:
+        return None
+    if text.endswith((".", "!", "?")) and not _ABBREVIATED.search(text):
+        return None
+    if (_NOT_A_PLACE.search(text) or _EMPLOYMENT.match(text) or _TITLE_NOUN.search(text)
+            or is_navigation_label(text) or _GENERIC_TEXT.match(text)):
+        return None
+    return text
+
+
+# What counts as a place. A location is stored only when the text is a country, a US state or a work mode
+# on its own, or a comma-separated place that ends in one ("Austin, TX", "São Paulo, Brazil"). Anything
+# else printed beside a title (a department, a team, a level, a city with nothing to place it) is left out.
+_COUNTRIES = frozenset("""
+afghanistan albania algeria andorra angola argentina armenia aruba australia austria azerbaijan bahamas bahrain
+bangladesh barbados belarus belgium belize benin bermuda bhutan bolivia bosnia botswana brazil brunei bulgaria
+burundi cambodia cameroon canada chad chile china colombia comoros congo croatia cuba curacao cyprus
+czechia denmark djibouti dominica ecuador egypt eritrea estonia eswatini ethiopia fiji finland france gabon gambia
+georgia germany ghana greece greenland grenada guam guatemala guinea guyana haiti honduras hungary iceland india
+indonesia iran iraq ireland israel italy jamaica japan jordan kazakhstan kenya kiribati kosovo kuwait kyrgyzstan
+laos latvia lebanon lesotho liberia libya liechtenstein lithuania luxembourg macau macedonia madagascar malawi
+malaysia maldives mali malta mauritania mauritius mexico moldova monaco mongolia montenegro morocco mozambique
+myanmar namibia nepal netherlands nicaragua niger nigeria norway oman pakistan palestine panama paraguay peru
+philippines poland portugal qatar romania russia rwanda samoa senegal serbia seychelles singapore slovakia
+slovenia somalia spain sudan suriname sweden switzerland syria taiwan tajikistan tanzania thailand togo tonga
+tunisia turkey turkiye turkmenistan uganda ukraine uruguay uzbekistan vanuatu venezuela vietnam yemen zambia
+zimbabwe
+""".split()) | {
+    "united states", "united states of america", "usa", "us", "u.s.", "u.s.a.", "united kingdom", "uk", "u.k.",
+    "great britain", "england", "scotland", "wales", "northern ireland", "united arab emirates", "uae",
+    "saudi arabia", "south africa", "south korea", "korea", "north macedonia", "new zealand", "costa rica",
+    "el salvador", "dominican republic", "puerto rico", "burkina faso", "sri lanka", "hong kong", "czech republic", "ivory coast",
+    "cote d'ivoire", "cape verde", "trinidad and tobago", "bosnia and herzegovina", "papua new guinea",
+    "sierra leone", "south sudan", "saint lucia", "democratic republic of the congo",
+}
+_US_STATE_NAMES = frozenset("""
+alabama alaska arizona arkansas california colorado connecticut delaware florida georgia hawaii idaho illinois
+indiana iowa kansas kentucky louisiana maine maryland massachusetts michigan minnesota mississippi missouri
+montana nebraska nevada ohio oklahoma oregon pennsylvania tennessee texas utah vermont virginia washington
+wisconsin wyoming
+""".split()) | {"new york", "new jersey", "new hampshire", "new mexico", "north carolina", "north dakota",
+                "south carolina", "south dakota", "rhode island", "west virginia", "district of columbia"}
+# Regions that end a comma-separated place ("Toronto, Ontario") but are not enough alone.
+_REGION_NAMES = frozenset({
+    "ontario", "quebec", "british columbia", "alberta", "manitoba", "saskatchewan", "nova scotia",
+    "new brunswick", "newfoundland and labrador", "prince edward island", "new south wales", "victoria",
+    "queensland", "tasmania", "western australia", "south australia", "northern territory",
+    "australian capital territory"})
+# Two letters (or three) as printed in capitals: a US state, a Canadian province, an Australian state.
+_REGION_CODES = frozenset("""
+AL AK AZ AR CA CO CT DE FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ NM NY NC ND OH OK OR PA
+RI SC SD TN TX UT VT VA WA WV WI WY DC PR ON QC BC AB MB SK NS NB NL PE NSW VIC QLD TAS ACT
+""".split())
+# Words that name a department, a team, a level or a kind of job, never a place.
+_NON_PLACE_WORDS = re.compile(
+    r"\b(?:engineering|sales|marketing|product|design|data|finance|operations?|support|legal|people|hr|"
+    r"human resources|talent|recruiting|recruitment|customer|security|platform|infrastructure|growth|"
+    r"revenue|business|development|research|science|analytics|quality|qa|it|devops|team|teams|department|"
+    r"group|division|level|senior|junior|staff|principal|head|chief|intern|graduate|entry|mid|executive|"
+    r"technology|software|hardware|general|administration|procurement|accounting|partnerships?|"
+    r"communications|brand|content|strategy|enablement|services|solutions|series)\b", re.I)
+_PLACE_PART = re.compile(r"^[^\W\d_][\w.'’\- ]{0,28}$", re.U)
+_MODE_PLUS_PLACE = re.compile(
+    r"^(?P<mode>remote|hybrid|on-?site)\s*(?:[-–—:/,]|\()\s*(?P<place>[^()]+?)\s*\)?$", re.I)
+_PLACE_PLUS_MODE = re.compile(r"^(?P<place>[^()]+?)\s*\(\s*(?P<mode>remote|hybrid|on-?site)\s*\)$", re.I)
+
+
+def _fold(text: str) -> str:
+    """Lower case without accents, so "Türkiye" and "México" are found."""
+    decomposed = unicodedata.normalize("NFKD", text)
+    return "".join(c for c in decomposed if not unicodedata.combining(c)).lower().strip(" .") if text else ""
+
+
+def _is_country_or_state(token: str) -> bool:
+    folded = _fold(token)
+    return folded in _COUNTRIES or folded in _US_STATE_NAMES or token.strip().lower() in _COUNTRIES
+
+
+def _ends_a_place(token: str) -> bool:
+    """A country, a state or province, or a two or three letter code printed in capitals."""
+    token = token.strip()
+    return (_is_country_or_state(token) or _fold(token) in _REGION_NAMES or token in _REGION_CODES)
+
+
+def _comma_place(text: str) -> bool:
+    parts = [part.strip() for part in text.split(",")]
+    if not 2 <= len(parts) <= 4 or not all(parts):
+        return False
+    if not all(_PLACE_PART.match(part) and len(part.split()) <= 4 for part in parts):
+        return False
+    if any(_NON_PLACE_WORDS.search(part) for part in parts):
+        return False
+    if parts[0].lower() in _WORK_MODES:             # "Remote, US"
+        return all(_ends_a_place(part) for part in parts[1:])
+    return _ends_a_place(parts[-1])
+
+
+def _stated_place(text: str) -> Optional[str]:
+    """The text if it is plainly a place or a work mode, else None (a location is never guessed).
+
+    Accepted: a work mode ("Remote"); a single country or US state ("Vietnam", "Texas"); a work mode
+    with a place ("Remote - US", "Remote (Canada)", "Austin, TX (Hybrid)"); and a comma-separated place
+    that ends in a country, state or province ("Austin, TX", "São Paulo, Brazil"). A department, a team,
+    a level, a job title or a bare city is refused."""
+    cleaned = _clean_place(text)
+    if cleaned is None:
+        return None
+    if cleaned.lower() in _WORK_MODES:
+        return cleaned
+    if _NON_PLACE_WORDS.search(cleaned):
+        return None
+    if "," not in cleaned and _is_country_or_state(cleaned):
+        return cleaned
+    mode = _MODE_PLUS_PLACE.match(cleaned) or _PLACE_PLUS_MODE.match(cleaned)
+    if mode:
+        inner = mode.group("place").strip()
+        if _is_country_or_state(inner) or _comma_place(inner):
+            return cleaned
+        return None
+    return cleaned if _comma_place(cleaned) else None
+
+
+def detail_location(body: str, heading_end: int) -> Optional[str]:
+    """The location a job's own page states next to its title, or None.
+
+    Two plain forms are read, both only just after the page's heading: a labelled field
+    ("Location: Austin, TX") and the line most careers pages print under the title, a place
+    followed by the kind of employment ("Vietnam · Full-time", "Remote | Contract"). A place
+    printed with a department ("Engineering · Austin · Full-time"), prose, a salary or a date is
+    not read, and two forms that disagree give nothing: a location is never guessed."""
+    chunk = _SKIPPED_BLOCKS.sub(" ", (body or "")[heading_end:heading_end + _CHARS_AFTER_HEADING * 2])
+    nodes = [re.sub(r"\s+", " ", html.unescape(t)).strip() for t in _TAG_SPLIT.split(chunk[:_CHARS_AFTER_HEADING * 2])]
+    nodes = [n for n in nodes if n][:_NODES_AFTER_HEADING]
+    found: list[str] = []
+    labels: set[int] = set()            # nodes that are a location field (its label, or the value under it)
+
+    for index, node in enumerate(nodes):
+        label = _LOCATION_LABEL.match(node) if len(node) <= 100 else None
+        if label:
+            labels.add(index)
+            value = label.group(1).strip()
+            if not value and index + 1 < len(nodes):
+                value = nodes[index + 1]
+                labels.add(index + 1)
+            for part in (v for v in value.split(";") if v.strip()):
+                place = _stated_place(part)          # the same test as a place printed under the title
+                if place and place.lower() not in (p.lower() for p in found):
+                    found.append(place)
+    labelled = "; ".join(found[:4]) or None
+
+    tokens = [part for index, node in enumerate(nodes[:6]) if index not in labels
+              for part in _SEPARATOR.split(node) if part.strip()][:8]
+    printed: Optional[str] = None
+    for k in range(1, min(4, len(tokens))):
+        if not _EMPLOYMENT.match(tokens[k]):
+            continue
+        if k == 1:
+            printed = _stated_place(tokens[0])
+        elif k == 2 and tokens[1].lower() in _WORK_MODES:
+            place = _stated_place(tokens[0])
+            printed = f"{place} ({tokens[1]})" if place and place.lower() not in _WORK_MODES else place
+        elif k == 2 and tokens[0].lower() in _WORK_MODES:
+            place = _stated_place(tokens[1])
+            printed = f"{place} ({tokens[0]})" if place and place.lower() not in _WORK_MODES else place
+        break
+
+    if labelled and printed and labelled.lower() != printed.lower() and printed.lower() not in labelled.lower():
+        return None            # two readings that disagree: say nothing
+    return labelled or printed
 
 
 # --------------------------------------------------------------------------
@@ -326,7 +524,8 @@ EXTERNAL_BOARD_HOSTS = (
     "successfactors.com", "successfactors.eu", "smartrecruiters.com", "greenhouse.io", "lever.co",
     "ashbyhq.com", "workable.com", "bamboohr.com", "breezy.hr", "recruitee.com", "applytojob.com",
     "jazz.co", "teamtailor.com", "pinpointhq.com", "rippling.com", "dayforcehcm.com", "ripplehire.com",
-    "comeet.co", "personio.com", "personio.de", "join.com", "trakstar.com", "hirebridge.com",
+    "comeet.co", "comeet.com", "recruitingbypaycor.com", "personio.com", "personio.de", "join.com",
+    "trakstar.com", "hirebridge.com",
     "applicantpro.com", "isolvedhire.com", "recruiterbox.com", "talentreef.com", "careerplug.com",
     "hrmdirect.com", "peopleadmin.com", "governmentjobs.com", "csod.com", "avature.net", "phenompeople.com",
     "eightfold.ai", "cats.ninja", "catsone.com", "jobs.ashbyhq.com",
@@ -344,7 +543,7 @@ _VENDOR_PAGES = {"pricing", "product", "products", "solutions", "customers", "cu
                  "apply"}
 # A path segment that holds customers' boards rather than naming one.
 _CONTAINER_SEGMENTS = {"careers", "career", "jobs", "job", "companies", "company", "en", "us", "en-us"}
-_TENANT_QUERY = ("for", "clientkey", "company", "companyid", "c", "ccid", "org", "tenant")
+_TENANT_QUERY = ("for", "clientkey", "clientid", "company", "companyid", "c", "ccid", "org", "tenant")
 
 
 def board_scope(url: str) -> Optional[str]:
@@ -423,17 +622,67 @@ def jsonld_jobs(body: str) -> list[dict]:
     return found
 
 
+@dataclass(frozen=True)
+class PageJob:
+    """A job a page shows. ``anchor`` is its own link when the page links one that identifies one job;
+    ``structured`` is the page's JSON-LD record of it."""
+    title: str
+    anchor: Optional[Anchor] = None
+    structured: Optional[dict] = None
+
+
+def page_jobs(base_url: str, body: str) -> list[PageJob]:
+    """Every job a page shows, each with its own link when the page gives one.
+
+    A title is also read from structured data, an open-positions section, and links, headings and
+    list items whose text reads as a job's name. The richest record of a job is kept: structured
+    data, then a link that identifies one job, then a bare title. Two jobs with one title and two
+    different job links stay two."""
+    found: list[PageJob] = []
+
+    def add(job: PageJob) -> None:
+        key = normalize_label(job.title)
+        same = [i for i, old in enumerate(found) if normalize_label(old.title) == key]
+        if job.anchor is not None:
+            for i in same:
+                old = found[i]
+                if old.anchor is None:             # a title shown bare, now with its own link
+                    found[i] = PageJob(old.title, job.anchor, old.structured or job.structured)
+                    return
+                if old.anchor.key == job.anchor.key:
+                    return
+            found.append(job)                      # a different link: another job with the same title
+            return
+        if same:                                   # a bare repeat adds nothing but structured data
+            old = found[same[0]]
+            if job.structured is not None and old.structured is None:
+                found[same[0]] = PageJob(old.title, old.anchor, job.structured)
+            return
+        found.append(job)
+
+    for item in jsonld_jobs(body):
+        if item.get("title"):
+            add(PageJob(str(item["title"]), structured=item))
+    entries, _ = section_entries(base_url, body)
+    cleaned = _DROP.sub(" ", body or "")
+    for entry in entries:
+        add(PageJob(entry.title, entry.anchor if entry.anchor is not None and is_job_link(entry.anchor) else None))
+    for anchor in anchors(base_url, cleaned):
+        title = title_from(anchor)
+        if looks_like_job_title(title):
+            add(PageJob(title, anchor if is_job_link(anchor) else None))
+    for match in _HEADING.finditer(cleaned):
+        title = _heading_text(match.group(2))
+        if looks_like_job_title(title):
+            add(PageJob(title))
+    for match in _LIST_ITEM.finditer(cleaned):
+        title = _plain(match.group(1))
+        if looks_like_job_title(title):
+            add(PageJob(title))
+    return found
+
+
 def page_titles(base_url: str, body: str) -> list[str]:
     """Every job title a page shows: structured data, an open-positions section,
     and links, headings and list items whose text reads as a job's name."""
-    titles: list[str] = []
-    for item in jsonld_jobs(body):
-        if item.get("title"):
-            titles.append(str(item["title"]))
-    entries, _ = section_entries(base_url, body)
-    titles += [e.title for e in entries]
-    cleaned = _DROP.sub(" ", body or "")
-    titles += [t for t in (title_from(a) for a in anchors(base_url, cleaned)) if looks_like_job_title(t)]
-    titles += [t for t in (_heading_text(m.group(2)) for m in _HEADING.finditer(cleaned)) if looks_like_job_title(t)]
-    titles += [t for t in (_plain(m.group(1)) for m in _LIST_ITEM.finditer(cleaned)) if looks_like_job_title(t)]
-    return list(dict.fromkeys(titles))
+    return list(dict.fromkeys(job.title for job in page_jobs(base_url, body)))

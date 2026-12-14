@@ -107,6 +107,21 @@ describe("OpenRolesTable", () => {
     expect(out).toContain("Engineer 65");
   });
 
+  it("links a role research reported once the careers page gave its own address, and keeps its place", () => {
+    const confirmed = [
+      posting({ title: "Backend Engineer", location: "Vietnam", external_id: "link:77", url: "https://careers.acme.com/jobs/1234-backend-engineer",
+        raw: { _csg_validation: { discovered_via: "research_stage", listing_url: "https://careers.acme.com/jobs" } } as Posting["raw"] }),
+      posting({ title: "Support Specialist", location: null, external_id: "entry:5", url: "https://careers.acme.com/jobs",
+        raw: { _csg_validation: { discovered_via: "research_stage" } } as Posting["raw"] }),
+    ];
+    const out = renderToStaticMarkup(<OpenRolesTable postings={confirmed} companyName="Acme" />);
+    expect(postingUrlKind(confirmed[0] as PostingLike)).toBe("job");
+    expect(postingUrlKind(confirmed[1] as PostingLike)).toBe("listing");
+    expect(out).toContain('href="https://careers.acme.com/jobs/1234-backend-engineer" target="_blank" rel="noreferrer" class="job-title-link"');
+    expect(out).toContain("Vietnam");
+    expect(out.match(/Listing page/g)).toHaveLength(1);                 // only the entry with no address of its own
+  });
+
   it("keeps two openings that share a title and an address as two rows", () => {
     const twins = [posting({ external_id: "link:a" }), posting({ external_id: "link:b" })];
     expect(renderToStaticMarkup(<OpenRolesTable postings={twins} companyName="X" />).match(/<tr>/g)).toHaveLength(3);

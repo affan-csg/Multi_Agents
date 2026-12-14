@@ -253,6 +253,12 @@ describe("a board seen but not confirmed", () => {
     expect(atsCandidate(both)?.label).toBe("Workday (unconfirmed)");
   });
 
+  it.each(["Comeet", "Paycor Recruiting"])("names %s as an unsupported vendor, not as the company's ATS", (vendor) => {
+    const hinted = { ats_provider: null, research_outcomes: { _ats_detection: { ats_vendor_hint: { vendor, host: "x.example", page: "p" } } } };
+    expect(atsCandidate(hinted)?.label).toBe(`${vendor} (not supported)`);
+    expect(atsCandidate({ ...hinted, ats_provider: "lever" })).toBeNull();
+  });
+
   it("is not shown when an ATS is recorded or nothing was seen", () => {
     expect(atsCandidate({ ...seen("cited_empty"), ats_provider: "greenhouse" })).toBeNull();
     expect(atsCandidate({ ats_provider: null, research_outcomes: { _ats_detection: { version: 1, attempts: [] } } })).toBeNull();

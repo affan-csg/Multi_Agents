@@ -100,6 +100,25 @@ def recording(log: Optional[Log] = None) -> Iterator[Log]:
         _LOG.reset(token)
 
 
+def read_pages(stored_outcomes: Any = None) -> list[str]:
+    """Addresses of careers pages detection read and got a page back from, this run's log first and
+    then the record an earlier run stored. Repeats of a page already read are left out. Only an
+    address: whether it is the company's own is for the reader to check before it reads it."""
+    pages: list[Any] = []
+    log = _LOG.get()
+    if log is not None:
+        pages.extend(log.pages)
+    record = stored_outcomes.get(KEY) if isinstance(stored_outcomes, dict) else None
+    if isinstance(record, dict) and isinstance(record.get("pages"), list):
+        pages.extend(record["pages"])
+    found: list[str] = []
+    for page in pages:
+        url = page.get("url") if isinstance(page, dict) else None
+        if isinstance(url, str) and page.get("status") == 200 and not page.get("same_as") and url not in found:
+            found.append(url)
+    return found
+
+
 def note_attempt(**entry: Any) -> None:
     log = _LOG.get()
     if log is None:
@@ -297,6 +316,7 @@ UNSUPPORTED_VENDORS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
         ("Eightfold", r"(?:^|\.)eightfold\.ai$"),
         ("Avature", r"(?:^|\.)avature\.net$"),
         ("Comeet", r"(?:^|\.)comeet\.(?:co|com)$"),
+        ("Paycor Recruiting", r"(?:^|\.)recruitingbypaycor\.com$"),
         ("Personio", r"^jobs\.personio\.(?:de|com)$"),
         ("Zoho Recruit", r"(?:^|\.)zohorecruit\.com$"),
     ))

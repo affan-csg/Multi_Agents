@@ -115,6 +115,8 @@ export interface RunResult {
   qualify?: { qualified: number; skipped: number; errors: number; error_details: Record<string, string> } | { error: string } | null;
   contacts?: { found: number; skipped: number; errors: number; contacts_saved: number; error_details: Record<string, string> } | { error: string } | null;
   auto_qualify_top_n?: number;
+  /** "A" / "AB" when the run selected by tier; null or absent for a count. */
+  auto_qualify_tiers?: "A" | "AB" | null;
   auto_qualify_skipped_tier?: number;
   /** Tier A/B companies left out of auto-qualification (a missing stored record), with the reasons. */
   held_for_review?: Record<string, HandoffReason[]>;
@@ -178,7 +180,10 @@ export interface DiscoverRequest {
   limit?: number;
   use_cache?: boolean;
   label?: string | null;
+  /** How many Tier A/B companies advance. Never sent together with `auto_qualify_tiers`. */
   auto_qualify_top?: number | null;
+  /** Every Tier A ("A") or every Tier A and B ("AB") company advances, with no count. */
+  auto_qualify_tiers?: "A" | "AB" | null;
 }
 
 export interface JobSnapshot {

@@ -235,7 +235,7 @@ function App() {
     setRunError(null);
     try {
       const { job_id } = await researchApi.startDiscover(req);
-      console.info("research:startup:new-discover", { jobId: job_id, region: req.region, limit: req.limit, autoQualifyTop: req.auto_qualify_top });
+      console.info("research:startup:new-discover", { jobId: job_id, region: req.region, limit: req.limit, autoQualifyTop: req.auto_qualify_top, autoQualifyTiers: req.auto_qualify_tiers });
       setActiveJob({
         job_id,
         kind: "discover",

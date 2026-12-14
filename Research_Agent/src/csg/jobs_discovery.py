@@ -55,6 +55,7 @@ from __future__ import annotations
 import hashlib
 import re
 from dataclasses import dataclass, field
+from itertools import combinations
 from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Optional
 from urllib.parse import urlparse
@@ -65,12 +66,12 @@ from .ats._common import Listing, parse_dt, parse_listed_date, strip_html
 from .http import Fetcher, observed_fetches
 from .job_links import (
     Anchor, SectionEntry, anchors, board_scope, has_apply_control, is_external_board_host, is_job_link, is_listing_link, jsonld_jobs,
-    page_titles, read_detail_page, section_entries, title_from,
+    PageJob, page_jobs, read_detail_page, section_entries, title_from,
 )
 from .models import Company, JobPosting
 from .posting_validation import (
     GUESSED_BOARD, LINKED_BOARD, NAMED_BOARD, identity_key, is_current_validated_posting,
-    merge_listing_entries,
+    merge_listing_entries, same_opening,
 )
 from .usage_tracker import classify_error
 
@@ -78,6 +79,7 @@ MAX_DETAIL_PAGES = 60      # job pages read per company to confirm openings
 MAX_LISTING_PAGES = 3      # "open roles" pages followed from a careers page
 MAX_EXTERNAL_BOARDS = 3    # hosted job boards a careers page links, read per company
 MAX_CLAIM_PAGES = 3        # pages read to confirm what research reported
+MAX_DETECTED_PAGES = 3     # careers pages ATS detection already read, tried again for their jobs
 MAX_OWNED_BOARDS = 2       # careers addresses a search named, read per company
 _BOARD_CHECK_PAGES = 2     # job pages scanned for an ATS board link
 # Whether a job is still offered must come from a reading at most this old.
@@ -243,6 +245,40 @@ def _country_name(value: Any) -> Optional[str]:
     return _COUNTRY_CODES.get(text.upper(), text) or None
 
 
+def _place_text(node: Any) -> Optional[str]:
+    """One schema.org place as text: locality, region and country as the page states them."""
+    if isinstance(node, str):
+        return node.strip() or None
+    if not isinstance(node, dict):
+        return None
+    address = node.get("address")
+    if isinstance(address, str):
+        return address.strip() or None
+    if isinstance(address, dict):
+        # The country is part of where the job is: regional hiring is read from it.
+        return ", ".join(str(v) for v in (address.get("addressLocality"), address.get("addressRegion"),
+                                          _country_name(address.get("addressCountry"))) if v) or None
+    return None
+
+
+def _jsonld_location(item: dict) -> Optional[str]:
+    """Where a structured job says it is, never more than it says.
+
+    Every place it lists is kept (a job offered in two cities is not located in the first). A job
+    declared remote (``TELECOMMUTE``) is located by the countries it names for applicants, or is
+    plainly "Remote": the address a remote job lists is the employer's, not where the work is done."""
+    remote = str(item.get("jobLocationType") or "").upper() == "TELECOMMUTE"
+    if remote:
+        required = item.get("applicantLocationRequirements")
+        required = required if isinstance(required, list) else [required] if required else []
+        countries = [c for c in (_country_name(r.get("name") if isinstance(r, dict) else r) for r in required) if c]
+        return f"Remote - {', '.join(dict.fromkeys(countries))}" if countries else "Remote"
+    places = item.get("jobLocation")
+    places = places if isinstance(places, list) else [places] if places else []
+    found = list(dict.fromkeys(p for p in (_place_text(node) for node in places) if p))
+    return "; ".join(found[:6]) or None
+
+
 def _jsonld_to_posting(company: Company, item: dict, url: str,
                        aliases: tuple[str, ...] = ()) -> Optional[JobPosting]:
     title = item.get("title")
@@ -251,15 +287,7 @@ def _jsonld_to_posting(company: Company, item: dict, url: str,
     organization_name = _organization_name(item)
     if organization_name and not _company_name_matches(organization_name, company, aliases):
         return None
-    loc = None
-    jl = item.get("jobLocation")
-    first = jl[0] if isinstance(jl, list) and jl else jl
-    if isinstance(first, dict):
-        addr = first.get("address")
-        if isinstance(addr, dict):
-            # The country is part of where the job is: regional hiring is read from it.
-            loc = ", ".join(str(v) for v in (addr.get("addressLocality"), addr.get("addressRegion"),
-                                             _country_name(addr.get("addressCountry"))) if v)
+    loc = _jsonld_location(item)
 
     external_id = item.get("identifier")
     if isinstance(external_id, dict):
@@ -407,6 +435,7 @@ async def _confirm_link(
         if page.state == "open":
             posting = _link_to_posting(company.domain, anchor, listed or page.title)
             posting.description = page.description
+            posting.location = page.location
             _mark_validation(posting, ownership="verified", current="verified", source_url=final_url,
                              reason="job page read: matching heading and an application control",
                              active_source="live_careers_listing", evidence={"discovered_via": VIA_CAREERS})
@@ -444,6 +473,18 @@ async def _scrape_careers_page_jobs(
     urls = [careers_url] if careers_url else []
     urls += list(extra_pages) + known
     urls += [f"https://{d}{p}" for d in (company.domain, *aliases) for p in ats.CAREERS_PATHS[:4]]
+    # Careers sites hosted off the apex (careers.acme.com) and the careers pages ATS detection already
+    # read. Tried last, so a company whose usual pages answer is read exactly as before; every address
+    # is still checked as the company's own before anything on it is used (`_read_listing`).
+    owned_domains = (company.domain, *aliases)
+    detected = [u for u in ats.diagnostics.read_pages(company.research_outcomes)
+                if owner.owns(u) and u not in urls][:MAX_DETECTED_PAGES]
+    guessed = [f"https://{sub}.{d}" for d in owned_domains for sub in ats.CAREERS_SUBDOMAINS
+               if not d.startswith(f"{sub}.")]
+    urls += detected + guessed
+    # A guessed host that does not answer says nothing: no such host and a refusal look alike, so it is
+    # never counted as a source that could not be read. A page detection saw answer is.
+    guesses = {u for u in guessed if u not in detected}
     result = _Scrape()
     links: dict[str, Anchor] = {}
     section: dict[str, SectionEntry] = {}
@@ -472,7 +513,7 @@ async def _scrape_careers_page_jobs(
     for url in dict.fromkeys(urls):
         try:
             read = await _read_listing(fetcher, company, url, owner)
-            if _inaccessible(read.status) and url not in result.inaccessible:
+            if _inaccessible(read.status) and url not in result.inaccessible and url not in guesses:
                 result.inaccessible.append(url)
             if not read.fetched:
                 continue
@@ -838,6 +879,73 @@ def _stored_search(company: Company) -> Optional[dict[str, Any]]:
     return stage
 
 
+def _own_job_link(job: PageJob, page_url: str, owner: _Owner) -> Optional[Anchor]:
+    """The opening's own address, when the page gave one: a link that identifies one job (or the structured
+    record's own address, held to the same test), on a host the company owns, and not the listing page itself."""
+    page = page_url.partition("#")[0].rstrip("/")
+    candidate = job.anchor
+    if candidate is None and job.structured is not None and isinstance(job.structured.get("url"), str):
+        base, _, fragment = job.structured["url"].strip().partition("#")
+        # No link text: the job's own title would make a department or location page ("/careers/engineering")
+        # read as a job, so only the shape of the address decides.
+        candidate = Anchor(base, (), fragment)
+        if not is_job_link(candidate):          # a careers, department or listing address names no one job
+            return None
+    if candidate is None or urlparse(candidate.url).scheme not in ("http", "https"):
+        return None
+    if candidate.url.rstrip("/") == page or not owner.owns(candidate.url):
+        return None
+    return candidate
+
+
+def _shared_addresses(company: Company, shown: list[tuple[str, str, PageJob]], owner: _Owner) -> set[tuple[str, str]]:
+    """Addresses (by the rule that makes two postings one opening) that the pages give to different jobs:
+    none of them names a job, so no posting takes one. One job shown twice under wordings that name the
+    same opening ("Backend Engineer", "Backend Engineer (Remote)") keeps its address."""
+    titles: dict[tuple[str, str], list[str]] = {}
+    for title, page_url, job in shown:
+        link = _own_job_link(job, page_url, owner)
+        if link is not None:
+            titles.setdefault(identity_key(_link_to_posting(company.domain, link, title)), []).append(title)
+    return {key for key, names in titles.items()
+            if any(not same_opening(a, b) for a, b in combinations(names, 2))}
+
+
+def _confirmed_claim_posting(
+    company: Company, claim: research_jobs.Claim, title: str, page_url: str, job: PageJob, owner: _Owner,
+    shared: frozenset[tuple[str, str]] | set[tuple[str, str]] = frozenset(),
+) -> JobPosting:
+    """A role research reported that the company's own page shows. It keeps the opening's own address
+    when the page links one; otherwise it is the listing entry it always was, found on that page."""
+    posting = None
+    if job.structured is not None:
+        posting = _jsonld_to_posting(company, job.structured, page_url, owner.aliases)
+        if posting is None:                      # another employer's record: it lends no address
+            job = PageJob(job.title, job.anchor)
+    link = _own_job_link(job, page_url, owner)
+    if link is not None and identity_key(_link_to_posting(company.domain, link, title)) in shared:
+        link = None                              # one address for several jobs: it names none of them
+    if posting is None:
+        posting = JobPosting(domain=company.domain, ats_provider=None, source="careers_page",
+                             external_id="", title=title, url=page_url, description="")
+    if link is not None:
+        posting.url = link.key
+        posting.external_id = _link_to_posting(company.domain, link, title).external_id
+    else:
+        posting.url = page_url
+        posting.external_id = _entry_posting(company.domain, claim.title, page_url).external_id
+    posting.title = title
+    _mark_validation(
+        posting, ownership="verified", current="verified", source_url=page_url,
+        reason=("research reported this role; the company's own page shows it, with its own link, read now"
+                if link is not None else "research reported this role; the company's own page shows it, read now"),
+        active_source="live_careers_listing",
+        evidence={**_reading(None), "discovered_via": VIA_RESEARCH, "research_source_url": claim.source_url,
+                  "research_confidence": claim.confidence,
+                  **({"listing_url": page_url} if link is not None else {})})
+    return posting
+
+
 async def _claims_stage(run: _Run, fetcher: Fetcher, owner: _Owner) -> None:
     """Check what research reported against pages of the employer's own, read now."""
     company = run.company
@@ -858,31 +966,32 @@ async def _claims_stage(run: _Run, fetcher: Fetcher, owner: _Owner) -> None:
         if status == 200 and body and owner.owns(final):
             pages[final] = body
             run.pages[final] = body
-    shown: list[tuple[str, str]] = []
-    seen_titles: set[str] = set()
+    shown: list[tuple[str, str, PageJob]] = []
     for page_url, body in pages.items():
-        for title in page_titles(page_url, body):
-            # One title on two pages is one job.
-            if research_jobs.title_key(title) not in seen_titles:
-                seen_titles.add(research_jobs.title_key(title))
-                shown.append((title, page_url))
+        for job in page_jobs(page_url, body):
+            key = research_jobs.title_key(job.title)
+            same = [i for i, (title, _, _) in enumerate(shown) if research_jobs.title_key(title) == key]
+            if job.anchor is None:
+                if not same:                    # one title on two pages is one job
+                    shown.append((job.title, page_url, job))
+                continue
+            if any(shown[i][2].anchor is not None and shown[i][2].anchor.key == job.anchor.key for i in same):
+                continue
+            bare = next((i for i in same if shown[i][2].anchor is None), None)
+            if bare is not None:                # the same title, seen again with its own link: keep the link
+                shown[bare] = (shown[bare][0], page_url, PageJob(job.title, job.anchor, shown[bare][2].structured))
+            else:
+                shown.append((job.title, page_url, job))
+    shared = _shared_addresses(company, shown, owner)
     confirmed = 0
     for claim in pending:
         # A title the page shows once confirms one claim: two claims never share one listing.
-        hit = next(((t, u) for t, u in shown if research_jobs.same_title(claim.title, t)), None)
+        matches = [entry for entry in shown if research_jobs.same_title(claim.title, entry[0])]
+        hit = next((m for m in matches if m[2].anchor is not None), matches[0] if matches else None)
         if hit is not None:
             shown.remove(hit)
-            title, page_url = hit
-            posting = JobPosting(
-                domain=company.domain, ats_provider=None, source="careers_page",
-                external_id=_entry_posting(company.domain, claim.title, page_url).external_id, title=title,
-                url=page_url, description="")
-            _mark_validation(
-                posting, ownership="verified", current="verified", source_url=page_url,
-                reason="research reported this role; the company's own page shows it, read now",
-                active_source="live_careers_listing",
-                evidence={**_reading(None), "discovered_via": VIA_RESEARCH, "research_source_url": claim.source_url,
-                          "research_confidence": claim.confidence})
+            title, page_url, job = hit
+            posting = _confirmed_claim_posting(company, claim, title, page_url, job, owner, shared)
             run.research.append(posting)
             confirmed += 1
             continue

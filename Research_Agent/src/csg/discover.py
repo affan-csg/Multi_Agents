@@ -401,6 +401,7 @@ class DiscoveryStats:
     qualify: Optional[dict[str, Any]] = None
     contacts: Optional[dict[str, Any]] = None
     auto_qualify_top_n: int = 0
+    auto_qualify_tiers: Optional[str] = None     # "A" / "AB" when the run selected by tier, None for a count
     auto_qualify_skipped_tier: int = 0
     # Tier A/B companies not auto-qualified, with the reasons.
     held_for_review: dict = field(default_factory=dict)
@@ -535,6 +536,7 @@ class DiscoveryStats:
             "qualify": self.qualify,
             "contacts": self.contacts,
             "auto_qualify_top_n": self.auto_qualify_top_n,
+            "auto_qualify_tiers": self.auto_qualify_tiers,
             "auto_qualify_skipped_tier": self.auto_qualify_skipped_tier,
             "held_for_review": self.held_for_review,
             "advanced_with_notes": self.advanced_with_notes,
@@ -1204,6 +1206,7 @@ async def run_discovery(
     use_cache: bool = True,
     on_progress: Optional[ProgressFn] = None,
     auto_qualify_top: Optional[int] = None,
+    auto_qualify_tiers: Optional[str] = None,
     auto_pipeline: bool = True,
     checkpoint_load: Optional[Callable[[str], Optional[dict[str, Any]]]] = None,
     checkpoint_save: Optional[Callable[[str, str, dict[str, Any]], bool]] = None,
@@ -1227,11 +1230,19 @@ async def run_discovery(
     `auto_qualify_top`, when given, OVERRIDES auto_pipeline's cap with an
     explicit N instead of the configured default -- this is what the CLI's
     `--auto-qualify-top` flag drives, after its own cost confirmation (see
-    cli.py). Passing `auto_pipeline=False` with `auto_qualify_top=None` skips
+    cli.py). `auto_qualify_tiers` ("A" or "AB") is the other way to choose: every Tier A (or Tier A and B)
+    company the run scores is selected, with no count. It excludes `auto_qualify_top`: a run is asked for a
+    count or a tier, never both (`DiscoveryError`). Passing `auto_pipeline=False` with `auto_qualify_top=None` skips
     qualify/contacts/hand-off entirely (the CLI's default -- a person must
     explicitly opt in there, since it spends real quota with no automatic
     cap-based safety rail beyond what --auto-qualify-top itself asks for).
     """
+    if auto_qualify_tiers is not None:
+        # Before anything is spent: a count and a tier are two ways to choose, never both.
+        if auto_qualify_tiers not in handoff.TIER_MODES:
+            raise DiscoveryError(f"auto_qualify_tiers must be one of {sorted(handoff.TIER_MODES)}, not {auto_qualify_tiers!r}")
+        if auto_qualify_top is not None:
+            raise DiscoveryError("choose either a Top N count or a tier selection (auto_qualify_tiers), not both")
     region = cfg.resolve_region(region)
     rid = run_id or datetime.now().strftime("disc-%Y%m%d-%H%M%S")
     stats = DiscoveryStats(region=region, run_id=rid)
@@ -1498,10 +1509,12 @@ async def run_discovery(
         # as zero, not treated the same as "not provided" (None) -- only
         # None falls through to auto_pipeline's configured default cap.
         top_n = auto_qualify_top if auto_qualify_top is not None else (cfg.auto_qualify_top_n if auto_pipeline else 0)
-        if top_n:
+        stats.auto_qualify_tiers = auto_qualify_tiers
+        if top_n or auto_qualify_tiers:
             await _call_with_compatible_kwargs(
                 _auto_qualify_and_contact,
                 conn, rid, top_n, stats, on_progress,
+                **({"tiers": auto_qualify_tiers} if auto_qualify_tiers else {}),
                 checkpoint_load=checkpoint_load,
                 checkpoint_save=checkpoint_save,
                 ensure_owned=ensure_owned,
@@ -1657,6 +1670,7 @@ async def _auto_qualify_and_contact(
     on_progress: Optional[ProgressFn], ensure_owned: Optional[Callable[[], None]] = None,
     checkpoint_load: Optional[Callable[[str], Optional[dict[str, Any]]]] = None,
     checkpoint_save: Optional[Callable[[str, str, dict[str, Any]], bool]] = None,
+    tiers: Optional[str] = None,
 ) -> None:
     """Qualify + find contacts for the top `top_n` Tier A/B scored companies
     -- see run_discovery's docstring.
@@ -1698,7 +1712,7 @@ async def _auto_qualify_and_contact(
         stats.auto_qualify_top_n = 0
         stats.auto_qualify_skipped_tier = 0
         return
-    selection = handoff.select_run(conn, run_id, top_n, recorded=recorded)
+    selection = handoff.select_run(conn, run_id, top_n, recorded=recorded, tiers=tiers)
     # Record it once, before anything is spent on it, and use what is recorded:
     # if another writer got there first, theirs stands (see handoff.record_or_adopt).
     # A selection that cannot be recorded is never handed to Outreach.

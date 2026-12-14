@@ -1,0 +1,56 @@
+import { TOP_N_MODES, selectionLabel, type TopNMode } from "./topNSelection";
+
+interface Props {
+  mode: TopNMode;
+  topN: string;
+  onMode: (mode: TopNMode) => void;
+  onTopN: (value: string) => void;
+  disabled: boolean;
+}
+
+/** The three ways to choose who advances, as one choice: a custom number, every Tier A, or every Tier A and B. */
+export function TopNSelector({ mode, topN, onMode, onTopN, disabled }: Props) {
+  return (
+    <div className="field-group">
+      <label id="top-n-label">Top N to qualify + find contacts</label>
+      <div className="region-grid region-grid--three" role="radiogroup" aria-labelledby="top-n-label">
+        {TOP_N_MODES.map((m) => (
+          <button
+            key={m.mode}
+            type="button"
+            role="radio"
+            aria-checked={m.mode === mode}
+            className={`region-card${m.mode === mode ? " region-card--active" : ""}`}
+            onClick={() => onMode(m.mode)}
+            disabled={disabled}
+          >
+            <span className="region-card-radio" aria-hidden="true" />
+            <span className="region-card-label">{m.label}</span>
+            <span className="region-card-hubs">{m.sub}</span>
+          </button>
+        ))}
+      </div>
+      {mode === "custom" && (
+        <input
+          id="top-n"
+          aria-label="Top N"
+          style={{ marginTop: 10 }}
+          value={topN}
+          onChange={(e) => onTopN(e.target.value)}
+          type="number"
+          min={0}
+          placeholder="25"
+          disabled={disabled}
+        />
+      )}
+      <p className="hint top-n-selected" style={{ marginTop: 8 }}>
+        <strong>Selected: {selectionLabel(mode, topN)}</strong>
+      </p>
+      <p className="hint" style={{ marginTop: 8 }}>
+        {mode === "custom"
+          ? "Every Tier A/B company is automatically qualified with AI and looked up on Hunter.io after scoring — this just caps how many (highest score first). Set to 0 to skip qualify/contacts entirely for this run. Hunter.io's free tier is 25 searches/month."
+          : "No cap: every company of the chosen tier is qualified with AI and looked up on Hunter.io, however many there are, so a large run can use a lot of Hunter.io quota (free tier: 25 searches/month). It uses the tier each company is scored into — nothing about scoring changes."}
+      </p>
+    </div>
+  );
+}

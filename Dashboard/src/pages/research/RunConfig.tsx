@@ -2,6 +2,10 @@ import { Fragment, useEffect, useState } from "react";
 import type { DiscoverRequest, JobSnapshot, RegionOptions } from "../../agents/research";
 import { Icon } from "../../components/ui";
 import type { IconName } from "../../components/ui";
+import { TopNSelector } from "./TopNSelector";
+import {
+  selectionCount, selectionFootnote, selectionQualifies, selectionRequest, selectionSentence, type TopNMode,
+} from "./topNSelection";
 
 const STEPS: { label: string; sub: string; icon: IconName; tone: "mint" | "blue" | "accent" | "violet" }[] = [
   { label: "Discover", sub: "Find companies in region", icon: "search", tone: "mint" },
@@ -32,6 +36,7 @@ export function RunConfig({ regions, activeJob, error, onDiscover, onCancel, onR
   const [region, setRegion] = useState<string | null>(null);
   const [limit, setLimit] = useState("100");
   const [topN, setTopN] = useState("25");
+  const [topNMode, setTopNMode] = useState<TopNMode>("custom");
 
   useEffect(() => {
     if (resetKey === undefined || resetKey === 0) return;
@@ -39,6 +44,7 @@ export function RunConfig({ regions, activeJob, error, onDiscover, onCancel, onR
     setRegion(null);
     setLimit("100");
     setTopN("25");
+    setTopNMode("custom");
   }, [resetKey]);
 
   const running = activeJob?.status === "running" || activeJob?.status === "pending";
@@ -76,7 +82,6 @@ export function RunConfig({ regions, activeJob, error, onDiscover, onCancel, onR
                 ? (activeJob.done >= 1 ? 6 : 5)
                 : 0;
   const target = Number(limit) || 0;
-  const topNTarget = Number(topN) || 0;
   const estimatedCalls = target * 7;
 
   function start() {
@@ -88,8 +93,9 @@ export function RunConfig({ regions, activeJob, error, onDiscover, onCancel, onR
       // undefined, so the backend's auto_pipeline default applies) --
       // an explicit 0 means "skip qualify/contacts entirely" and must be
       // sent as a real 0, not collapsed into undefined the same way, or the
-      // backend can't tell "not provided" from "explicitly zero".
-      auto_qualify_top: topN.trim() === "" ? undefined : topNTarget,
+      // backend can't tell "not provided" from "explicitly zero". A tier mode sends
+      // only the tier, never a count beside it (see topNSelection.selectionRequest).
+      ...selectionRequest(topNMode, topN),
     });
   }
 
@@ -219,24 +225,13 @@ export function RunConfig({ regions, activeJob, error, onDiscover, onCancel, onR
                 keeps searching until this many new companies are found, or no more can be found.
               </p>
             </div>
-            <div className="field-group">
-              <label htmlFor="top-n">Top N to qualify + find contacts</label>
-              <input
-                id="top-n"
-                value={topN}
-                onChange={(e) => setTopN(e.target.value)}
-                type="number"
-                min={0}
-                placeholder="25"
-                disabled={running}
-              />
-              <p className="hint" style={{ marginTop: 8 }}>
-                Every Tier A/B company is automatically qualified with AI and looked up on
-                Hunter.io after scoring — this just caps how many (highest score first). Set to 0
-                to skip qualify/contacts entirely for this run. Hunter.io's free tier is 25
-                searches/month.
-              </p>
-            </div>
+            <TopNSelector
+              mode={topNMode}
+              topN={topN}
+              onMode={setTopNMode}
+              onTopN={setTopN}
+              disabled={running}
+            />
           </div>
 
           {regions && (
@@ -351,8 +346,8 @@ export function RunConfig({ regions, activeJob, error, onDiscover, onCancel, onR
                   : activeJob?.current_domain
                     ? `${activeJob.current_domain} — ${activeJob.done ?? 0} of ${activeJob.total ?? 0}.`
                     : `Processing ${activeJob?.done ?? 0} of ${activeJob?.total ?? 0}.`
-                : topNTarget > 0
-                  ? `The agent will search the region, research and rank each company, then qualify and find contacts for the top ${topNTarget} on its own.`
+                : selectionQualifies(topNMode, topN)
+                  ? `The agent will search the region, research and rank each company, ${selectionSentence(topNMode, topN)} on its own.`
                   : "The agent will search the region, research each company, and rank them against the built-in ICP."}
             </p>
           </div>
@@ -376,9 +371,7 @@ export function RunConfig({ regions, activeJob, error, onDiscover, onCancel, onR
 
           <p className="summary-footnote">
             <Icon name="info" size={13} />
-            {topNTarget > 0
-              ? `Qualify + Hunter.io contacts run automatically for the top ${topNTarget} Tier A/B companies (free tier: 25 Hunter.io searches/month). Set "Top N" to 0 to skip.`
-              : "Qualify and Hunter.io contacts are skipped this run (Top N is 0) — you can still run them later from a company's page."}
+            {selectionFootnote(topNMode, topN)}
           </p>
         </div>
       </div>
@@ -423,7 +416,7 @@ export function RunConfig({ regions, activeJob, error, onDiscover, onCancel, onR
             <div>
               <div className="preview-card-head">
                 <span className="preview-card-label">Qualified + contacted</span>
-                <span className="preview-card-count">{topNTarget || 0}</span>
+                <span className="preview-card-count">{selectionCount(topNMode, topN)}</span>
               </div>
               <div className="preview-card-sub">Top Tier A/B prospects, AI pain summary + Hunter.io contact.</div>
             </div>

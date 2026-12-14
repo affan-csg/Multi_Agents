@@ -18,7 +18,7 @@ import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from fastapi.encoders import jsonable_encoder
 from fastapi import FastAPI, Header, HTTPException, Response, WebSocket, WebSocketDisconnect
@@ -294,6 +294,15 @@ class DiscoverRequest(BaseModel):
     use_cache: bool = True
     label: Optional[str] = None
     auto_qualify_top: Optional[int] = None
+    # The other way to choose who advances: every Tier A ("A") or every Tier A and B ("AB") company the run
+    # scores, with no count. A run is asked for a count or a tier, never both.
+    auto_qualify_tiers: Optional[Literal["A", "AB"]] = None
+
+    @model_validator(mode="after")
+    def _one_way_to_choose(self) -> "DiscoverRequest":
+        if self.auto_qualify_tiers is not None and self.auto_qualify_top is not None:
+            raise ValueError("choose either auto_qualify_top (a count) or auto_qualify_tiers, not both")
+        return self
 
 
 class QualifyRequest(BaseModel):
@@ -399,6 +408,7 @@ def _run_discover_job(job: Job, req: DiscoverRequest) -> None:
                 cfg, region=req.region, limit=req.limit, conn=conn, run_id=job.run_id,
                 label=req.label, use_cache=req.use_cache, on_progress=progress,
                 auto_qualify_top=req.auto_qualify_top,
+                **({"auto_qualify_tiers": req.auto_qualify_tiers} if req.auto_qualify_tiers else {}),
                 checkpoint_load=load_checkpoint, checkpoint_save=save_checkpoint,
                 ensure_owned=lambda: _ensure_durable_job_owned(job, worker_id, conn),
             ))

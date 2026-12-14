@@ -103,15 +103,58 @@ def _band(bands: list[list[float]], value: float) -> float:
     return 0.0
 
 
-def _location_class(loc: Optional[str]) -> str:
-    """'us' | 'foreign' | 'unknown' -- deliberately conservative."""
-    if not loc:
-        return "unknown"
-    low = loc.lower()
-    if any(m in low for m in FOREIGN_MARKERS):
-        return "foreign"
-    if any(m in low for m in US_MARKERS):
+# One listing can name several places ("Austin, TX; Toronto, Canada", "Canada or US"). Each is read on its
+# own, so a place in one country is never read through the words of another.
+_PLACE_SEPARATORS = re.compile(r"\s*(?:;|\||/|\+|&)\s*|\s+or\s+", re.I)
+_US_ALONE = frozenset({"US", "USA", "U.S.", "U.S.A."})
+
+# Names are matched as whole words, never inside another word: "Lausanne" is not "usa", "Indianapolis" and
+# "Indian Trail" are not "india", "Canadian" is not "canada".
+def _whole(pattern: str) -> str:
+    return rf"(?<![A-Za-z0-9])(?:{pattern})(?![A-Za-z0-9])"
+
+
+_US_NAME = re.compile(_whole(
+    r"united\s+states|usa|u\.s\.(?:a\.?)?|remote\s*-\s*us|remote\s*\(us|us\s+remote"), re.I)
+# Cities that are plainly in one foreign country: the foreign country's own two-letter code can follow them
+# ("Mumbai, IN"), so a code beside them is never read as a US state.
+_FOREIGN_CITIES = ("mumbai", "bombay", "pune", "chennai", "hyderabad", "kolkata", "calcutta", "gurgaon",
+                   "gurugram", "noida", "ahmedabad", "new delhi")
+_FOREIGN_NAME = re.compile(_whole("|".join(
+    re.escape(m).replace(r"\ ", r"\s+") for m in sorted((*FOREIGN_MARKERS, *_FOREIGN_CITIES, "delhi"), key=len, reverse=True))),
+    re.I)
+# Names that are also the names of US places: with a US state code that goes with that place the place is
+# the US one ("Dublin, OH", "Paris, TX", "Vancouver, WA"). Any other code, and any country, leaves it foreign
+# ("Berlin, DE" is Germany, "Dublin, Ireland" is Ireland).
+_ALSO_A_US_PLACE = {
+    "london": {"KY", "OH"}, "paris": {"TX", "TN", "IL", "KY"}, "dublin": {"OH", "CA", "GA"},
+    "berlin": {"NH", "WI", "CT", "NJ"}, "toronto": {"OH"}, "vancouver": {"WA"}, "amsterdam": {"NY"},
+    "sydney": {"OH"}, "warsaw": {"IN"}, "lisbon": {"OH", "ME", "NH"}, "ontario": {"CA", "OR"},
+    "delhi": {"NY", "LA"}, "mexico": {"MO"},
+}
+# Words that hold a foreign marker without being one ("New Mexico", "New England").
+_US_REGIONS = re.compile(_whole(r"new\s+mexico|new\s+england"), re.I)
+
+
+def _place_class(place: str) -> str:
+    """'us' | 'foreign' | 'unknown' for one place, the same markers as ever, matched as whole words.
+
+    A place that names both a foreign marker and an explicit US one ("Canada, United States") is a
+    listing of both, and the United States is among them. A two-letter code beside a foreign place
+    ("Mumbai, IN", "Bangalore, IN") stays foreign: the code could be a state or a country, and a foreign
+    place settles which. A name shared with a US place counts as that place only with that place's own
+    state code."""
+    stripped = place.strip()
+    if stripped in _US_ALONE or _US_NAME.search(stripped):
         return "us"
+    low = _US_REGIONS.sub(" ", stripped.lower())
+    chunks = [c.strip() for c in stripped.replace("/", ",").split(",")]
+    found = [re.sub(r"\s+", " ", m.group(0).lower()) for m in _FOREIGN_NAME.finditer(low)]
+    if found:
+        codes = {c for c in chunks if c in US_STATES}
+        if all(name in _ALSO_A_US_PLACE and codes & _ALSO_A_US_PLACE[name] for name in found):
+            return "us"
+        return "foreign"
     for chunk in low.replace("/", ",").split(","):
         tok = chunk.strip().upper()
         if tok in US_STATES:
@@ -119,15 +162,37 @@ def _location_class(loc: Optional[str]) -> str:
     return "unknown"
 
 
+def _location_class(loc: Optional[str]) -> str:
+    """'us' | 'foreign' | 'unknown' -- deliberately conservative.
+
+    A listing of several places has US presence when any one of its places is a US one, however many
+    foreign places sit beside it; it is foreign only when every place that can be read is foreign. A
+    place that cannot be read (a bare city, "Remote", a code that could be a state or a country) is
+    never US presence, and never makes the others foreign."""
+    if not loc:
+        return "unknown"
+    classes = [_place_class(place) for place in _PLACE_SEPARATORS.split(loc) if place.strip()]
+    if "us" in classes:
+        return "us"
+    if "foreign" in classes:
+        return "foreign"
+    return "unknown"
+
+
 def _states(postings: list[JobPosting]) -> set[str]:
+    """The US states the postings name. A place that reads as foreign gives none: "IN" after "Mumbai" is
+    India's code, not Indiana's, and "DE" after "Berlin" is Germany's, not Delaware's."""
     found: set[str] = set()
     for p in postings:
         if not p.location:
             continue
-        for chunk in p.location.replace("/", ",").split(","):
-            tok = chunk.strip().upper()
-            if tok in US_STATES:
-                found.add(tok)
+        for place in _PLACE_SEPARATORS.split(p.location):
+            if not place.strip() or _place_class(place) == "foreign":
+                continue
+            for chunk in place.split(","):
+                tok = chunk.strip().upper()
+                if tok in US_STATES:
+                    found.add(tok)
     return found
 
 

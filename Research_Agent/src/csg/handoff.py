@@ -39,6 +39,9 @@ from .models import Company, JobPosting
 from .nav_labels import is_navigation_label
 
 ADVANCING_TIERS = ("A", "B")
+# The tier-based Top-N modes: every company of these tiers is selected, with no cap. "A" and "AB" are what a
+# run asks for; the tiers themselves are the ones scoring assigned (``score_row["tier"]``), never recomputed.
+TIER_MODES: dict[str, tuple[str, ...]] = {"A": ("A",), "AB": ("A", "B")}
 ADVANCEMENT_KEY = "advancement"   # the job checkpoint that records a run's selection
 # Advisory codes that mean the research behind a company is weak, incomplete,
 # contradicted or conflicting. A Tier A/B company carrying one still advances,
@@ -193,7 +196,8 @@ def advances(score_row: Optional[dict[str, Any]]) -> bool:
 
 
 def select_top_n(rows: Iterable[dict[str, Any]], top_n: int, *,
-                 usable: Optional[Any] = None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+                 usable: Optional[Any] = None,
+                 tiers: Optional[str] = None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """The run's Top-N selection: ``(selected, beyond_cap)``.
 
     ``rows`` are the run's score rows in the existing ranking order (score,
@@ -203,13 +207,25 @@ def select_top_n(rows: Iterable[dict[str, Any]], top_n: int, *,
     first ``top_n`` candidates are selected; the rest are returned as
     ``beyond_cap`` so they stay visible in the research results. Tier C and D
     are never candidates. This is the only place the cap is applied.
+
+    ``tiers`` ("A" or "AB") replaces the cap with a tier: every candidate of those tiers is selected, in the
+    same rank order, and ``top_n`` is not used. A Tier B company a Tier A selection leaves out is
+    ``beyond_cap`` like any other candidate that was not selected. The tier is the one scoring assigned.
     """
+    wanted = None
+    if tiers is not None:
+        if tiers not in TIER_MODES:
+            raise ValueError(f"unknown tier selection {tiers!r}: use one of {sorted(TIER_MODES)}")
+        wanted = TIER_MODES[tiers]
     selected: list[dict[str, Any]] = []
     beyond: list[dict[str, Any]] = []
     for row in rows:
         if not advances(row) or (usable is not None and not usable(row)):
             continue
-        (selected if len(selected) < max(int(top_n), 0) else beyond).append(row)
+        if wanted is not None:
+            (selected if row.get("tier") in wanted else beyond).append(row)
+        else:
+            (selected if len(selected) < max(int(top_n), 0) else beyond).append(row)
     return selected, beyond
 
 
@@ -288,6 +304,8 @@ class Selection:
     # itself, never rebuilt from today's score rows: a score row that has since been
     # removed or changed does not remove (or add) a company.
     recorded_domains: Optional[list[str]] = None
+    # "A" or "AB" when the selection was every company of those tiers rather than the first N; None for a count.
+    tiers: Optional[str] = None
 
     @property
     def domains(self) -> list[str]:
@@ -297,17 +315,19 @@ class Selection:
 
     def payload(self) -> dict[str, Any]:
         return {"run_id": self.run_id, "top_n": self.top_n, "domains": self.domains,
-                "beyond_cap": [r["domain"] for r in self.beyond]}
+                "beyond_cap": [r["domain"] for r in self.beyond],
+                **({"tiers": self.tiers} if self.tiers else {})}
 
 
 def select_run(conn: Any, run_id: str, top_n: int, *, rows: Optional[list[dict[str, Any]]] = None,
-               recorded: Optional[dict[str, Any]] = None) -> Selection:
+               recorded: Optional[dict[str, Any]] = None, tiers: Optional[str] = None) -> Selection:
     """The one place a run's selection is made, for every entry point.
 
     A selection already recorded for the run is kept as it is, whatever ``top_n``
     now says (a resumed run, or a later call with a different N). Otherwise the
     run's scores are ranked as stored (score, highest first) and ``select_top_n``
-    takes the first ``top_n`` Tier A/B candidates that have a stored company."""
+    takes the first ``top_n`` Tier A/B candidates that have a stored company; with ``tiers`` it takes every
+    candidate of those tiers instead (``top_n`` is then the number selected)."""
     from . import db
 
     rows = db.get_scores(conn, run_id) if rows is None else rows
@@ -325,7 +345,7 @@ def select_run(conn: Any, run_id: str, top_n: int, *, rows: Optional[list[dict[s
         return Selection(run_id, int(recorded["payload"].get("top_n") or len(kept)),
                          [by_domain[d] for d in kept if d in by_domain],
                          [r for r in rows if advances(r) and r["domain"] not in chosen], unscored, True,
-                         recorded_domains=list(kept))
+                         recorded_domains=list(kept), tiers=recorded["payload"].get("tiers"))
     missing: dict[str, Any] = {}
 
     def has_company(row: dict[str, Any]) -> bool:
@@ -334,8 +354,8 @@ def select_run(conn: Any, run_id: str, top_n: int, *, rows: Optional[list[dict[s
             return False
         return True
 
-    selected, beyond = select_top_n(rows, top_n, usable=has_company)
-    return Selection(run_id, int(top_n), selected, beyond, missing, False)
+    selected, beyond = select_top_n(rows, top_n, usable=has_company, tiers=tiers)
+    return Selection(run_id, len(selected) if tiers else int(top_n), selected, beyond, missing, False, tiers=tiers)
 
 
 def record_selection(conn: Any, selection: Selection, checkpoint_save: Optional[Any] = None) -> bool:
