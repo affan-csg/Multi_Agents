@@ -13,6 +13,7 @@ from without rendering the JS-driven apply page.
 
 from __future__ import annotations
 
+import re
 from typing import Any, Optional
 
 from ..http import Fetcher
@@ -20,6 +21,20 @@ from ..models import JobPosting
 from ._common import first_of, parse_dt
 
 BASE = "https://apply.workable.com/api/v1/widget/accounts"
+
+# Workable's job widget, embedded in a company's own careers page: its script (``workable.com/assets/embed.js``)
+# then ``whr_embed(<account number>, {...})``. The widget reads ``BASE/<account number>`` (confirmed live: the
+# number answers there exactly as the account's sub-domain does), so the number is a token this reader takes.
+_EMBED_CALL = re.compile(r"\bwhr_embed\(\s*[\"']?(\d{1,12})[\"']?\s*[,)]")
+_EMBED_SCRIPT = re.compile(r"workable\.com/assets/embed\.js", re.I)
+
+
+def embedded_accounts(body: str) -> list[str]:
+    """The Workable account numbers a page embeds the job widget for, once each. Only on a page that also loads
+    Workable's embed script: the call alone could be any script's."""
+    if not body or not _EMBED_SCRIPT.search(body):
+        return []
+    return list(dict.fromkeys(_EMBED_CALL.findall(body)))
 
 
 def _url(token: str) -> str:

@@ -27,8 +27,11 @@ from ._common import Listing, first_of, parse_dt, strip_html
 BASE = "https://api.gem.com/job_board/v0"
 BOARD_HOST = "jobs.gem.com"
 # A board's address on Gem's hosted page or its API. The path is one segment of letters, digits, "-" and "_".
+# ``jobs.gem.com/gem/embed`` is Gem's embed script, which every embedding page loads next to the board it shows
+# (``window.__gemJobBoardUrl = "https://jobs.gem.com/<board>"``; Ocient's careers page, 2026-12-15): it is not a
+# link to Gem's own board.
 LINK_PATTERNS = [
-    re.compile(r"(?<![a-z0-9.-])jobs\.gem\.com/([a-zA-Z0-9_-]+)", re.I),
+    re.compile(r"(?<![a-z0-9.-])jobs\.gem\.com/(?!gem/embed(?![a-zA-Z0-9_-]))([a-zA-Z0-9_-]+)", re.I),
     re.compile(r"api\.gem\.com/job_board/v0/([a-zA-Z0-9_-]+)/job_posts", re.I),
 ]
 _EMPLOYMENT = {"full_time": "Full-time", "part_time": "Part-time", "contract": "Contract",

@@ -135,8 +135,18 @@ def _finding(status: str, kind: str, url: str, http_status: Optional[int], reaso
 
 
 def _render_states(renders: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    """What happened when each page was asked to be opened in a browser (the last answer per address)."""
-    return {r["url"]: r for r in renders if isinstance(r.get("url"), str)}
+    """What happened when each page was asked to be opened in a browser: the last answer per address, except that a
+    page the browser did open stays opened. A later ask for the same page that was refused only because the
+    record's render limit was reached (``not_asked``) does not undo the drawing the record already holds."""
+    states: dict[str, dict[str, Any]] = {}
+    for r in renders:
+        url = r.get("url")
+        if not isinstance(url, str):
+            continue
+        if (states.get(url) or {}).get("state") == "rendered" and r.get("state") != "rendered":
+            continue
+        states[url] = r
+    return states
 
 
 def _site_finding(pages: list[dict[str, Any]], renders: Optional[list[dict[str, Any]]] = None) -> Optional[dict[str, Any]]:
@@ -175,6 +185,14 @@ def _site_finding(pages: list[dict[str, Any]], renders: Optional[list[dict[str, 
                         ("The company's site answered HTTP %d (access not allowed)." % code) if code != 200 else
                         "The company's site served a bot-check or access-denied page instead of its careers page.",
                         (p["url"] for p in denied))
+    # "202 Accepted" with an empty body in place of a page is how a bot check that wants the browser to run a script
+    # first answers (AWS WAF's Challenge action, for one): the page was withheld, not missing or down.
+    challenged = [p for p in by(202) if not p.get("bytes")]
+    if challenged:
+        return _finding(ACCESS_DENIED, "careers_page", challenged[0]["url"], 202,
+                        "The company's site answered HTTP 202 with an empty page instead of its careers page, the "
+                        "answer a bot check gives when it wants a browser to run its script first, so the careers "
+                        "pages could not be read.", (p["url"] for p in challenged))
     down = [p for p in own if _status(p) >= 500]
     if down:
         return _finding(UNAVAILABLE, "careers_page", down[0]["url"], _status(down[0]),
@@ -312,6 +330,9 @@ def _vendor_hint(outcomes: Any, ats_provider: Optional[str] = None) -> Optional[
     for page in pages:
         for hint in _dicts(page.get("vendor_hints")):
             return {**hint, "page": page.get("url")}
+    for drawn in _dicts(record.get("renders")):
+        for hint in _dicts(drawn.get("vendor_hints")):
+            return {**hint, "page": drawn.get("url"), "rendered": True}
     for page in pages:
         for host in page.get("script_hosts") or []:
             for name, pattern in UNSUPPORTED_VENDORS:
@@ -372,6 +393,10 @@ BOARD_UNCONFIRMED = "board_ownership_unconfirmed"
 NO_CAREERS_PAGE = "no_careers_page"
 NO_OPEN_POSITIONS = "no_open_positions"
 NO_OPEN_POSITIONS_UNCONFIRMED = "no_open_positions_unconfirmed"
+# A board that shows it is the company's (its declared website, a link to the company) and lists no openings, found
+# by its name or cited by research rather than linked from the company's own site: the company's board, not its ATS
+# of record, and never a confirmed zero (nothing of the company's own says this board is where it hires).
+BOARD_FOUND_NO_OPENINGS = "board_found_no_openings"
 LISTINGS_UNVERIFIED = "listings_unverified"
 TECHNICAL_ERROR = "technical_error"
 NOT_DETERMINED = "not_determined"
@@ -406,6 +431,16 @@ def _name(provider: Any) -> str:
     return provider_name(str(provider)) if provider else "job"
 
 
+# How ``ats.ownership.proof`` showed a board is the company's, in words.
+_PROOF_WORDS = {
+    "declared_website": "the board names the company's website as its own",
+    "openings_give_company_address": "its openings give the company's address",
+    "board_links_company_website": "the board's own page links the company's site",
+    "published_name": "the board publishes the company's name",
+    "cited_address_names_company": "the tenant the vendor set up is named for the company",
+}
+
+
 def _candidate_reason(candidate: dict[str, Any]) -> Optional[dict[str, Any]]:
     provider, token, state = candidate.get("provider"), candidate.get("token"), candidate.get("state")
     name = _name(provider)
@@ -421,6 +456,13 @@ def _candidate_reason(candidate: dict[str, Any]) -> Optional[dict[str, Any]]:
         }[state]
         return _reason(BOARD_UNCONFIRMED, f"ATS board ownership unconfirmed ({name})", detail,
                        url=candidate.get("page"), provider=provider)
+    if state == "owned_empty":
+        how = _PROOF_WORDS.get(str(candidate.get("proof")), "the board shows it is the company's")
+        source = "Research cited" if candidate.get("detected_by") in ("cited_source", "cited_lead") else "Research found"
+        return _reason(BOARD_FOUND_NO_OPENINGS, f"{name} board found, no openings listed",
+                       f"{source} a {board}; {how}, so it is the company's board. It lists no openings. Nothing on "
+                       "the company's own site links it, so an empty board is not taken to mean the company is not "
+                       "hiring.", url=candidate.get("page"), provider=provider)
     if state in ("unreachable", "rejected"):
         codes = [c for c in candidate.get("statuses") or [] if isinstance(c, int)]
         http = next((c for c in codes if c >= 400), None)
@@ -644,6 +686,10 @@ def _board_read(ledger: dict[str, Any], ats_provider: Optional[str]) -> str:
     if not check or not check.get("board_accessed"):
         return ""
     if check["state"] == "no_open_positions":
+        standing = check.get("standing_entries")
+        if isinstance(standing, int) and standing:
+            return (f"The company's {name} board was read and lists no vacancy, only {standing} general-application "
+                    f"or talent-pool entr{'y' if standing == 1 else 'ies'}.")
         return f"The company's {name} board was read and lists no openings."
     if check["state"] == "open_positions_found" and isinstance(check.get("openings"), int):
         count = check["openings"]

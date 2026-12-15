@@ -522,7 +522,7 @@ export interface SourceAccess extends SourceAccessFinding {
 export type JobSourceReasonCode =
   | "blocked_403" | "rate_limited_429" | "access_denied" | "javascript_required" | "source_unavailable"
   | "ats_not_identified" | "unsupported_ats" | "ats_not_rechecked" | "ats_found_on_recheck"
-  | "board_ownership_unconfirmed" | "roles_found_on_recheck"
+  | "board_ownership_unconfirmed" | "board_found_no_openings" | "roles_found_on_recheck"
   | "no_careers_page" | "no_open_positions" | "no_open_positions_unconfirmed" | "listings_unverified"
   | "technical_error" | "not_determined";
 

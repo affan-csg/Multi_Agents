@@ -66,6 +66,19 @@ def _extract_items(body: str, token: str) -> Optional[list[dict[str, Any]]]:
     return None
 
 
+def company_name(body: str) -> str:
+    """The company name the board publishes (``apiData.jobBoard.companyName`` in its embedded page data), or ""."""
+    m = _NEXT_DATA_RE.search(body or "")
+    if not m:
+        return ""
+    try:
+        board = json.loads(m.group(1))["props"]["pageProps"]["apiData"]["jobBoard"]
+    except (json.JSONDecodeError, KeyError, TypeError):
+        return ""
+    name = board.get("companyName") if isinstance(board, dict) else None
+    return name.strip() if isinstance(name, str) else ""
+
+
 async def verify(fetcher: Fetcher, token: str) -> bool:
     status, body = await fetcher.get(_url(token))
     if status != 200 or not body:

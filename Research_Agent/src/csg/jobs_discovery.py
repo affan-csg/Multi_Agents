@@ -70,7 +70,7 @@ from .job_links import (
 )
 from .models import Company, JobPosting
 from .posting_validation import (
-    GUESSED_BOARD, LINKED_BOARD, NAMED_BOARD, identity_key, is_current_validated_posting,
+    GUESSED_BOARD, LINKED_BOARD, NAMED_BOARD, identity_key, is_current_validated_posting, is_standing_entry,
     merge_listing_entries, same_opening,
 )
 from .usage_tracker import classify_error
@@ -431,6 +431,23 @@ async def _read_listing(
         if drawn.ok and owner.owns(drawn.final_url or final_url):
             body = drawn.augmented()
             read.body, read.rendered = body, True
+    _read_body(read, company, final_url, body, owner)
+    # A careers page whose text the reader sees but whose job list a script fetches after the page loads (a site's
+    # own jobs API) shows no job at all to this reader. When research reported open roles and the page, read as
+    # served, lists none, it is opened once in a browser and read again exactly like any page.
+    if (not read.rendered and not (read.structured or read.jobs or read.entries or read.listings) and not read.states_none
+            and ats._careers_path(final_url) and _research_reports_open_roles(company)):
+        drawn = await js_render.render(fetcher, url, why="no_jobs_found")
+        if drawn.ok and owner.owns(drawn.final_url or final_url):
+            read.body, read.rendered = drawn.augmented(), True
+            read.structured, read.jobs, read.listings, read.external = [], [], [], []
+            _read_body(read, company, final_url, read.body, owner)
+    return read
+
+
+def _read_body(read: _PageRead, company: Company, final_url: str, body: str, owner: _Owner) -> None:
+    """What one careers page's HTML (as served, or as a browser drew it) holds: structured jobs, job links,
+    listing links and the section of the page that lists openings."""
     for item in jsonld_jobs(body):
         posting = _jsonld_to_posting(company, item, final_url, owner.aliases)
         if posting is None or not (owner.owns(posting.url)
@@ -447,7 +464,6 @@ async def _read_listing(
     read.listings = [a for a in own if is_listing_link(a) and a.url != final_url]
     read.external = [a for a in every if not owner.owns(a.url) and is_external_board_host(a.url)]
     read.entries, read.states_none = section_entries(final_url, body)
-    return read
 
 
 async def _confirm_link(
@@ -721,6 +737,19 @@ async def _ats_postings(
                          reason=reason, active_source="live_ats_board", evidence=evidence)
     return Listing(_deduplicate_postings(postings), unreadable=bool(getattr(postings, "unreadable", False)),
                    malformed=bool(getattr(postings, "malformed", False)))
+
+
+async def _empty_board_proof(fetcher: Fetcher, company: Company, provider: str, token: str) -> Optional[str]:
+    """What shows an empty board nothing of the company's own links is the company's (``ats.ownership.proof``,
+    with no openings to give an address), or None. Never raises: a proof that cannot be read is no proof."""
+    owned = (company.domain, *stored_aliases(company))
+    try:
+        if provider in ats.TENANT_ASSIGNED and ats.board_is_named_by_token(provider, token, owned, company.name):
+            return ats.ownership.CITED
+        return await ats.ownership.proof(fetcher, provider, token, owned,
+                                         [company.name, *recency.company_names(company)], [])
+    except Exception:
+        return None
 
 
 def _unreadable(postings: object) -> bool:
@@ -1218,8 +1247,22 @@ async def discover_jobs(
                 run.ats = postings
                 run.board = ats_result
                 run.url = _main_careers_page(board_url, company)
+                # A board whose every entry is a standing "General Application" or talent-pool entry lists no
+                # vacancy: it was read and shows no opening, not "N openings" none of which is counted. The entries
+                # are kept as they are (never counted: ``posting_validation``), and the hiring signal is decided as
+                # before, from the postings.
+                standing = sum(1 for p in postings if is_standing_entry(p.title))
+                if standing == len(postings):
+                    verification = board_verification(BOARD_NO_OPENINGS, detected_by, 0)
+                    verification["standing_entries"] = standing
+                    run.notes.append(f"the {provider} board '{token}' lists only {standing} general-application or "
+                                     "talent-pool entr" + ("y" if standing == 1 else "ies") + ", not a vacancy")
+                else:
+                    verification = board_verification(BOARD_OPENINGS_FOUND, detected_by, len(postings) - standing)
+                    if standing:
+                        verification["standing_entries"] = standing
                 run.stage("ats", "done", provider=provider, token=token, found=len(postings),
-                          verification=board_verification(BOARD_OPENINGS_FOUND, detected_by, len(postings)))
+                          verification=verification)
                 run.notes.extend(_coverage_notes(postings, provider))
             elif _unreadable(postings):
                 # Refused, throttled or down: the board was not read, so it is not known to be empty. It
@@ -1233,13 +1276,22 @@ async def discover_jobs(
                                  "unavailable), which is not the same as a board with no openings")
             else:
                 run.empty_board = True
-                run.stage("ats", "empty", provider=provider, token=token,
-                          verification=board_verification(BOARD_OWNERSHIP_UNCONFIRMED if probed else BOARD_NO_OPENINGS,
-                                                          detected_by, 0))
+                # An empty board can still show whose it is (its declared website, its own page linking the
+                # company): then it is the company's board with no openings, not a board of unknown owner. It stays
+                # unlinked, so it still says nothing about hiring (``probed`` is unchanged).
+                owner_proof = await _empty_board_proof(fetcher, company, provider, token) if probed else None
+                verification = board_verification(BOARD_NO_OPENINGS if owner_proof or not probed
+                                                  else BOARD_OWNERSHIP_UNCONFIRMED, detected_by, 0)
+                if owner_proof:
+                    verification["ownership_proof"] = owner_proof
+                run.stage("ats", "empty", provider=provider, token=token, verification=verification)
                 kind = ("guessed" if detected_by == "token_probe" else "cited" if detected_by == ats.CITED_BY
                         else "linked")
                 run.notes.append(f"{kind} {provider} board '{token}' lists no open postings"
-                                 + ("; nothing of the company's own links it, so that shows nothing" if probed else ""))
+                                 + (f"; the board shows it is the company's ({owner_proof}), but nothing of the "
+                                    "company's own links it, so that shows nothing about hiring" if owner_proof
+                                    else "; nothing of the company's own links it, so that shows nothing" if probed
+                                    else ""))
     else:
         run.stage("ats", "not_detected", verification=board_verification(BOARD_NOT_DETECTED))
         run.notes.append("ATS not detected")
