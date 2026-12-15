@@ -8,7 +8,7 @@ import {
   type SortingState,
 } from "@tanstack/react-table";
 import type { CompanyFilter, ScoredCompany } from "../../agents/research";
-import { ATS_UNKNOWN_TITLE, UNCONFIRMED_JOBS_HINT } from "../../jobDiscovery";
+import { ATS_UNKNOWN_TITLE, UNCONFIRMED_JOBS_HINT, reasonChip } from "../../jobDiscovery";
 import { AtsBadge, Avatar, EmptyState, Icon, ScorePill, StatCard, TableRowsSkeleton, relativeTime } from "../../components/ui";
 import {
   AssessmentSummary,
@@ -59,6 +59,15 @@ const columns = [
     cell: (info) => {
       const row = info.row.original;
       if (!info.getValue() && row.hiring_signal === "unknown") {
+        const reason = row.job_source_reason?.ats;
+        if (reason) {
+          const chip = reasonChip(reason);
+          return (
+            <span className="cell-muted" title={chip.title} data-reason={reason.code}>
+              {chip.label}
+            </span>
+          );
+        }
         return (
           <span className="cell-muted" title={ATS_UNKNOWN_TITLE}>
             unknown
@@ -76,6 +85,15 @@ const columns = [
       const row = info.row.original;
       if (typeof v === "number" && v > 0) return v;
       if (row.hiring_signal === "unknown") {
+        const reason = row.job_source_reason?.jobs;
+        if (reason) {
+          const chip = reasonChip(reason, { jobs: true });
+          return (
+            <span className="cell-muted" title={chip.title} data-reason={reason.code}>
+              {chip.label}
+            </span>
+          );
+        }
         return (
           <span
             className="cell-muted"

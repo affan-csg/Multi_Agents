@@ -28,6 +28,7 @@ from typing import Any, Iterable, Optional
 
 from . import db
 from .ats import adp
+from .job_display import provider_name
 from .ats.diagnostics import KEY, UNSUPPORTED_VENDORS
 
 BLOCKED_403 = "blocked_403"
@@ -68,10 +69,12 @@ def redetections(outcomes: Any) -> list[dict[str, Any]]:
 
 
 def latest_evidence(outcomes: Any) -> Optional[dict[str, Any]]:
-    """The newest record of what detection saw: the last re-detection, else the run's own ``_ats_detection``."""
+    """The newest record of what detection saw: the newest re-detection (by its own time, then by the order it was
+    stored), else the run's own ``_ats_detection``. An older re-check never stands in for a newer one."""
     kept = redetections(outcomes)
     if kept:
-        return kept[-1]
+        oldest = datetime.min.replace(tzinfo=timezone.utc)
+        return max(enumerate(kept), key=lambda item: (_parse(item[1].get("at")) or oldest, item[0]))[1]
     record = outcomes.get(KEY) if isinstance(outcomes, dict) else None
     return record if isinstance(record, dict) else None
 
@@ -325,10 +328,366 @@ def board_candidate(outcomes: Any, ats_provider: Optional[str] = None) -> Option
     return None
 
 
-def source_status(outcomes: Any, ats_provider: Optional[str] = None) -> dict[str, Any]:
+def source_status(outcomes: Any, ats_provider: Optional[str] = None,
+                  hiring_signal: Optional[str] = None) -> dict[str, Any]:
     """Everything the company page says about why its job sources could not be read, from the stored record."""
     return {"access": access_status(outcomes), "vendor": vendor_hint(outcomes, ats_provider),
-            "candidate": board_candidate(outcomes, ats_provider)}
+            "candidate": board_candidate(outcomes, ats_provider),
+            "reasons": explain(outcomes, ats_provider, hiring_signal)}
+
+
+# --------------------------------------------------------------------------
+# reasons: one plain answer to "why is there no confirmed ATS?" and "why are there no confirmed jobs?"
+# --------------------------------------------------------------------------
+#
+# The Dashboard used to show "unknown" for both whatever the cause. ``explain`` reads the same stored record as
+# everything above (detection evidence, newest re-detection first, and job discovery's ledger) and names the
+# cause, with the address and HTTP status it rests on when the record has them. It never says more than the
+# record does: a board that was seen but not shown to be the company's is "ownership unconfirmed", never an ATS,
+# and when the record cannot tell, the answer is "Reason not determined". Nothing here changes what is counted,
+# scored or stored.
+
+ATS_NOT_IDENTIFIED = "ats_not_identified"
+UNSUPPORTED_ATS = "unsupported_ats"
+ATS_NOT_RECHECKED = "ats_not_rechecked"
+ATS_FOUND_ON_RECHECK = "ats_found_on_recheck"
+ROLES_FOUND_ON_RECHECK = "roles_found_on_recheck"
+BOARD_UNCONFIRMED = "board_ownership_unconfirmed"
+NO_CAREERS_PAGE = "no_careers_page"
+NO_OPEN_POSITIONS = "no_open_positions"
+NO_OPEN_POSITIONS_UNCONFIRMED = "no_open_positions_unconfirmed"
+LISTINGS_UNVERIFIED = "listings_unverified"
+TECHNICAL_ERROR = "technical_error"
+NOT_DETERMINED = "not_determined"
+
+# Codes that mean a source could not be read (as opposed to a source that was read and showed no ATS or no jobs).
+INACCESSIBLE = frozenset({BLOCKED_403, RATE_LIMITED, ACCESS_DENIED, JS_REQUIRED, UNAVAILABLE})
+
+_UNCONFIRMED_STATES = ("unproven_openings", "cited_unproven", "cited_empty", "ambiguous")
+_LEDGER_KEY = "_job_discovery"
+
+
+def _reason(code: str, label: str, detail: str, *, url: Any = None, http_status: Any = None,
+            provider: Optional[str] = None) -> dict[str, Any]:
+    return {"code": code, "label": label, "detail": detail,
+            "url": url if isinstance(url, str) and url.startswith(("http://", "https://")) else None,
+            "http_status": http_status if isinstance(http_status, int) and http_status > 0 else None,
+            "inaccessible": code in INACCESSIBLE,
+            **({"provider": provider} if provider else {})}
+
+
+def _access_reason(access: dict[str, Any]) -> dict[str, Any]:
+    status = access["status"]
+    if status == BLOCKED_403:
+        label = "Job board blocked (403)" if access.get("kind") == "job_board" else "Careers page blocked (403)"
+    else:
+        label = LABELS[status]
+    return _reason(status, label, access.get("reason") or "", url=access.get("url"),
+                   http_status=access.get("http_status"))
+
+
+def _name(provider: Any) -> str:
+    return provider_name(str(provider)) if provider else "job"
+
+
+def _candidate_reason(candidate: dict[str, Any]) -> Optional[dict[str, Any]]:
+    provider, token, state = candidate.get("provider"), candidate.get("token"), candidate.get("state")
+    name = _name(provider)
+    board = f"{name} board" + (f" '{token}'" if token else "")
+    if state in _UNCONFIRMED_STATES:
+        detail = {
+            "unproven_openings": f"A {board} lists {candidate.get('listed') or 'some'} openings, but nothing on the "
+                                 "company's own site links it, so it is not shown to be this company's.",
+            "cited_unproven": f"Research cited a {board}, but nothing on the company's own pages shows it is the "
+                              "company's.",
+            "cited_empty": f"Research cited a {board}; it lists no openings and nothing shows it is the company's.",
+            "ambiguous": f"The careers page links several {name} boards, and none is shown to be this company's.",
+        }[state]
+        return _reason(BOARD_UNCONFIRMED, f"ATS board ownership unconfirmed ({name})", detail,
+                       url=candidate.get("page"), provider=provider)
+    if state in ("unreachable", "rejected"):
+        codes = [c for c in candidate.get("statuses") or [] if isinstance(c, int)]
+        http = next((c for c in codes if c >= 400), None)
+        detail = (f"The {board} the company's pages point to " +
+                  (f"answered HTTP {http}" if http else "did not answer") + ", so it could not be checked.")
+        return _reason(UNAVAILABLE, LABELS[UNAVAILABLE], detail, http_status=http, provider=provider)
+    return None
+
+
+def _vendor_reason(hint: dict[str, Any]) -> dict[str, Any]:
+    vendor = hint.get("vendor") or "an unrecognised vendor"
+    url = hint.get("url") or hint.get("page")
+    if hint.get("readable"):
+        return _reason(ATS_NOT_RECHECKED, f"ATS found, not yet re-checked ({vendor})",
+                       f"The careers page links a {vendor} board, which Research reads now; this company has not "
+                       "been re-checked since, so the board is not confirmed yet.", url=url)
+    host = f" ({hint['host']})" if hint.get("host") else ""
+    return _reason(UNSUPPORTED_ATS, f"Unsupported ATS provider ({vendor})" if hint.get("vendor") else
+                   "Unsupported ATS provider",
+                   f"The careers page uses {vendor}{host}, a job-board vendor Research cannot read.", url=url)
+
+
+def _readable_page(record: Optional[dict[str, Any]]) -> Optional[str]:
+    """The first of the company's own pages that answered with something readable (not a bot check, not a script
+    shell the browser did not open)."""
+    if not isinstance(record, dict):
+        return None
+    pages = [p for p in _dicts(record.get("pages")) if isinstance(p.get("url"), str)]
+    drawn = _render_states(_dicts(record.get("renders")))
+    shells = {u for u in _shells(pages) if (drawn.get(u) or {}).get("state") != "rendered"}
+    readable = [p["url"] for p in pages if _status(p) == 200 and not p.get("block_page") and p["url"] not in shells]
+    # The careers page itself when one was read, else the home page.
+    return next((u for u in readable if not _is_root(u) and not _is_guess(u)), readable[0] if readable else None)
+
+
+def _is_root(url: str) -> bool:
+    """The company's home page (always read, whether or not it has a careers page)."""
+    rest = url.split("://", 1)[-1]
+    return "/" not in rest.rstrip("/") and not _is_guess(url)
+
+
+def _no_careers_page(record: Optional[dict[str, Any]], ledger: dict[str, Any]) -> bool:
+    if "no_careers_page" in (ledger.get("causes") or []):
+        return True
+    if ((ledger.get("stages") or {}).get("careers_page") or {}).get("status") == "no_careers_page":
+        return True
+    # From the pages alone (a re-check keeps no ledger of its own): every careers address tried answered 404, and
+    # a guessed careers./jobs. host that did not answer says nothing. The home page answering does not count.
+    pages = [p for p in _dicts((record or {}).get("pages")) if isinstance(p.get("url"), str) and not _is_root(p["url"])]
+    return bool(pages) and all(_status(p) in (404, 410) or (_is_guess(p["url"]) and _status(p) == 0) for p in pages) \
+        and any(_status(p) in (404, 410) for p in pages)
+
+
+_RENDER_WHY = {
+    "disabled": "this run had no browser to open it",
+    "unavailable": "the browser could not start",
+    "robots_disallow": "the site's robots.txt does not allow automated reads of it",
+    "timeout": "the browser timed out opening it",
+}
+
+
+def _careers_shell(record: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
+    """A careers page (not the home page) that answered with a script shell the browser did not open: its content,
+    jobs and any job board included, is drawn by scripts, so what Research read of it is not the page."""
+    if not isinstance(record, dict):
+        return None
+    pages = [p for p in _dicts(record.get("pages")) if isinstance(p.get("url"), str)]
+    drawn = _render_states(_dicts(record.get("renders")))
+    shells = {u for u in _shells(pages) if (drawn.get(u) or {}).get("state") != "rendered"}
+    page = next((p for p in pages if p["url"] in shells and not _is_root(p["url"]) and not p.get("same_as")), None)
+    if page is None:
+        return None
+    why = _RENDER_WHY.get((drawn.get(page["url"]) or {}).get("state"), "it was not opened in a browser")
+    return _reason(JS_REQUIRED, LABELS[JS_REQUIRED],
+                   f"The careers page draws its content with scripts, and {why}, so its jobs and any job board it "
+                   "loads could not be read.", url=page["url"], http_status=200)
+
+
+def _careers_read_empty(record: Optional[dict[str, Any]], ledger: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """The careers page was read and lists no openings (not a confirmed zero: nothing the company controls says
+    it has none, unless the page says so in words, and even then no board was read)."""
+    stage = (ledger.get("stages") or {}).get("careers_page") or {}
+    if stage.get("status") != "empty":
+        return None
+    page = next((p["url"] for p in _dicts((record or {}).get("pages")) if isinstance(p.get("url"), str)
+                 and not _is_root(p["url"]) and not _is_guess(p["url"]) and _status(p) == 200
+                 and not p.get("block_page") and not p.get("js_shell")), None)
+    said = stage.get("states_none")
+    return _reason(NO_OPEN_POSITIONS_UNCONFIRMED, "No open positions found (not confirmed)",
+                   ("The careers page says no positions are open" if said else
+                    "The careers page was read and lists no openings")
+                   + "; no job board was read, so this is not a confirmed zero.", url=page,
+                   http_status=200 if page else None)
+
+
+def _ledger_for(outcomes: dict[str, Any], record: Optional[dict[str, Any]]) -> dict[str, Any]:
+    """What job discovery concluded for the evidence shown. A re-check is newer than the run's ledger and keeps
+    its own result; the run's ledger (its causes and stages) would describe sources that were read again since."""
+    if isinstance(record, dict) and record.get("source") == "redetect" and isinstance(record.get("result"), dict):
+        result = record["result"]
+        return {"outcome": result.get("outcome"), "hiring_signal": result.get("hiring_signal"),
+                "causes": result.get("causes") or [], "unverified": result.get("unverified") or 0,
+                "stages": {"careers_page": result["careers_page"]} if isinstance(result.get("careers_page"), dict) else {}}
+    ledger = outcomes.get(_LEDGER_KEY)
+    return ledger if isinstance(ledger, dict) else {}
+
+
+def _recheck(record: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
+    """The result a re-check (``csg redetect-ats``) kept, when the evidence shown is one. It is a reading of the
+    company's sources that has not been applied: the company's ATS, hiring signal and counts are as the run left them."""
+    if isinstance(record, dict) and record.get("source") == "redetect" and isinstance(record.get("result"), dict):
+        return record["result"]
+    return None
+
+
+def _recheck_when(record: dict[str, Any]) -> str:
+    moment = _parse(record.get("at"))
+    return f" on {moment.strftime('%Y-%m-%d')}" if moment else ""
+
+
+def _recheck_board_reason(record: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
+    """A board the newest re-check found and read. Job discovery records a board only on the terms a run does (linked
+    from the company's own page, or shown to be the company's), so this says no more than a run would have; it is
+    still never called confirmed, because nothing has been applied."""
+    result = _recheck(record)
+    provider = result.get("ats_provider") if result else None
+    if not provider:
+        return None
+    name = _name(provider)
+    how = " through a link on its own careers page" if result.get("ats_detected_by") == "careers_page" else ""
+    return _reason(ATS_FOUND_ON_RECHECK, f"ATS found on re-check ({name}), not yet applied",
+                   f"A re-check{_recheck_when(record)} found and read the company's {name} board{how}. It has not "
+                   "been applied to the company, so the stored ATS, hiring signal and counts are unchanged.",
+                   url=result.get("careers_url"), provider=str(provider))
+
+
+_NO_CAREERS = ("No careers page found", "No careers page was found on the company's site: the addresses Research "
+               "tried answered 404 or led back to the home page.")
+
+
+def _ats_reason(outcomes: Any, record: Optional[dict[str, Any]], ledger: dict[str, Any],
+                access: Optional[dict[str, Any]]) -> dict[str, Any]:
+    if not isinstance(record, dict):
+        if _no_careers_page(None, ledger):
+            return _reason(NO_CAREERS_PAGE, *_NO_CAREERS)
+        return _reason(NOT_DETERMINED, "Reason not determined",
+                       "This company was researched before detection kept a record of what it checked, so the "
+                       "reason cannot be told from what is stored. A re-check (csg redetect-ats) records it.")
+    found = _recheck_board_reason(record)
+    if found:
+        return found
+    if access:
+        return _access_reason(access)
+    candidate = board_candidate(outcomes, None)
+    if isinstance(candidate, dict):
+        found = _candidate_reason(candidate)
+        if found:
+            return found
+    hint = vendor_hint(outcomes, None)
+    if hint:
+        return _vendor_reason(hint)
+    shell = _careers_shell(record)
+    if shell:
+        return shell
+    if _no_careers_page(record, ledger):
+        return _reason(NO_CAREERS_PAGE, *_NO_CAREERS)
+    page = _readable_page(record)
+    if page:
+        return _reason(ATS_NOT_IDENTIFIED, "ATS not identified",
+                       "The careers page was read; it links no job board and names no job-board vendor Research "
+                       "recognises.", url=page, http_status=200)
+    return _reason(NOT_DETERMINED, "Reason not determined",
+                   "The stored record shows no page that was read and no source that refused, so it cannot say why.")
+
+
+def _jobs_reason(outcomes: Any, ats_provider: Optional[str], hiring_signal: Optional[str],
+                 record: Optional[dict[str, Any]], ledger: dict[str, Any],
+                 access: Optional[dict[str, Any]]) -> dict[str, Any]:
+    outcome = ledger.get("outcome")
+    causes = ledger.get("causes") or []
+    result = _recheck(record)
+    # The newest re-check is the newest reading of the company's sources: its own hiring signal says what it saw.
+    signal = (result.get("hiring_signal") if result else None) or hiring_signal or ledger.get("hiring_signal")
+    if result and signal == "confirmed":
+        name = _name(result.get("ats_provider")) if result.get("ats_provider") else None
+        count = result.get("verified") if isinstance(result.get("verified"), int) else 0
+        roles = f"{count} current role{'s' if count != 1 else ''}" if count else "current roles"
+        return _reason(ROLES_FOUND_ON_RECHECK, "Open roles found on re-check, not yet applied",
+                       f"A re-check{_recheck_when(record)} verified {roles}"
+                       + (f" on the company's {name} board" if name else "") + ". It has not been applied to the "
+                       "company, so none is counted yet.", url=result.get("careers_url"),
+                       provider=str(result["ats_provider"]) if result.get("ats_provider") else None)
+    if signal == "none":
+        ats_provider = ats_provider or ((result or {}).get("ats_provider"))
+        where = (f"The company's {_name(ats_provider)} board was read and lists no open roles." if ats_provider else
+                 "A source the company controls (its careers page or the board its site links) was read and lists "
+                 "no open roles.")
+        if result and result.get("hiring_signal") == "none":
+            return _reason(NO_OPEN_POSITIONS, "No open positions found on re-check",
+                           f"On a re-check{_recheck_when(record)}: {where[0].lower()}{where[1:]} It has not been "
+                           "applied to the company.", url=result.get("careers_url"))
+        return _reason(NO_OPEN_POSITIONS, "No open positions found", where)
+    if outcome == "failed_technical_error":
+        return _reason(TECHNICAL_ERROR, "Job discovery failed (technical error)",
+                       "A source could not be read because of an error on our side, not the company's. A later run "
+                       "may read it.")
+    if access and (not ledger or outcome == "incomplete_sources_inaccessible"
+                   or {"source_unreadable", "careers_pages_unreachable"} & set(causes)):
+        return _access_reason(access)
+    if {"source_unreadable", "careers_pages_unreachable"} & set(causes):
+        return _reason(UNAVAILABLE, LABELS[UNAVAILABLE],
+                       "A job source the company's pages point to could not be read.")
+    candidate = None if ats_provider else board_candidate(outcomes, None)
+    if "board_unproven" in causes or (not ledger and isinstance(candidate, dict)):
+        found = _candidate_reason(candidate) if isinstance(candidate, dict) else None
+        if found and found["code"] == BOARD_UNCONFIRMED:
+            return found
+        stage = (ledger.get("stages") or {}).get("ats") or {}
+        if "board_unproven" in causes:
+            name = _name(stage.get("provider"))
+            return _reason(BOARD_UNCONFIRMED, f"ATS board ownership unconfirmed ({name})",
+                           f"A {name} board lists openings, but nothing shows it is this company's, so none is "
+                           "counted.", provider=stage.get("provider"))
+    if "roles_unconfirmed" in causes:
+        claims, unverified = ledger.get("research_claims") or 0, ledger.get("unverified") or 0
+        seen = [f"{claims} reported by research" if claims else "", f"{unverified} found unverified" if unverified else ""]
+        counts = " and ".join(x for x in seen if x)
+        # Unconfirmed links came from the company's own page: point at it. Research claims have no page of ours.
+        page = _readable_page(record) if unverified and not ats_provider else None
+        return _reason(LISTINGS_UNVERIFIED, "Job listings could not be verified",
+                       "Roles were reported" + (f" ({counts})" if counts else "") + ", but no source the company "
+                       "controls shows them as current openings, so none is counted.",
+                       url=page, http_status=200 if page else None)
+    if _no_careers_page(record, ledger) and not ats_provider:
+        return _reason(NO_CAREERS_PAGE, *_NO_CAREERS)
+    hint = None if ats_provider else vendor_hint(outcomes, None)
+    if hint:
+        return _vendor_reason(hint)
+    shell = None if ats_provider else _careers_shell(record)
+    if shell:
+        return shell
+    empty = None if ats_provider else _careers_read_empty(record, ledger)
+    if empty:
+        return empty
+    if outcome == "no_open_jobs_found":
+        return _reason(NO_OPEN_POSITIONS_UNCONFIRMED, "No open positions found (not confirmed)",
+                       "Every source answered and none lists an opening, but no source the company controls says "
+                       "it has none, so this is not a confirmed zero.")
+    if "ats_not_detected" in causes or "web_search_not_run" in causes:
+        detail = ("No job board was identified and the company's pages show no listing Research could read"
+                  + (", and the web search for openings did not run" if "web_search_not_run" in causes else "")
+                  + ", so whether it is hiring could not be verified.")
+        return _reason(LISTINGS_UNVERIFIED, "Job listings could not be verified", detail,
+                       url=_readable_page(record))
+    if "technical_error" in causes:
+        return _reason(TECHNICAL_ERROR, "Job discovery failed (technical error)",
+                       "A source could not be read because of an error on our side, not the company's.")
+    if not ledger:
+        return _reason(NOT_DETERMINED, "Reason not determined",
+                       "This company was researched before job discovery kept a record of what it read, so the "
+                       "reason cannot be told from what is stored.")
+    return _reason(NOT_DETERMINED, "Reason not determined",
+                   "The stored record does not say why no opening was confirmed.")
+
+
+def explain(outcomes: Any, ats_provider: Optional[str] = None,
+            hiring_signal: Optional[str] = None) -> dict[str, Optional[dict[str, Any]]]:
+    """Why a company has no confirmed ATS (``ats``) and why it has no confirmed open role (``jobs``), each
+    ``None`` when there is nothing to explain (an ATS is recorded; the hiring signal is confirmed).
+
+    Each reason is ``{code, label, detail, url, http_status, inaccessible[, provider]}``: ``label`` is what the
+    Dashboard shows, ``inaccessible`` tells a source that could not be read from one that was read and showed
+    nothing, and ``url`` / ``http_status`` are the stored ones the reason rests on (None when the record has none).
+    """
+    outcomes = outcomes if isinstance(outcomes, dict) else {}
+    record = latest_evidence(outcomes)
+    ledger = _ledger_for(outcomes, record)
+    access = access_status(outcomes)
+    return {
+        "ats": None if ats_provider else _ats_reason(outcomes, record, ledger, access),
+        "jobs": None if hiring_signal == "confirmed" else _jobs_reason(outcomes, ats_provider, hiring_signal,
+                                                                         record, ledger, access),
+    }
 
 
 # --------------------------------------------------------------------------
@@ -349,6 +708,7 @@ CATEGORIES: dict[str, tuple[str, str]] = {
     JS_REQUIRED: ("a script-rendered page: its jobs are drawn in the browser (needs a worker with a browser)", "redetect"),
     "unsupported_vendor": ("the careers page links a job-board vendor Research cannot read", "adapter"),
     "unproven_board": ("a board with openings exists but nothing shows it is the company's", "review"),
+    "found_on_recheck": ("a re-check found and read the company's board; the result has not been applied", "review"),
     "board_read_roles_unconfirmed": ("the board was read; research reported roles it does not list", "none"),
     "board_read_no_roles": ("the board was read and lists no verifiable role", "none"),
     "no_careers_page": ("no careers page was found: every address answered 404 or with the home page", "none"),
@@ -367,6 +727,11 @@ def audit(row: dict[str, Any]) -> dict[str, Any]:
     access = access_status(outcomes)
     if not isinstance(record, dict):
         categories.append("no_evidence_recorded")
+    elif _recheck_board_reason(record) and not row.get("ats_provider"):
+        result = _recheck(record) or {}
+        categories.append("found_on_recheck")
+        detail.update({"board": f"{result.get('ats_provider')}:{result.get('ats_token')}",
+                       **({"url": result["careers_url"]} if result.get("careers_url") else {})})
     else:
         if access:
             categories.append(access["status"])

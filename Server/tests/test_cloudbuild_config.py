@@ -161,3 +161,20 @@ def test_only_the_deploy_step_issues_cloud_run_changes():
             continue
         assert "run deploy" not in script
         assert "update-traffic" not in script
+
+def test_image_carries_a_working_browser_for_the_research_worker():
+    """The API and the Research Worker share this image, and the worker reads script-drawn careers pages with
+    Playwright's Chromium. Without the [render] extra, the browser and its system libraries, every render is
+    "unavailable" in production, so the image installs all three and the build fails if Chromium cannot start
+    for the user the services run as."""
+    text = DOCKERFILE.read_text(encoding="utf-8")
+    assert "ARG PLAYWRIGHT_VERSION=" in text
+    assert '"./Research_Agent[render]"' in text
+    assert '"playwright==${PLAYWRIGHT_VERSION}"' in text
+    assert "playwright install --with-deps --only-shell chromium" in text
+    assert "libatomic1" in text                                    # Playwright's Node will not run without it
+    assert "PLAYWRIGHT_BROWSERS_PATH=/ms-playwright" in text and "chmod -R a+rX /ms-playwright" in text
+    # The start-up check runs after the switch to the non-root user, so it proves what production will see.
+    assert text.index("USER appuser") < text.index("RUN python -m csg.js_render")
+    # Nothing the browser layer adds may weaken how the image runs.
+    assert "--no-sandbox" not in text and "USER root" not in text

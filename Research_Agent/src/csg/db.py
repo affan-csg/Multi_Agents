@@ -646,6 +646,35 @@ def claimed_by_run(conn: SupabaseConn, run_id: str, domains: list[str]) -> set[s
     return found
 
 
+# The three parts of ``research_outcomes`` that say why a company's job sources gave no confirmed answer
+# (``source_access.explain``): detection's record, the re-detections appended after it, and job discovery's
+# ledger. Asked for by name so a list of companies does not carry every company's whole research record.
+_JOB_SOURCE_PARTS = {"_ats_detection": "det", REDETECTIONS_KEY: "redet", "_job_discovery": "jobs"}
+_JOB_SOURCE_COLUMNS = ",".join(f"{alias}:research_outcomes->{key}" for key, alias in _JOB_SOURCE_PARTS.items())
+
+
+def job_source_evidence(conn: SupabaseConn, domains: list[str]) -> dict[str, dict[str, Any]]:
+    """``{domain: {"_ats_detection": ..., "_ats_redetections": ..., "_job_discovery": ...}}`` for the stored
+    companies among ``domains`` (a part the company does not have is left out). Read only, in batches; where the
+    database cannot project inside the record, the whole ``research_outcomes`` is read and cut down here."""
+    wanted = list(dict.fromkeys(d for d in domains if d))
+    found: dict[str, dict[str, Any]] = {}
+    for start in range(0, len(wanted), _CLAIMS_CHUNK):
+        part = f"in.({','.join(wanted[start:start + _CLAIMS_CHUNK])})"
+        try:
+            rows = conn.select("companies", domain=part, select=f"domain,{_JOB_SOURCE_COLUMNS}")
+            for row in rows:
+                found[row["domain"]] = {key: row[alias] for key, alias in _JOB_SOURCE_PARTS.items()
+                                        if isinstance(row.get(alias), dict)}
+        except SupabaseError:
+            rows = conn.select("companies", domain=part, select="domain,research_outcomes")
+            for row in rows:
+                outcomes = row.get("research_outcomes") if isinstance(row.get("research_outcomes"), dict) else {}
+                found[row["domain"]] = {key: outcomes[key] for key in _JOB_SOURCE_PARTS
+                                        if isinstance(outcomes.get(key), dict)}
+    return found
+
+
 def run_saved_domains(conn: SupabaseConn, run_id: str) -> set[str]:
     """Every company this run recorded saving, scored or not: one paged read of the table,
     asking only for the small run record of each company (the whole record when the database

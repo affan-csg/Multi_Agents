@@ -276,12 +276,20 @@ def _real_browser_available() -> bool:
 def test_a_real_browser_returns_what_the_script_drew_and_the_addresses_it_called(monkeypatch):
     server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    monkeypatch.setattr(js_render, "_ALLOW_LOCAL", True)
+    from csg.egress import EgressProxy
+
+    # The browser may not reach this machine, so the proxy is told that the test name is a public address and
+    # that this address is answered by the local test server.
+    async def resolver(host, port):
+        return ["8.8.8.8"] if host == "careers.acme-test.com" else []
+
+    async def opener(ip, port):
+        return await asyncio.open_connection("127.0.0.1", server.server_port)
 
     async def go():
-        renderer = js_render.Renderer()
+        renderer = js_render.Renderer(egress=EgressProxy(resolver=resolver, opener=opener))
         try:
-            return await renderer.render(f"http://127.0.0.1:{server.server_port}/careers")
+            return await renderer.render("http://careers.acme-test.com/careers")
         finally:
             await renderer.close()
     try:

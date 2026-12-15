@@ -249,6 +249,10 @@ export interface ScoredCompany {
    *  zero -- see Research_Agent's models.HiringSignal. */
   hiring_signal?: "confirmed" | "none" | "unknown" | null;
   research_assessment?: CompanyResearchAssessmentSummary | null;
+  /** Why there is no confirmed ATS (`ats`) or no confirmed open role (`jobs`), from the stored evidence
+   *  (Research_Agent csg/source_access.py `explain`). Absent from an older Research, and null when there is
+   *  nothing to explain or the evidence could not be read. */
+  job_source_reason?: JobSourceReasons | null;
 }
 
 export type AssessmentEvidenceStatus = "verified" | "inferred" | "unavailable";
@@ -514,7 +518,35 @@ export interface SourceAccess extends SourceAccessFinding {
   retry_after?: string;
 }
 
+/** One reason, said from the stored record and nothing else. */
+export type JobSourceReasonCode =
+  | "blocked_403" | "rate_limited_429" | "access_denied" | "javascript_required" | "source_unavailable"
+  | "ats_not_identified" | "unsupported_ats" | "ats_not_rechecked" | "ats_found_on_recheck"
+  | "board_ownership_unconfirmed" | "roles_found_on_recheck"
+  | "no_careers_page" | "no_open_positions" | "no_open_positions_unconfirmed" | "listings_unverified"
+  | "technical_error" | "not_determined";
+
+export interface JobSourceReason {
+  code: JobSourceReasonCode;
+  /** What to show ("Careers page blocked (403)", "ATS board ownership unconfirmed (Lever)", ...). */
+  label: string;
+  detail: string;
+  /** The stored address and HTTP status the reason rests on, when the record has them. */
+  url: string | null;
+  http_status: number | null;
+  /** True when a source could not be read; false when it was read and showed no ATS or no jobs. */
+  inaccessible: boolean;
+  provider?: string;
+}
+
+export interface JobSourceReasons {
+  ats: JobSourceReason | null;
+  jobs: JobSourceReason | null;
+}
+
 export interface JobSourceStatus {
+  /** Absent from an older Research. */
+  reasons?: JobSourceReasons;
   access: SourceAccess | null;
   /** A job-board vendor the company's pages link that Research cannot read (never an ATS). */
   vendor: { vendor: string; host?: string; url?: string; page?: string; readable?: boolean } | null;
@@ -750,6 +782,8 @@ export interface Analytics {
      *  openings; no source gave a confirmed answer for that company. 'none'
      *  means a source of the company's own was read and lists no open roles. */
     hiring_signal?: "confirmed" | "none" | "unknown" | null;
+    /** Why a point at zero open roles has no confirmed role (see ScoredCompany.job_source_reason). */
+    jobs_reason?: { code: JobSourceReasonCode; label: string } | null;
   }>;
 }
 
