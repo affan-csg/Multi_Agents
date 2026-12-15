@@ -18,7 +18,8 @@ Tier = Literal["A", "B", "C", "D"]
 # The job boards this release can read. A provider is only ever *written* from this list (detection hands
 # out ``ats.ADAPTERS`` keys, and a guard test keeps the two equal).
 KnownAtsProvider = Literal["greenhouse", "lever", "ashby", "workday", "smartrecruiters", "workable", "bamboohr",
-                           "rippling", "oracle", "ukg", "recruitee", "breezy", "adp"]
+                           "rippling", "oracle", "ukg", "recruitee", "breezy", "adp", "gem", "jazzhr",
+                           "trinet"]
 KNOWN_ATS_PROVIDERS: frozenset[str] = frozenset(get_args(KnownAtsProvider))
 
 # Reading is wider than writing, so that a row saved by a *newer* release never stops this one loading the

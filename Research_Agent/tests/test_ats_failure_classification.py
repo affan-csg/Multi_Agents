@@ -216,7 +216,8 @@ def test_a_recorded_ats_carries_no_vendor_hint():
 
 
 @pytest.mark.parametrize("html,vendor", [
-    ('<iframe src="https://acme.applytojob.com/apply"></iframe>', "JazzHR"),
+    # A JazzHR board (``acme.applytojob.com``) is read now; JazzHR's own hosts carry no board and stay a hint.
+    ('<script src="https://static.applytojob.com/widget.js"></script>', "JazzHR"),
     ('<a href="https://recruiting.paylocity.com/recruiting/jobs/All/x/Acme">Jobs</a>', "Paylocity"),
     ('<a href="https://jobs.jobvite.com/acme/jobs">Jobs</a>', "Jobvite"),
     ('<script src="https://acme.teamtailor.com/embed.js"></script>', "Teamtailor"),

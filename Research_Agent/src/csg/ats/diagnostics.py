@@ -43,7 +43,7 @@ from dataclasses import dataclass, field
 from typing import Any, Iterator, Optional
 from urllib.parse import urlparse
 
-from . import adp
+from . import adp, gem, jazzhr, trinet
 
 KEY = "_ats_detection"
 VERSION = 1
@@ -93,6 +93,9 @@ class Log:
     ambiguous: list[dict[str, Any]] = field(default_factory=list)
     # Pages opened in a browser (``csg.js_render``) or asked for and not opened, and why.
     renders: list[dict[str, Any]] = field(default_factory=list)
+    # Boards a page of the company's own links whose address does not resemble the company: never its ATS on
+    # the link alone (see ``ats._linked_unmatched_board``), but kept so the record does not say "no board".
+    unmatched: list[dict[str, Any]] = field(default_factory=list)
 
 
 _LOG: ContextVar[Optional[Log]] = ContextVar("csg_ats_detection_log", default=None)
@@ -191,6 +194,24 @@ def note_ambiguous_boards(provider: str, tokens: list[str], address: str) -> Non
     log = _LOG.get()
     if log is not None and len(log.ambiguous) < 4:
         log.ambiguous.append({"provider": provider, "boards": list(tokens)[:6], "page": address})
+
+
+MAX_UNMATCHED_NOTES = 4
+
+
+def note_unmatched_board(provider: str, token: str, address: str) -> None:
+    """A page of the company's own linked a board whose address does not resemble the company."""
+    log = _LOG.get()
+    if log is None or len(log.unmatched) >= MAX_UNMATCHED_NOTES:
+        return
+    if any(e["provider"] == provider and e["token"] == token for e in log.unmatched):
+        return
+    log.unmatched.append({"provider": provider, "token": token[:120], "page": (address or "")[:300]})
+
+
+def unmatched_boards() -> list[dict[str, Any]]:
+    log = _LOG.get()
+    return list(log.unmatched) if log is not None else []
 
 
 MAX_RENDER_NOTES = 8
@@ -349,7 +370,8 @@ async def checked_fetch(
         if count:
             result = READ
         else:
-            result = UNREACHABLE if any(_refused_or_down(s) for s in recorder.statuses) else EMPTY
+            result = UNREACHABLE if (any(_refused_or_down(s) for s in recorder.statuses)
+                                     or getattr(postings, "unreadable", False)) else EMPTY
             if result == UNREACHABLE:
                 postings = _marked_unreadable(postings)
         total = getattr(postings, "reported_total", None)
@@ -440,6 +462,21 @@ _WRITTEN_ADDRESS = re.compile(r"https?://[a-z0-9][a-z0-9.-]*[a-z0-9](?:[/?#][^\s
 MAX_VENDOR_URL = 300
 
 
+def readable_address(vendor: str, address: str) -> bool:
+    """Whether an address of ``vendor`` names a board one of the readers here reads (and so is not a hint)."""
+    url = (address if "://" in address else f"https://{address.lstrip('/')}").replace("&#38;", "&")
+    if vendor == "ADP":
+        return bool(adp.LINK_RE.search(url))
+    if vendor == "Gem":
+        return any(p.search(url) for p in gem.LINK_PATTERNS)
+    if vendor == "JazzHR":
+        return any(m.group(1).lower() not in jazzhr.NOT_A_BOARD
+                   for p in jazzhr.LINK_PATTERNS for m in p.finditer(url))
+    if vendor == "TriNet Hire":
+        return any(p.search(url) for p in trinet.LINK_PATTERNS)
+    return False
+
+
 def vendor_hints(body: str, *, with_url: bool = False) -> list[dict[str, str]]:
     """Unsupported job-board vendors whose address the page itself carries, once each. With ``with_url`` each
     hint also keeps the full address (the ADP ``cid``, the TriNet company), which is what anyone reviewing the
@@ -453,10 +490,10 @@ def vendor_hints(body: str, *, with_url: bool = False) -> list[dict[str, str]]:
             continue
         for name, pattern in UNSUPPORTED_VENDORS:
             if name not in found and pattern.search(host):
-                # ADP's Workforce Now recruitment address with a board id is read (``ats.adp``): it is a board,
-                # not a vendor we cannot read. Every other ADP address (another host, no board id) still is one.
-                if name == "ADP" and adp.LINK_RE.search((address if "://" in address else f"https://{address}")
-                                                         .replace("&#38;", "&")):
+                # A board address Research reads (ADP's Workforce Now recruitment address with a board id, a Gem,
+                # JazzHR or TriNet Hire board) is a board, not a vendor we cannot read. Every other address of
+                # those vendors (another host, a script with no board in it) still is one.
+                if readable_address(name, address):
                     continue
                 found[name] = (host, address)
     hints = [{"vendor": name, "host": host} for name, (host, _) in found.items()]
@@ -637,6 +674,8 @@ def summarize(
         record["ambiguous_boards"] = log.ambiguous
     if log.renders:
         record["renders"] = log.renders
+    if log.unmatched and not recorded_provider:
+        record["unmatched_boards"] = log.unmatched
     if log.dropped:
         record["dropped"] = log.dropped
     if candidate:

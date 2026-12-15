@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<jobs>
+  <publisher>JazzHR</publisher>
+  <publisherurl>https://www.jazzhr.com</publisherurl>
+  <company>My JazzHR Company</company>
+  <job>
+    <id>job_20170224230626_FPYZRT7IELMUEIX3</id>
+    <status>Open</status>
+    <title>Software Engineer</title>
+    <department>Engineering</department>
+    <url>http://myjazzhrsubdomain.applytojob.com/apply/yvcLOyyQsD/Software-Engineer</url>
+    <city>Seattle</city>
+    <state>WA</state>
+    <country>United States</country>
+    <postalcode>98101</postalcode>
+    <type>Full Time</type>
+    <experience>Mid Level</experience>
+    <internalcode>ENG-1</internalcode>
+    <description><![CDATA[<p>Build and ship software.</p>]]></description>
+  </job>
+</jobs>

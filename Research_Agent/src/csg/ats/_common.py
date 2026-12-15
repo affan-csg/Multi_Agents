@@ -29,14 +29,18 @@ class Listing(list):
     """
 
     def __init__(self, postings: Any = (), *, reported_total: Optional[int] = None,
-                 listed: Optional[int] = None, url: Optional[str] = None, unreadable: bool = False) -> None:
+                 listed: Optional[int] = None, url: Optional[str] = None, unreadable: bool = False,
+                 malformed: bool = False) -> None:
         super().__init__(postings)
         self.reported_total = reported_total
         self.listed = len(self) if listed is None else listed
         self.url = url
         # True when the board refused the read, throttled it or was down and nothing came back:
         # an empty listing then says nothing about whether the board has openings.
-        self.unreadable = unreadable
+        self.unreadable = unreadable or malformed
+        # True when the board answered but not in the shape it documents (a page that is not the board, a body
+        # that is not its feed): nothing could be extracted, which says nothing about whether it has openings.
+        self.malformed = malformed
 
     @property
     def complete(self) -> bool:

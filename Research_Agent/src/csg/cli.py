@@ -213,7 +213,9 @@ def redetect_ats(
     domain: list[str] = typer.Option([], "--domain", "-d", help="Only these companies (repeatable)."),
     scope: str = typer.Option(redetect_mod.MISSING_EVIDENCE, "--scope",
                               help="missing_evidence: no record of what detection saw (default); "
-                                   "unconfirmed: every company with no confirmed job signal."),
+                                   "unconfirmed: every company with no confirmed job signal; "
+                                   "adapter_available: those whose careers page links a board Research reads now "
+                                   "(ADP, Gem, JazzHR, TriNet Hire) but was recorded before it could."),
     limit: int = typer.Option(25, "--limit", help="At most this many companies in one invocation."),
     apply: bool = typer.Option(False, "--apply", help="Append the results to the companies. Without it nothing is written."),
     config: Optional[Path] = typer.Option(None, "--config", "-c"),

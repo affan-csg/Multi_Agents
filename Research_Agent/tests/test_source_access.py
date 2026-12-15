@@ -113,8 +113,10 @@ def test_an_unsupported_vendor_is_read_from_the_stored_hint_or_from_the_scripts_
     assert sa.vendor_hint(stored)["vendor"] == "ADP"
     # codoxo.com's record, from before TriNet Hire was a known vendor: only its script host was kept
     older = outcomes([page("https://www.codoxo.com/careers/", 200, script_hosts=["googletagmanager.com", "app.trinethire.com"])])
+    # TriNet Hire boards are read now, and a record that kept only the host cannot say whether the page carried one:
+    # the hint is marked readable, so the company is offered for a re-check (``redetect --scope adapter_available``).
     assert sa.vendor_hint(older) == {"vendor": "TriNet Hire", "host": "app.trinethire.com",
-                                     "page": "https://www.codoxo.com/careers/"}
+                                     "page": "https://www.codoxo.com/careers/", "readable": True}
     assert sa.vendor_hint(older, ats_provider="greenhouse") is None          # a company with an ATS has no "hint"
     assert sa.vendor_hint(outcomes([page("https://x.com", 200, script_hosts=["cdn.jsdelivr.net"])])) is None
 
@@ -261,7 +263,8 @@ def test_a_vendor_address_written_into_a_script_keeps_its_full_address_for_revie
     ('<iframe src="https://acme.jobscore.com/jobs/acme"></iframe>', "JobScore"),
     ('<a href="https://hire.trakstar.com/jobs/fk1">Jobs</a>', "Trakstar Hire"),
     ('<a href="https://acme.freshteam.com/jobs">Jobs</a>', "Freshteam"),
-    ('<a href="https://jobs.gem.com/acme">Jobs</a>', "Gem"),
+    # A Gem board address is read now (``ats.gem``); Gem's host with no board in it is still only a vendor.
+    ('<a href="https://jobs.gem.com/">Jobs</a>', "Gem"),
 ])
 def test_more_recurring_vendors_are_named_by_an_address_the_page_carries(html, vendor):
     assert [h["vendor"] for h in diagnostics.vendor_hints(html)] == [vendor]
@@ -271,8 +274,9 @@ def test_a_named_vendor_is_still_never_a_supported_ats():
     """Naming a vendor is detection only: none of these has an adapter, so none can be an ATS or yield a job."""
     supported = set(ats.ADAPTERS)
     for name, _ in diagnostics.UNSUPPORTED_VENDORS:
-        if name == "ADP":
-            continue            # read at one address form only; ``test_adp_is_only_a_vendor_hint_where_it_is_not_read``
+        if name in ("ADP", "Gem", "JazzHR"):
+            continue            # read at their board addresses only; a hint is any other address of theirs
+            # (``test_adp_is_only_a_vendor_hint_where_it_is_not_read``, ``test_vendor_hints_skip_only_boards_research_reads``)
         assert name.lower().replace(" ", "") not in supported
 
 

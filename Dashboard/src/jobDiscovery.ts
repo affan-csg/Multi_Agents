@@ -418,6 +418,9 @@ export const PROVIDER_NAME: Record<string, string> = {
   recruitee: "Recruitee",
   breezy: "Breezy",
   adp: "ADP Workforce Now",
+  gem: "Gem",
+  jazzhr: "JazzHR",
+  trinet: "TriNet Hire",
 };
 export const CAREERS_PAGE_LABEL = "Careers page";
 export const GOOGLE_SEARCH_LABEL = "Google Search";
