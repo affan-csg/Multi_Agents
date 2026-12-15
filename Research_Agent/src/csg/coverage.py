@@ -54,16 +54,16 @@ _ROLES = (
 # Facts the website usually supplies, so a blocked one leaves them open.
 _FROM_THE_SITE = ("description", "services", "headquarters", "employee_range", "hiring_service_fit",
                   "founded_year", "products", "customers")
-# Otherwise, in the order a staffing pitch needs them.
-_VALUABLE = ("headquarters", "employee_range", "description", "services", "hiring_service_fit",
-             "technology_stack", "hiring_trends", "stated_challenges", "initiatives", "recent_news",
-             "customers", "founders")
+# Otherwise, in the order a staffing pitch needs them: where it works, what it is hiring for and who owns it
+# come before the finance details, so they fit within MAX_FIELDS.
+_VALUABLE = ("headquarters", "operating_locations", "employee_range", "description", "services",
+             "hiring_service_fit", "open_roles", "hiring_trends", "parent_company", "technology_stack",
+             "stated_challenges", "initiatives", "recent_news", "customers", "founders")
 # Then the rest, so nothing is dropped after one try. ``industry`` is left out:
 # the unverified discovery value on it is what scoring reads.
 _ALSO_ASK = ("products", "partnerships", "revenue", "arr", "total_funding", "funding_rounds", "investors",
              "valuation", "company_classification", "business_category", "official_website", "founded_year",
-             "operating_locations", "business_model", "target_customers", "target_industries", "open_roles",
-             "subsidiaries")
+             "business_model", "target_customers", "target_industries", "subsidiaries")
 
 
 def names_line(company: Any) -> str:

@@ -247,3 +247,13 @@ def test_the_newest_record_explains_the_company_and_older_ones_are_kept():
     status = source_access.source_status(outcomes)
     assert status["access"] is None and status["vendor"]["vendor"] == "iCIMS"
     assert outcomes["_ats_detection"] == old
+
+
+def test_a_re_check_keeps_why_no_role_was_confirmed_so_it_can_be_explained_on_its_own():
+    web = Web(pages={"https://acme.com": (200, '<a href="/careers">Careers</a>'),
+                     "https://acme.com/careers": (200, "<h1>Careers</h1><p>Life at Acme.</p>")})
+    record = run(redetect.redetect(web, company("acme.com", "Acme"), now=NOW))
+    result = record["result"]
+    assert "ats_not_detected" in result["causes"] and result["careers_page"]["status"] == "empty"
+    reasons = source_access.explain({db.REDETECTIONS_KEY: {"entries": [record]}}, None, result["hiring_signal"])
+    assert reasons["jobs"]["code"] != source_access.NOT_DETERMINED

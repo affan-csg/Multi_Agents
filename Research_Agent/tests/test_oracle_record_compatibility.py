@@ -48,6 +48,8 @@ def test_one_oracle_company_does_not_break_a_list_of_companies():
     assert sorted(found) == ["example.com", "other.com"]
 
 
-def test_an_unknown_provider_is_still_refused():
+def test_a_value_that_is_not_a_provider_name_is_still_refused():
+    # A well-formed provider name this release does not know loads (see test_ats_provider_compatibility.py);
+    # anything else is still refused.
     with pytest.raises(ValidationError):
-        db.get_company(_Rows(companies=[{**COMPANY_ROW, "ats_provider": "not_a_board"}]), "example.com")
+        db.get_company(_Rows(companies=[{**COMPANY_ROW, "ats_provider": "Not A Board!"}]), "example.com")

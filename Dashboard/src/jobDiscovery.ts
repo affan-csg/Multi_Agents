@@ -10,7 +10,7 @@
  * The labels match Research_Agent/src/csg/job_outcomes.py (a Python test fails on drift).
  */
 
-import type { JobSourceStatus, SourceAccess } from "./agents/research";
+import type { JobSourceReason, JobSourceStatus, SourceAccess } from "./agents/research";
 
 export type JobDiscoveryOutcome =
   | "verified_ats"
@@ -36,6 +36,10 @@ export function isOutcome(value: unknown): value is JobDiscoveryOutcome {
 
 /** Said wherever a company has no verified role and its own sources did not say it has none. */
 export const NOT_A_ZERO = "This is not a confirmed zero: whether the company is hiring is unknown.";
+
+/** Jobs reasons that already say whether roles were seen (a confirmed zero, or roles a re-check verified but that are
+ *  not applied yet), so "not a confirmed zero" would contradict them. */
+const SAYS_WHETHER_HIRING: ReadonlySet<string> = new Set(["no_open_positions", "roles_found_on_recheck"]);
 
 /** Tooltip for a list row, which carries the hiring signal but not the full ledger. */
 export const UNCONFIRMED_JOBS_HINT =
@@ -93,6 +97,8 @@ export interface JobDiscoveryInput {
   verified?: number;
   /** Why the company's sources could not be read, from the API's `job_source_status.access`. */
   source_access?: SourceAccess | null;
+  /** Why no open role is confirmed, from the API's `job_source_status.reasons.jobs` (absent from an older API). */
+  reason?: JobSourceReason | null;
 }
 
 const LEADING_SLUG = /^\s*outcome=([a-z_]+)\s*(?:;\s*)?/;
@@ -194,6 +200,19 @@ export function isWebAddress(value: string | null | undefined): value is string 
   return typeof value === "string" && /^https?:\/\//i.test(value);
 }
 
+/** Where a reason rests: the stored address and HTTP status, when the record has them. */
+export function reasonSource(reason: Pick<JobSourceReason, "url" | "http_status">): string {
+  if (reason.url) return ` Source: ${reason.url}${reason.http_status ? ` (HTTP ${reason.http_status})` : ""}.`;
+  return reason.http_status ? ` HTTP status: ${reason.http_status}.` : "";
+}
+
+/** Label and tooltip for a reason from the API (`job_source_reason` / `job_source_status.reasons`). A jobs
+ *  reason other than a confirmed "no open positions" is never a confirmed zero, and its tooltip says so. */
+export function reasonChip(reason: JobSourceReason, opts: { jobs?: boolean } = {}): { label: string; title: string } {
+  const zero = opts.jobs && !SAYS_WHETHER_HIRING.has(reason.code) ? ` ${NOT_A_ZERO}` : "";
+  return { label: reason.label, title: `${reason.detail}${reasonSource(reason)}${zero}`.trim() };
+}
+
 /** Tooltip and label for the chip that replaces "ATS unknown" when the cause is known. */
 export function sourceAccessChip(access: SourceAccess): { label: string; title: string } {
   return {
@@ -254,13 +273,24 @@ export function jobDiscoveryView(input: JobDiscoveryInput): JobDiscoveryView {
       detail: `A technical error stopped job discovery before it could finish. ${NOT_A_ZERO}${leads}`,
     };
   }
+  const reason = input.reason ?? null;
   if (outcome === "incomplete_sources_inaccessible" && input.source_access) {
     const access = input.source_access;
     return {
       ...base, access, kind: "blocked", tone: "warn",
-      headline: `${access.kind === "job_board" ? "Job board" : "Careers site"} not read: ${access.label}`,
+      headline: reason?.inaccessible
+        ? reason.label
+        : `${access.kind === "job_board" ? "Job board" : "Careers site"} not read: ${access.label}`,
       detail: `${access.reason} ${NOT_A_ZERO}${leads}`,
       reasons: blockedReasons(access),
+    };
+  }
+  if (outcome === "incomplete_sources_inaccessible" && reason) {
+    return {
+      ...base, kind: "incomplete", tone: "warn",
+      headline: reason.label,
+      detail: `${reason.detail}${reasonSource(reason)} ${NOT_A_ZERO}${leads}`,
+      reasons: reasons.length ? reasons : [reason.detail],
     };
   }
   if (outcome === "incomplete_sources_inaccessible") {
@@ -296,6 +326,14 @@ export function jobDiscoveryView(input: JobDiscoveryInput): JobDiscoveryView {
       ...base, kind: "none_legacy", tone: "neutral",
       headline: "No open roles",
       detail: `A source of the company's own was read and lists no open roles.${leads}`,
+    };
+  }
+  if (reason) {
+    // An older run's ledger said nothing, but the stored detection record can still say why.
+    return {
+      ...base, kind: "unknown_legacy", tone: "warn",
+      headline: reason.label,
+      detail: `${reason.detail}${reasonSource(reason)}${SAYS_WHETHER_HIRING.has(reason.code) ? "" : ` ${NOT_A_ZERO}`}${leads}`,
     };
   }
   return {
@@ -462,14 +500,17 @@ export function atsCandidate(input: {
   };
 }
 
-/** What the ATS chip of a company with no ATS and no confirmed job signal says, most specific cause first: the
- *  source that refused or could not be shown ("Blocked (403)"), else the vendor or board its pages show
- *  ("ADP (not supported)", "Rippling (unconfirmed)"), else that nothing identified one. */
+/** What the ATS chip of a company with no ATS and no confirmed job signal says: the API's reason when it sent one
+ *  ("Careers page blocked (403)", "ATS board ownership unconfirmed (Lever)", "ATS not identified", ...); from an
+ *  older API, the source that refused or could not be shown, else the vendor or board its pages show, else that
+ *  nothing identified one. */
 export function unknownAtsChip(input: {
   ats_provider?: string | null;
   research_outcomes?: Record<string, unknown> | null;
   job_source_status?: JobSourceStatus | null;
 }): { label: string; title: string } {
+  const reason = input.ats_provider ? null : input.job_source_status?.reasons?.ats;
+  if (reason) return reasonChip(reason);
   const access = input.job_source_status?.access;
   if (access) return sourceAccessChip(access);
   const candidate = atsCandidate(input);

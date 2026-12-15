@@ -8,14 +8,44 @@ When they arrive, this file moves to csg/core/models.py unchanged.
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
-from typing import Any, Literal, Optional
+from typing import Annotated, Any, Literal, Optional, get_args
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import AfterValidator, BaseModel, Field, field_validator
 
 Tier = Literal["A", "B", "C", "D"]
-AtsProvider = Literal["greenhouse", "lever", "ashby", "workday", "smartrecruiters", "workable", "bamboohr", "rippling", "oracle",
-                      "ukg", "recruitee", "breezy", "adp"]
+# The job boards this release can read. A provider is only ever *written* from this list (detection hands
+# out ``ats.ADAPTERS`` keys, and a guard test keeps the two equal).
+KnownAtsProvider = Literal["greenhouse", "lever", "ashby", "workday", "smartrecruiters", "workable", "bamboohr",
+                           "rippling", "oracle", "ukg", "recruitee", "breezy", "adp"]
+KNOWN_ATS_PROVIDERS: frozenset[str] = frozenset(get_args(KnownAtsProvider))
+
+# Reading is wider than writing, so that a row saved by a *newer* release never stops this one loading the
+# company, its postings, a checkpoint or a snapshot (the failure every earlier provider needed a separate
+# "compatibility release" to avoid; ADP shipped without one, see tests/test_ats_provider_compatibility.py).
+# A provider this release does not know is kept exactly as stored, so saving the record again does not erase
+# it, and is never read: every adapter lookup is guarded by ``provider in ats.ADAPTERS``. Only a well-formed
+# provider name is accepted; anything else is still refused, and so are the words job postings use for
+# "no ATS" (``source``), which must never be mistaken for a board.
+_PROVIDER_NAME = re.compile(r"[a-z][a-z0-9_-]{1,39}")
+_NOT_A_PROVIDER = frozenset({"ats", "careers_page", "web_search", "unknown", "none", "null"})
+
+
+def _ats_provider(value: str) -> str:
+    if value in KNOWN_ATS_PROVIDERS:
+        return value
+    if value in _NOT_A_PROVIDER or not _PROVIDER_NAME.fullmatch(value):
+        raise ValueError(f"not a job-board provider: {value[:60]!r}")
+    return value
+
+
+AtsProvider = Annotated[str, AfterValidator(_ats_provider)]
+
+
+def is_known_ats_provider(value: Optional[str]) -> bool:
+    """Whether this release can read boards from ``value`` (as opposed to keeping a newer release's value)."""
+    return value in KNOWN_ATS_PROVIDERS
 
 # Where a JobPosting's data actually came from when no ATS adapter is
 # involved -- careers-page HTML scraping or web search discovery (see

@@ -142,6 +142,12 @@ async def redetect(fetcher: Any, company: Any, *, now: Optional[datetime] = None
             "verified": len(counted), "unverified": result.unverified,
             "postings": [_posting_summary(p) for p in counted[:MAX_POSTINGS_KEPT]],
             "notes": (result.notes or "")[:MAX_NOTE] or None,
+            # Why no role was confirmed and what the careers page showed, so this re-check can be explained on its
+            # own (the run's ledger describes sources read before it).
+            "causes": (getattr(result, "ledger", None) or {}).get("causes") or None,
+            "careers_page": {k: v for k, v in (((getattr(result, "ledger", None) or {}).get("stages") or {})
+                                               .get("careers_page") or {}).items() if k in ("status", "states_none")}
+                            or None,
         },
     })
     record["result"] = {k: v for k, v in record["result"].items() if v not in (None, "", [])}

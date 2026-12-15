@@ -81,3 +81,35 @@ jobs:
         # Known pre-existing failure in src/pages/research/UsageTab.tsx; drop continue-on-error once fixed.
         run: npx tsc -b --noEmit
         continue-on-error: true
+
+  research-worker-image:
+    # Builds the image Cloud Run runs as multi-agents-research-worker (and multi-agents), the same way Cloud Build
+    # does (cloudbuild.yaml: docker build --no-cache . -f Dockerfile), then checks its Chromium. Nothing is pushed or
+    # deployed, no secret is used, and the checks run with --network none: pages come from servers inside the
+    # container, and no research, Gemini or Hunter call is made.
+    name: Research Worker image (Chromium check)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the production image
+        # The Dockerfile's last build step runs `python -m csg.js_render` as the image's own user, so the build
+        # itself fails if that user cannot start Chromium.
+        run: >-
+          docker build --no-cache
+          --build-arg "SOURCE_COMMIT=${{ github.sha }}"
+          --build-arg "BUILD_ID=ci-${{ github.run_id }}"
+          --build-arg "BUILD_TIMESTAMP=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          --tag research-worker:ci
+          . -f Dockerfile
+      - name: Start Chromium inside the image
+        run: docker run --rm --network none research-worker:ci python -m csg.js_render
+      - name: Render a script-drawn page and check that failures are safe
+        run: >-
+          docker run --rm --network none
+          -v "$PWD/scripts/ci:/ci:ro"
+          research-worker:ci python /ci/worker_browser_smoke.py
+      - name: Check the worker's entry point loads in the image
+        run: docker run --rm --network none research-worker:ci python -c "import csg.worker"

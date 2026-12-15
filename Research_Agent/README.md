@@ -298,8 +298,12 @@ or "no open roles". What recovers a source, in the order it is tried and never b
   `playwright install chromium`, `RESEARCH_JS_RENDER`): a careers page that is nearly all script, or a careers
   page that showed no board anywhere, is opened once in a headless browser and read like any other page
   (same links, same ownership checks, at most 3 per company). Never a host that has refused us, a page
-  robots.txt disallows, a bare IP or internal name, or a redirect to another site. Without a browser the page
-  stays "JavaScript required" and the record says no browser ran.
+  robots.txt disallows, a bare IP or internal name, or a redirect to another site. Every connection the browser
+  makes, each redirect hop and every script or data call included, goes through `egress.py`, a proxy on
+  127.0.0.1 that resolves the name once, refuses any non-public answer and connects to the address it checked.
+  The ordinary page fetcher (`http.py`, httpx) is not behind this proxy: it follows redirects without checking
+  the address they resolve to. Without a browser the page stays "JavaScript required" and the record says no
+  browser ran.
 - **Older companies** with no record of why they have no ATS: `csg redetect-ats` (dry run by default; `--run`,
   `--domain`, `--scope`, `--limit`, `--apply`) reads their sources again with plain HTTP, no model and no
   Hunter, and **appends** the result to `research_outcomes._ats_redetections` (the newest 10 are kept). The

@@ -198,6 +198,5 @@ def test_a_board_only_a_research_source_or_a_guess_names_is_never_accepted():
 
 
 def test_the_provider_is_one_the_models_and_the_dashboard_names_know():
-    import typing
-    from csg.models import AtsProvider
-    assert "adp" in typing.get_args(AtsProvider) and "adp" in ats.ADAPTERS
+    from csg.models import KNOWN_ATS_PROVIDERS
+    assert "adp" in KNOWN_ATS_PROVIDERS and "adp" in ats.ADAPTERS

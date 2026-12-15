@@ -1171,6 +1171,30 @@ def delete_run(run_id: str) -> dict[str, Any]:
     return result
 
 
+def _needs_reason(row: dict[str, Any]) -> bool:
+    return not row.get("ats_provider") or row.get("hiring_signal") != "confirmed"
+
+
+def _job_source_reasons(conn: Any, rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Why each listed company has no confirmed ATS or job signal (``source_access.explain``), read from the
+    stored evidence of only the companies that need one. A store that cannot be read leaves the rows without a
+    reason (the Dashboard then says it was not determined); it never fails the list."""
+    wanted = [r["domain"] for r in rows if _needs_reason(r)]
+    if not wanted:
+        return {}
+    try:
+        evidence = db.job_source_evidence(conn, wanted)
+    except Exception:
+        logger.warning("job source evidence could not be read for the company list", exc_info=True)
+        return {}
+    found: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        if row["domain"] in evidence:
+            found[row["domain"]] = source_access.explain(evidence[row["domain"]], row.get("ats_provider"),
+                                                         row.get("hiring_signal"))
+    return found
+
+
 @app.get("/runs/{run_id}/companies")
 def run_companies(
     run_id: str,
@@ -1221,10 +1245,12 @@ def run_companies(
             rows = filtered
 
         assessments = db.latest_research_assessment_summaries(conn, [row["domain"] for row in rows])
+        reasons = _job_source_reasons(conn, rows)
         return [
             {
                 **row,
                 "research_assessment": assessments.get(row["domain"]),
+                "job_source_reason": reasons.get(row["domain"]),
             }
             for row in rows
         ]
@@ -1302,7 +1328,8 @@ def company_detail(run_id: str, domain: str) -> dict[str, Any]:
         company_payload = company.model_dump()
         # Why this company's job sources could not be read (blocked, throttled, script-rendered, an unsupported
         # vendor), worked out from the stored detection record each time it is shown; nothing is stored.
-        source_state = source_access.source_status(company_payload.get("research_outcomes"), company.ats_provider)
+        source_state = source_access.source_status(company_payload.get("research_outcomes"), company.ats_provider,
+                                                   getattr(company, "hiring_signal", None))
         company_payload["research_outcomes"] = present_stored_enrichment_summary(
             company_payload.get("research_outcomes") or {},
         )
@@ -1916,7 +1943,17 @@ def run_analytics(run_id: str) -> dict[str, Any]:
     conn = db.connect()
     try:
         rows = db.all_scores(conn) if run_id == "all" else db.get_scores(conn, run_id)
-        return _aggregate_analytics(rows, run_id)
+        result = _aggregate_analytics(rows, run_id)
+        # A point at zero open roles says why, when no role was confirmed (the same reason the company list shows).
+        unconfirmed = [p for p in result["scatter"] if not p.get("reqs") and p.get("hiring_signal") != "confirmed"]
+        if unconfirmed:
+            by_domain = {r["domain"]: r for r in rows}
+            reasons = _job_source_reasons(conn, [by_domain[p["domain"]] for p in unconfirmed if p["domain"] in by_domain])
+            for point in unconfirmed:
+                jobs = (reasons.get(point["domain"]) or {}).get("jobs")
+                if jobs:
+                    point["jobs_reason"] = {"code": jobs["code"], "label": jobs["label"]}
+        return result
     finally:
         conn.close()
 

@@ -98,6 +98,7 @@ export function CompanyDetail({ runId, domain, busy, onBack, onQualify, onContac
     research_outcomes: company.research_outcomes as Record<string, unknown> | null,
     verified: postings.length,
     source_access: detail.job_source_status?.access ?? null,
+    reason: detail.job_source_status?.reasons?.jobs ?? null,
   };
   const unknownChip = unknownAtsChip({
     ats_provider: company.ats_provider,
@@ -136,9 +137,10 @@ export function CompanyDetail({ runId, domain, busy, onBack, onQualify, onContac
               )}
               {!company.ats_provider && company.hiring_signal === "unknown" ? (
                 <span
-                  className={`meta-chip${detail.job_source_status?.access ? " meta-chip--blocked" : ""}`}
+                  className={`meta-chip${(detail.job_source_status?.reasons?.ats?.inaccessible ?? detail.job_source_status?.access)
+                    ? " meta-chip--blocked" : ""}`}
                   title={unknownChip.title}
-                  data-source-status={detail.job_source_status?.access?.status}
+                  data-source-status={detail.job_source_status?.reasons?.ats?.code ?? detail.job_source_status?.access?.status}
                 >
                   <Icon name="chart" size={14} />
                   {unknownChip.label}
