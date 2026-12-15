@@ -375,10 +375,19 @@ async def render(fetcher: Any, url: str, *, why: str) -> Rendered:
     """Ask for one page to be rendered, if every rule above allows it, and record what came of it.
     ``why`` says what asked (``script_drawn`` page, or ``no_board_found``)."""
     from .ats import diagnostics
+    # A page this record already had drawn (detection opens a script-drawn careers page, then job discovery reads
+    # the same page) is read from that drawing: asking again would only meet the render limit.
+    earlier = diagnostics.drawn_before(url)
+    if earlier is not None:
+        return earlier
     result = await _render(fetcher, url)
     try:
+        if result.ok:
+            diagnostics.remember_drawn(url, result)
+        hints = diagnostics.vendor_hints(result.html, with_url=True) if result.ok else None
         diagnostics.note_render(url, result.state, why=why, status=result.status or None,
-                                detail=result.detail or None, chars=len(result.html) if result.html else None)
+                                detail=result.detail or None, chars=len(result.html) if result.html else None,
+                                hints=hints or None)
         if result.state == REFUSED:
             diagnostics.note_host_status(url, result.status)
     except Exception:

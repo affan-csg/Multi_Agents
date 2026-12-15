@@ -8,7 +8,9 @@ A guessed board's openings count only when the board itself shows whose it is:
 2. its openings give the company's web address; or
 3. its page links to the company's website; or
 4. the name it publishes is the company's -- for Greenhouse and Oracle, and
-   elsewhere only when that name is more than one word.
+   elsewhere only when that name is more than one word. A corporate suffix
+   ("Inc", "LLC") on either name is not part of the name: Rippling publishes
+   "Bark Technologies, Inc" for Bark Technologies.
 
 A board that declares somebody else's website is refused unless its openings
 give the company's own address. A board linked from the company's site needs
@@ -84,11 +86,24 @@ async def _published_name(fetcher: Any, provider: str, token: str) -> str:
     if provider == "workable":
         status, data = await fetcher.get_json(f"https://apply.workable.com/api/v1/widget/accounts/{token}")
         return str(data.get("name") or "") if status == 200 and isinstance(data, dict) else ""
+    if provider == "rippling":
+        # The board page embeds its own record (``__NEXT_DATA__`` ``props.pageProps.apiData.jobBoard``) with the
+        # ``companyName`` the customer set up; it publishes no website. Checked 2026-12-15 on live boards.
+        from . import rippling
+        status, body = await fetcher.get(_BOARD_PAGES["rippling"].format(token))
+        return rippling.company_name(body) if status == 200 and body else ""
     return ""
 
 
-def _squash(value: Any) -> str:
-    return re.sub(r"[^a-z0-9]", "", str(value or "").lower())
+# Corporate suffixes are not part of a name: "Bark Technologies, Inc" is Bark Technologies.
+_SUFFIXES = {"inc", "incorporated", "llc", "ltd", "limited", "corp", "corporation", "co", "plc", "gmbh"}
+
+
+def _name_words(value: Any) -> list[str]:
+    words = re.findall(r"[a-z0-9]+", str(value or "").lower())
+    while words and words[-1] in _SUFFIXES:
+        words.pop()
+    return words
 
 
 async def proof(
@@ -114,7 +129,7 @@ async def proof(
                 return NAME
         return None
     # Anyone can open an account called by one common word.
-    published = _squash(await _published_name(fetcher, provider, token))
-    if published and any(len(n.split()) > 1 and _squash(n) == published for n in names):
+    published = "".join(_name_words(await _published_name(fetcher, provider, token)))
+    if published and any(len(_name_words(n)) > 1 and "".join(_name_words(n)) == published for n in names):
         return NAME
     return None

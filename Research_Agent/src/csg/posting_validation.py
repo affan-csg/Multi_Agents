@@ -48,6 +48,11 @@ _STANDING = re.compile(
     r"|do(?:n'?t| not) see (?:a|the|your) (?:role|position|job|fit)|evergreen)\b", re.I)
 
 
+def is_standing_entry(title: Any) -> bool:
+    """The entry invites applications without a particular vacancy ("General Application", "Talent Community")."""
+    return bool(_STANDING.search(str(title or "")))
+
+
 def _parse_datetime(value: Any) -> datetime | None:
     if not isinstance(value, str) or not value.strip():
         return None
@@ -115,7 +120,7 @@ def activity(posting: JobPosting, now: datetime | None = None) -> Activity:
     if (validation.get("ownership") != "verified" or validation.get("current") != "verified"
             or source not in _LIVE_SOURCES):
         return result(UNCERTAIN, "never confirmed open on the employer's own source")
-    if _STANDING.search(posting.title or ""):
+    if is_standing_entry(posting.title):
         return result(UNCERTAIN, "a standing talent-pool or general-application entry, not a vacancy")
 
     observed = _parse_datetime(validation.get("listing_fetched_at"))

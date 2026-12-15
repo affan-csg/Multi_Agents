@@ -96,6 +96,10 @@ class Log:
     # Boards a page of the company's own links whose address does not resemble the company: never its ATS on
     # the link alone (see ``ats._linked_unmatched_board``), but kept so the record does not say "no board".
     unmatched: list[dict[str, Any]] = field(default_factory=list)
+    # What a page opened in a browser drew, by address, for this record only (never stored): a page detection
+    # already opened is read again from here by job discovery instead of being asked for a second time, which the
+    # render limit would refuse, leaving job discovery to read the empty script shell.
+    drawn: dict[str, Any] = field(default_factory=dict, repr=False)
 
 
 _LOG: ContextVar[Optional[Log]] = ContextVar("csg_ats_detection_log", default=None)
@@ -218,13 +222,28 @@ MAX_RENDER_NOTES = 8
 
 
 def note_render(url: str, state: str, *, why: str, status: Optional[int] = None, detail: Optional[str] = None,
-                chars: Optional[int] = None) -> None:
-    """A page that was opened in a browser, or was asked for and not opened (``state`` says which)."""
+                chars: Optional[int] = None, hints: Optional[list[dict[str, str]]] = None) -> None:
+    """A page that was opened in a browser, or was asked for and not opened (``state`` says which). ``hints``:
+    unsupported job-board vendors whose address the drawn page carries (``vendor_hints``)."""
     log = _LOG.get()
     if log is None or len(log.renders) >= MAX_RENDER_NOTES:
         return
-    entry = {"url": url[:300], "state": state, "why": why, "status": status, "detail": detail, "chars": chars}
+    entry = {"url": url[:300], "state": state, "why": why, "status": status, "detail": detail, "chars": chars,
+             "vendor_hints": hints[:4] if hints else None}
     log.renders.append({k: v for k, v in entry.items() if v is not None})
+
+
+def remember_drawn(url: str, rendered: Any) -> None:
+    """Keep what a browser drew for ``url`` for the rest of this record (``drawn``)."""
+    log = _LOG.get()
+    if log is not None:
+        log.drawn[url[:300]] = rendered
+
+
+def drawn_before(url: str) -> Any:
+    """What a browser already drew for ``url`` in this record, or None."""
+    log = _LOG.get()
+    return log.drawn.get(url[:300]) if log is not None else None
 
 
 def render_count() -> int:
@@ -452,6 +471,9 @@ UNSUPPORTED_VENDORS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
         ("BrassRing", r"(?:^|\.)brassring\.com$"),
         ("isolved Hire", r"(?:^|\.)isolvedhire\.com$"),
         ("Homerun", r"^[a-z0-9-]+\.homerun\.co$"),
+        # PrismHR's hosted hiring site, one sub-domain per customer (Flywheel links
+        # flywheel-exchange-inc.prismhr-hire.com from its careers page; seen 2026-12-15).
+        ("PrismHR Hire", r"^[a-z0-9-]+\.prismhr-hire\.com$"),
     ))
 _ADDRESS = re.compile(r"(?:href|src|action|data-src)\s*=\s*[\"']([^\"']+)", re.I)
 
@@ -459,6 +481,9 @@ _ADDRESS = re.compile(r"(?:href|src|action|data-src)\s*=\s*[\"']([^\"']+)", re.I
 # A full address written into a script or a JSON blob the page carries ("https://workforcenow.adp.com/...").
 # It must have its scheme: a vendor named in prose, or a bare "icims.com", is never a hint.
 _WRITTEN_ADDRESS = re.compile(r"https?://[a-z0-9][a-z0-9.-]*[a-z0-9](?:[/?#][^\s\"'<>)\\]*)?", re.I)
+# A protocol-relative address written whole inside quotes in a script (``window.Jobvite = { baseUrl:
+# '//jobs.jobvite.com' }``): the quotes and the leading slashes make it an address, never prose.
+_QUOTED_RELATIVE_ADDRESS = re.compile(r"[\"'](//[a-z0-9][a-z0-9-]*(?:\.[a-z0-9-]+)+(?:/[^\s\"'<>]*)?)[\"']", re.I)
 MAX_VENDOR_URL = 300
 
 
@@ -483,7 +508,7 @@ def vendor_hints(body: str, *, with_url: bool = False) -> list[dict[str, str]]:
     page by hand, or building a reader for that vendor, needs and what the host alone loses."""
     text = (body or "").replace("\\/", "/")
     found: dict[str, tuple[str, str]] = {}
-    for address in [*_ADDRESS.findall(text), *_WRITTEN_ADDRESS.findall(text)]:
+    for address in [*_ADDRESS.findall(text), *_WRITTEN_ADDRESS.findall(text), *_QUOTED_RELATIVE_ADDRESS.findall(text)]:
         host = (urlparse(address if "://" in address or address.startswith("//") else f"//{address}"
                          ).hostname or "").lower()
         if not host:
@@ -623,6 +648,14 @@ def _candidate(log: Log, ats_result: Optional[tuple], ledger: dict[str, Any]) ->
         if detected_by == "token_probe" and status == "unproven":
             return {"provider": provider, "token": token, "detected_by": detected_by,
                     "state": "unproven_openings", "listed": stage.get("listed")}
+        proof = (stage.get("verification") or {}).get("ownership_proof") if isinstance(
+            stage.get("verification"), dict) else None
+        if detected_by in ("token_probe", "cited_source") and status == "empty" and proof:
+            # The board itself shows it is the company's (``ats.ownership``) and lists nothing. Not the company's
+            # ATS of record (an empty board nothing of its own links says nothing about hiring), but not a board
+            # of unknown owner either.
+            return {"provider": provider, "token": token, "detected_by": detected_by,
+                    "state": "owned_empty", "proof": proof}
         if detected_by == "cited_source":
             return {"provider": provider, "token": token, "detected_by": detected_by,
                     "state": "cited_empty" if status == "empty" else "cited_unproven"}
@@ -661,6 +694,10 @@ def summarize(
                               "attempts": log.attempts, "pages": log.pages}
     hint = next(({**h, "page": page.get("url")} for page in log.pages
                  for h in page.get("vendor_hints") or []), None)
+    # A page that carries the vendor's address only once its script has run (a careers app that loads the
+    # vendor's script or names its address in its own code) shows it in the browser's copy of the page.
+    hint = hint or next(({**h, "page": drawn.get("url"), "rendered": True} for drawn in log.renders
+                         for h in drawn.get("vendor_hints") or []), None)
     if hint and not recorded_provider:
         record["ats_vendor_hint"] = hint
     if log.not_a_board:

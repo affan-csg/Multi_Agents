@@ -39,9 +39,13 @@ an optional headless browser (js_render.py) opens such a page where one is
 installed, and a page it cannot open is reported as "JavaScript required".
 This is why several other major providers remain unsupported despite being common:
   - iCIMS, Taleo, Jobvite: no reliable public, unauthenticated API found on
-    research, and (for Taleo/Jobvite) no confirmable live tenant to even
-    validate a URL pattern against -- unlike every supported provider here,
-    none of these three could be verified against real data.
+    research, and (for Taleo) no confirmable live tenant to even validate a
+    URL pattern against. Jobvite: a live tenant's public list page
+    (jobs.jobvite.com/<tenant>/jobs) was seen server-rendered in December
+    2026, but Jobvite documents no public feed for it (its documented API
+    needs the customer's key), and the careers site seen names only Jobvite's
+    host, not the tenant, so the tenant would have to come from a cited link
+    or a guess. It stays detection-only (``diagnostics.UNSUPPORTED_VENDORS``).
   - Phenom (a large, growing share of enterprise career sites, e.g. CVS
     Health, United Airlines): entirely client-side JS-rendered with no
     static HTML or API signal, confirmed by inspecting a real live tenant.
@@ -498,6 +502,16 @@ async def _scan_body_for_board(
                                                     step="careers_page", address=url):
                     return provider, token, "careers_page", url
 
+    # Workable's embed widget names the account by its number, not by a link (``whr_embed(667508, {...})`` after
+    # Workable's embed.js). Like an ADP cid it names no company, so the embed on the company's own page is the whole
+    # proof: one account, embedded by a page of the company's. A page that embeds several proves none of them.
+    embedded = workable.embedded_accounts(body)
+    if len(embedded) == 1 and await diagnostics.checked_verify(
+            fetcher, workable, "workable", embedded[0], step="careers_page", address=url):
+        return "workable", embedded[0], "careers_page", url
+    if len(embedded) > 1:
+        diagnostics.note_ambiguous_boards("workable", embedded, url)
+
     for m in workday.LINK_RE.finditer(body):
         tenant, shard, site = m.group(1), m.group(2), m.group(3)
         token = workday.encode_token(tenant, shard, site)
@@ -779,18 +793,21 @@ async def _detect(
         return found
 
     # --- 2. token probe (not applicable to Workday -- shard is unguessable) ---
-    probed = await _probe_boards(fetcher, domain, name, aliases, hint_tokens)
-    if probed:
+    probed, strong = await _probe_boards_ranked(fetcher, domain, name, aliases, hint_tokens)
+    if probed and strong:
         return probed
 
-    # --- 3. nothing static, linked or guessed: a careers page that was read and showed no board may draw it
-    # with script. The one or two likeliest pages are opened in a browser (if one can be) and scanned like any
-    # page of the company's own. Never on a refused page, never on a host that has refused us. ---
+    # --- 3. nothing static, linked or guessed with openings shown to be the company's: a careers page that was
+    # read and showed no board may draw it with script. The one or two likeliest pages are opened in a browser (if
+    # one can be) and scanned like any page of the company's own. Never on a refused page, never on a host that
+    # has refused us. A guessed board that is empty, or that nothing shows is the company's, does not stop this:
+    # the board the company's own page draws is a better answer than a name that happened to answer. ---
     found = await _scan_rendered_pages(fetcher, owned, domain, name, aliases)
     if found:
         return found
     # A page drawn in the browser may have linked a board under another name: it gets the same check as 1g.
-    return await _linked_unmatched_board(fetcher, domain, name, owned)
+    found = await _linked_unmatched_board(fetcher, domain, name, owned)
+    return found or probed
 
 
 def _careers_path(url: str) -> bool:
@@ -926,11 +943,20 @@ async def _probe_boards(
     fetcher: Fetcher, domain: str, name: Optional[str], aliases: tuple[str, ...] = (),
     hint_tokens: tuple[str, ...] = (),
 ) -> Optional[tuple[AtsProvider, str, str, Optional[str]]]:
-    """Try every guessed token. A board that shows it is this company's beats
-    one that does not; then a board with openings beats an empty one, and among
+    return (await _probe_boards_ranked(fetcher, domain, name, aliases, hint_tokens))[0]
+
+
+async def _probe_boards_ranked(
+    fetcher: Fetcher, domain: str, name: Optional[str], aliases: tuple[str, ...] = (),
+    hint_tokens: tuple[str, ...] = (),
+) -> tuple[Optional[tuple[AtsProvider, str, str, Optional[str]]], bool]:
+    """Try every guessed token. A board that shows it is this company's (even an
+    empty one) beats one that does not; then a board with openings beats an empty one, and among
     those the most specific (longest) token wins: ``scaleai`` over an unused
     ``scale``. A board that proves nothing is still returned, for the caller to
-    treat as unconfirmed."""
+    treat as unconfirmed. Also says whether the board both shows it is the company's
+    and lists openings (``strong``): only such a board makes opening the careers page
+    in a browser unnecessary."""
     owned = (domain, *aliases)
     tokens: list[str] = []
     for d in owned:
@@ -953,13 +979,17 @@ async def _probe_boards(
             except Exception:
                 postings = []
             listed = len(postings)
-            proven = bool(listed) and await ownership.proof(
-                fetcher, provider, token, owned, [name or ""], postings) is not None
+            # An empty board is asked too: one that names the company's website as its own (or whose page links
+            # the company) is the company's even with nothing listed, and beats an empty guess that shows nothing,
+            # or one that names another company's website.
+            proven = await ownership.proof(fetcher, provider, token, owned, [name or ""], postings) is not None
             order += 1
             rank = (int(proven), 1 if listed else 0, len(token) if listed else 0, -order)
             if best is None or rank > best[0]:
                 best = (rank, provider, token)
-    return (best[1], best[2], "token_probe", None) if best else None
+    if not best:
+        return None, False
+    return (best[1], best[2], "token_probe", None), bool(best[0][0] and best[0][1])
 
 
 async def fetch_postings(
