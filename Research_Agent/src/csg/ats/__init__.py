@@ -1,7 +1,7 @@
 """ATS detection and req fetching.
 
-Thirteen providers: greenhouse, lever, ashby, workday, smartrecruiters,
-workable, bamboohr, rippling, oracle, ukg, recruitee, breezy, adp. Adding a new one means: a provider module with
+Sixteen providers: greenhouse, lever, ashby, workday, smartrecruiters,
+workable, bamboohr, rippling, oracle, ukg, recruitee, breezy, adp, gem, jazzhr, trinet. Adding a new one means: a provider module with
 verify()/fetch(), an entry in ADAPTERS, a BOARD_LINK_PATTERNS regex (if it
 has a stable board URL to recognize in HTML), and PROBEABLE_PROVIDERS only
 if a guessed token can be verified with a trustworthy "not found" signal
@@ -58,6 +58,8 @@ from __future__ import annotations
 import difflib
 import hashlib
 import re
+from html import unescape as html_unescape
+from contextvars import ContextVar
 from typing import Iterable, Optional
 from urllib.parse import urlparse
 
@@ -66,8 +68,8 @@ from ..aliases import official_aliases, stored_aliases
 from ..http import Fetcher
 from ..models import AtsProvider, Company, JobPosting
 from . import (
-    adp, ashby, bamboohr, breezy, diagnostics, greenhouse, lever, oracle, ownership, recruitee, rippling,
-    smartrecruiters, ukg, workable, workday,
+    adp, ashby, bamboohr, breezy, diagnostics, gem, greenhouse, jazzhr, lever, oracle, ownership, recruitee,
+    rippling, smartrecruiters, trinet, ukg, workable, workday,
 )
 
 ADAPTERS = {
@@ -84,6 +86,9 @@ ADAPTERS = {
     "recruitee": recruitee,
     "breezy": breezy,
     "adp": adp,
+    "gem": gem,
+    "jazzhr": jazzhr,
+    "trinet": trinet,
 }
 
 # Providers whose board address the vendor provisions for a paying customer (a Workday
@@ -140,6 +145,10 @@ BOARD_LINK_PATTERNS: dict[str, list[re.Pattern[str]]] = {
     ],
     "recruitee": [re.compile(r"([a-zA-Z0-9_-]+)\.recruitee\.com", re.I)],
     "breezy": [re.compile(r"([a-zA-Z0-9_-]+)\.breezy\.hr", re.I)],
+    # Read only from a link a page carries: none of these three can be probed (see their modules).
+    "gem": gem.LINK_PATTERNS,
+    "jazzhr": jazzhr.LINK_PATTERNS,
+    "trinet": trinet.LINK_PATTERNS,
 }
 
 CAREERS_PATHS = ["", "/careers", "/careers/", "/jobs", "/about/careers", "/company/careers", "/join-us"]
@@ -198,6 +207,16 @@ _CAREERS_LINK_TEXT = re.compile(
     r"^(?:careers?|jobs?|join(?:\s+(?:us|our\s+team|the\s+team))?|work\s+(?:with|for)\s+us|we(?:'|’)?re\s+hiring"
     r"|open\s+(?:roles|positions|jobs)|career\s+opportunities|current\s+openings)$", re.I)
 _ANCHOR = re.compile(r"<a\b[^>]*?\bhref\s*=\s*[\"']([^\"']+)[\"'][^>]*>(.*?)</a>", re.I | re.S)
+_FRAME_OR_CANONICAL = re.compile(r"<(?:iframe\b[^>]*|link\b(?=[^>]*\brel\s*=\s*[\"']canonical[\"'])[^>]*)>", re.I)
+_SRC_OR_HREF = re.compile(r"\b(?:src|href)\s*=\s*[\"']([^\"']+)[\"']", re.I)
+
+
+def _same_page(url: str, other: str) -> bool:
+    """One page at two spellings of its address (``www.`` or not, a trailing slash, http or https)."""
+    def key(u: str) -> tuple[str, str, str]:
+        parsed = urlparse(u)
+        return ((parsed.hostname or "").lower().removeprefix("www."), parsed.path.rstrip("/") or "/", parsed.query)
+    return key(url) == key(other)
 
 
 def _candidate_subpages(base_url: str, body: str) -> list[str]:
@@ -243,7 +262,27 @@ def _candidate_subpages(base_url: str, body: str) -> list[str]:
             continue  # a path every company is already tried at: scanned once, not twice
         seen.add(url)
         labelled.append(url)
-    return (strong + extra + labelled)[:MAX_SUBPAGES]
+    # A careers page that frames its listing from another page of the company's own (``<iframe src="/jobs-embed">``,
+    # a careers sub-domain), or names another address of its own as the canonical one, holds the board there.
+    framed: list[str] = []
+    for tag in _FRAME_OR_CANONICAL.findall(body):
+        match = _SRC_OR_HREF.search(tag)
+        if not match:
+            continue
+        href = html_unescape(match.group(1).strip())
+        if href.startswith(("#", "about:", "data:", "javascript:")):
+            continue
+        url = href if "://" in href else (f"https:{href}" if href.startswith("//") else
+                                          f"https://{domain}{href if href.startswith('/') else '/' + href}")
+        url = urlparse(url)._replace(fragment="").geturl()
+        host = (urlparse(url).hostname or "").lower().removeprefix("www.")
+        if urlparse(url).scheme not in ("http", "https") or not (host == root or host.endswith(f".{root}")):
+            continue
+        if url in seen or url.rstrip("/") in {u.rstrip("/") for u in seen} or _same_page(url, base_url):
+            continue
+        seen.add(url)
+        framed.append(url)
+    return (strong + framed + extra + labelled)[:MAX_SUBPAGES]
 
 
 def normalize_domain(raw: str) -> str:
@@ -296,6 +335,9 @@ def _token_parts(provider: str, token: str) -> list[str]:
         return token.split("/")
     if provider == "ukg":
         return ukg.owner_labels(token)
+    if provider == "trinet":
+        # TriNet's token is the company's numeric id and its slug; only the slug names anyone.
+        return [trinet.slug(token)] if trinet.slug(token) else []
     return [token]
 
 
@@ -338,9 +380,22 @@ def _board_token_related(provider: str, token: str, domain: str, name: Optional[
     return False
 
 
+_ENCODED_ADDRESS = re.compile(r"https?(?::|%3A)(?:/|%2F|&#x2F;|&#47;){2}[^\s\"'<>]{4,400}", re.I)
+
+
 def unescape_links(body: str) -> str:
-    """Links held in a page's script data are written with escaped slashes."""
-    return (body or "").replace("\\u002F", "/").replace("\\u002f", "/").replace("\\/", "/")
+    """Links held in a page's script data are written with escaped slashes. A board address can also be written
+    percent- or entity-encoded inside another address or attribute (``?url=https%3A%2F%2Fjobs.lever.co%2Facme``,
+    ``&#x2F;``): a decoded copy of each such address is added, so it is read like any other link on the page."""
+    text = (body or "").replace("\\u002F", "/").replace("\\u002f", "/").replace("\\/", "/")
+    decoded = []
+    for found in _ENCODED_ADDRESS.findall(text):
+        if "%" not in found and "&#" not in found:
+            continue
+        plain = re.sub(r"%2F|&#x2F;|&#47;", "/", re.sub(r"%3A", ":", found, flags=re.I), flags=re.I)
+        if plain != found:
+            decoded.append(plain)
+    return text if not decoded else text + "\n" + "\n".join(f'<a href="{u}"></a>' for u in decoded[:20])
 
 
 def board_links(body: str) -> list[tuple[str, str]]:
@@ -366,6 +421,57 @@ def board_links(body: str) -> list[tuple[str, str]]:
     return found
 
 
+# Boards a page of the company's own linked whose address does not resemble the company, in this detection.
+_UNMATCHED: ContextVar[Optional[list[tuple[str, str, str]]]] = ContextVar("csg_ats_unmatched_links", default=None)
+MAX_UNMATCHED_BOARDS = 2
+# Where ``ownership.proof`` can show whose a board is from the board itself (its declared website, its own page
+# linking the company, its published name). A board on any other system proves nothing about its owner here.
+_PROVABLE = ("greenhouse", "lever", "ashby", "workable", "bamboohr", "rippling")
+
+
+def _note_unmatched(provider: str, token: str, url: str) -> None:
+    diagnostics.note_unmatched_board(provider, token, url)
+    found = _UNMATCHED.get()
+    if found is not None and (provider, token) not in [entry[:2] for entry in found] and len(found) < 8:
+        found.append((provider, token, url))
+
+
+async def _linked_unmatched_board(
+    fetcher: Fetcher, domain: str, name: Optional[str], owned: tuple[str, ...],
+) -> Optional[tuple[AtsProvider, str, str, Optional[str]]]:
+    """A board a page of the company's own links although its address does not resemble the company (a legal or
+    product name, ``m1finance`` beside ``m1.com``). The link alone is not enough, as for any board whose name does not
+    match: it is the company's only when the board itself shows it, by the same proof a cited board must give
+    (``ownership.proof``). One with openings beats an empty one; never more than two are asked in one detection."""
+    best: Optional[tuple[tuple[int, int], AtsProvider, str, str]] = None
+    seen = _UNMATCHED.get() or []
+    asked = sum(1 for c in seen if len(c) == 4)
+    candidates = [c for c in seen if c[0] in _PROVABLE and len(c) == 3][:max(0, MAX_UNMATCHED_BOARDS - asked)]
+    # Each is asked once in a detection, however many times a page links it.
+    for index, entry in enumerate(seen):
+        if entry in candidates:
+            seen[index] = (*entry, "asked")
+    for provider, token, url in candidates:
+        try:
+            if not await diagnostics.checked_verify(fetcher, ADAPTERS[provider], provider, token,
+                                                    step="careers_page_unmatched", address=url):
+                continue
+            postings = await diagnostics.checked_fetch(fetcher, ADAPTERS[provider], provider, domain, token,
+                                                       step="careers_page_unmatched_fetch")
+            proof = await ownership.proof(fetcher, provider, token, owned, [name or ""], postings)
+        except Exception as exc:
+            diagnostics.note_failure("careers_page_unmatched", provider, token, exc, url)
+            continue
+        diagnostics.note_attempt(step="careers_page_unmatched_proof", provider=provider, token=token,
+                                 address=url, result="proven" if proof else "unproven", proof=proof)
+        if not proof:
+            continue
+        rank = (int(bool(postings)), len(postings))
+        if best is None or rank > best[0]:
+            best = (rank, provider, token, url)
+    return (best[1], best[2], "careers_page", best[3]) if best else None
+
+
 async def _scan_body_for_board(
     fetcher: Fetcher, url: str, body: str, domain: str, name: Optional[str],
     aliases: tuple[str, ...] = (),
@@ -386,6 +492,7 @@ async def _scan_body_for_board(
                 # tenant linked from the page; the adapter still verifies the
                 # API before acceptance.
                 if not any(_board_token_related(provider, token, d, name) for d in (domain, *aliases)):
+                    _note_unmatched(provider, token, url)
                     continue
                 if await diagnostics.checked_verify(fetcher, ADAPTERS[provider], provider, token,
                                                     step="careers_page", address=url):
@@ -585,6 +692,22 @@ async def detect(
     lead_boards: tuple[tuple[str, str, str], ...] = (),
 ) -> Optional[tuple[AtsProvider, str, str, Optional[str]]]:
     """Return (provider, token, detected_by, careers_url) or None."""
+    unmatched = _UNMATCHED.set([])
+    try:
+        return await _detect(fetcher, domain, name, careers_url, known_aliases=known_aliases,
+                             known_pages=known_pages, stored_board=stored_board, hint_tokens=hint_tokens,
+                             oracle_hints=oracle_hints, lead_boards=lead_boards)
+    finally:
+        _UNMATCHED.reset(unmatched)
+
+
+async def _detect(
+    fetcher: Fetcher, domain: str, name: Optional[str] = None,
+    careers_url: Optional[str] = None, *, known_aliases: tuple[str, ...] = (),
+    known_pages: tuple[str, ...] = (), stored_board: Optional[tuple[str, str]] = None,
+    hint_tokens: tuple[str, ...] = (), oracle_hints: tuple[str, ...] = (),
+    lead_boards: tuple[tuple[str, str, str], ...] = (),
+) -> Optional[tuple[AtsProvider, str, str, Optional[str]]]:
     aliases = tuple(dict.fromkeys([*await official_aliases(fetcher, domain, name), *known_aliases]))
     owned = (domain, *aliases)
     # --- 1. careers page scan, on the company's own domains ---
@@ -649,6 +772,12 @@ async def detect(
     if found:
         return found
 
+    # --- 1g. a board the company's own pages link under a name that does not resemble the company's: taken only
+    # when the board itself shows it is the company's (see _linked_unmatched_board). ---
+    found = await _linked_unmatched_board(fetcher, domain, name, owned)
+    if found:
+        return found
+
     # --- 2. token probe (not applicable to Workday -- shard is unguessable) ---
     probed = await _probe_boards(fetcher, domain, name, aliases, hint_tokens)
     if probed:
@@ -657,7 +786,11 @@ async def detect(
     # --- 3. nothing static, linked or guessed: a careers page that was read and showed no board may draw it
     # with script. The one or two likeliest pages are opened in a browser (if one can be) and scanned like any
     # page of the company's own. Never on a refused page, never on a host that has refused us. ---
-    return await _scan_rendered_pages(fetcher, owned, domain, name, aliases)
+    found = await _scan_rendered_pages(fetcher, owned, domain, name, aliases)
+    if found:
+        return found
+    # A page drawn in the browser may have linked a board under another name: it gets the same check as 1g.
+    return await _linked_unmatched_board(fetcher, domain, name, owned)
 
 
 def _careers_path(url: str) -> bool:
@@ -706,6 +839,9 @@ def _tenant_names(provider: str, token: str) -> list[str]:
         return token.split("/")[:1]
     if provider == "ukg":
         return ukg.owner_labels(token)
+    if provider == "trinet":
+        # TriNet's token is the company's numeric id and its slug; only the slug names anyone.
+        return [trinet.slug(token)] if trinet.slug(token) else []
     return [token]
 
 

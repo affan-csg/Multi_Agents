@@ -27,7 +27,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable, Optional
 
 from . import db
-from .ats import adp
+from .ats import adp, diagnostics, jazzhr, trinet
 from .job_display import provider_name
 from .ats.diagnostics import KEY, UNSUPPORTED_VENDORS
 
@@ -216,7 +216,7 @@ def _board_findings(attempts: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if key in seen:
             continue
         codes = [c for c in attempt.get("statuses") or [] if isinstance(c, int)]
-        provider = str(attempt.get("provider") or "job").capitalize()
+        provider = provider_name(str(attempt["provider"])) if attempt.get("provider") else "Job"
         url = attempt.get("address") or f"{provider} board '{attempt.get('token')}'"
         if 429 in codes:
             status, http = RATE_LIMITED, 429
@@ -268,12 +268,28 @@ def access_status(outcomes: Any) -> Optional[dict[str, Any]]:
     }
 
 
+# Vendors Research reads now, with the hosts their readable boards sit on. A hint for one of them comes from a record
+# made before the reader existed (a newer record never keeps a hint for a board address it can read).
+_READABLE_HOSTS: dict[str, Any] = {
+    "ADP": lambda host: host == adp.HOST,
+    "Gem": lambda host: host == "jobs.gem.com",
+    "JazzHR": lambda host: host.endswith(".applytojob.com") and host.split(".")[0] not in jazzhr.NOT_A_BOARD,
+    "TriNet Hire": lambda host: host == trinet.HOST,
+}
+
+
 def readable_vendor(hint: Optional[dict[str, Any]]) -> bool:
     """A vendor hint for a kind of board Research reads now but that this company has not been re-detected for:
-    ADP's Workforce Now recruitment address (an older record kept only the host, so whether it carried a board id
-    is learned by reading it again)."""
-    return bool(hint and hint.get("vendor") == "ADP" and hint.get("host") == adp.HOST
-                and (not hint.get("url") or adp.LINK_RE.search(str(hint["url"]))))
+    ADP's Workforce Now recruitment address, or a Gem, JazzHR or TriNet Hire board. An older record kept only the
+    host, so whether the page linked a board Research can read is learned by reading it again; a record that kept
+    the address says so itself (a TriNet script with no company in it is still a vendor Research cannot read)."""
+    if not hint:
+        return False
+    vendor, host = hint.get("vendor"), str(hint.get("host") or "").lower()
+    on_host = _READABLE_HOSTS.get(vendor)
+    if on_host is None or not on_host(host):
+        return False
+    return not hint.get("url") or diagnostics.readable_address(str(vendor), str(hint["url"]))
 
 
 def vendor_hint(outcomes: Any, ats_provider: Optional[str] = None) -> Optional[dict[str, Any]]:
@@ -414,13 +430,30 @@ def _candidate_reason(candidate: dict[str, Any]) -> Optional[dict[str, Any]]:
     return None
 
 
+def unmatched_board(record: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
+    """A board a page of the company's own linked although its address does not resemble the company, and that
+    nothing showed is the company's (``ats._linked_unmatched_board``). Seen, never the company's ATS."""
+    if not isinstance(record, dict):
+        return None
+    return next(iter(_dicts(record.get("unmatched_boards"))), None)
+
+
+def _unmatched_reason(found: dict[str, Any]) -> dict[str, Any]:
+    name = _name(found.get("provider"))
+    token = f" '{found['token']}'" if found.get("token") else ""
+    return _reason(BOARD_UNCONFIRMED, f"ATS board ownership unconfirmed ({name})",
+                   f"The careers page links a {name} board{token} whose name does not match the company's, and "
+                   "nothing on the board shows it is the company's, so it is not taken as its ATS.",
+                   url=found.get("page"), provider=found.get("provider"))
+
+
 def _vendor_reason(hint: dict[str, Any]) -> dict[str, Any]:
     vendor = hint.get("vendor") or "an unrecognised vendor"
     url = hint.get("url") or hint.get("page")
     if hint.get("readable"):
         return _reason(ATS_NOT_RECHECKED, f"ATS found, not yet re-checked ({vendor})",
-                       f"The careers page links a {vendor} board, which Research reads now; this company has not "
-                       "been re-checked since, so the board is not confirmed yet.", url=url)
+                       f"The careers page uses {vendor}, whose boards Research reads now; this company has not "
+                       "been re-checked since, so no board is confirmed yet.", url=url)
     host = f" ({hint['host']})" if hint.get("host") else ""
     return _reason(UNSUPPORTED_ATS, f"Unsupported ATS provider ({vendor})" if hint.get("vendor") else
                    "Unsupported ATS provider",
@@ -566,6 +599,9 @@ def _ats_reason(outcomes: Any, record: Optional[dict[str, Any]], ledger: dict[st
     hint = vendor_hint(outcomes, None)
     if hint:
         return _vendor_reason(hint)
+    unmatched = unmatched_board(record)
+    if unmatched:
+        return _unmatched_reason(unmatched)
     shell = _careers_shell(record)
     if shell:
         return shell
@@ -578,6 +614,41 @@ def _ats_reason(outcomes: Any, record: Optional[dict[str, Any]], ledger: dict[st
                        "recognises.", url=page, http_status=200)
     return _reason(NOT_DETERMINED, "Reason not determined",
                    "The stored record shows no page that was read and no source that refused, so it cannot say why.")
+
+
+def board_check(ledger: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """What reading the detected board showed, as separate facts (``jobs_discovery.board_verification``). A record
+    from before those facts were kept gets them from its ATS stage's status, which says the same thing."""
+    stage = (ledger.get("stages") or {}).get("ats") if isinstance(ledger, dict) else None
+    if not isinstance(stage, dict):
+        return None
+    if isinstance(stage.get("verification"), dict):
+        return stage["verification"]
+    state = {"done": "open_positions_found", "empty": "no_open_positions", "unproven": "ownership_unconfirmed",
+             "unreachable": "board_inaccessible", "failed": "extraction_failed",
+             "not_detected": "not_detected"}.get(str(stage.get("status")))
+    if state is None:
+        return None
+    listed = stage.get("found") if state == "open_positions_found" else stage.get("listed")
+    return {"state": state, "ats_detected": state != "not_detected",
+            "board_accessed": None if state == "not_detected" else state not in ("board_inaccessible",
+                                                                                 "extraction_failed"),
+            "openings": listed if isinstance(listed, int) else 0 if state == "no_open_positions" else None}
+
+
+def _board_read(ledger: dict[str, Any], ats_provider: Optional[str]) -> str:
+    """One sentence on what the company's board showed, when it was read; else nothing."""
+    check = board_check(ledger)
+    stage = (ledger.get("stages") or {}).get("ats") or {}
+    name = _name(stage.get("provider") or ats_provider)
+    if not check or not check.get("board_accessed"):
+        return ""
+    if check["state"] == "no_open_positions":
+        return f"The company's {name} board was read and lists no openings."
+    if check["state"] == "open_positions_found" and isinstance(check.get("openings"), int):
+        count = check["openings"]
+        return f"The company's {name} board was read and lists {count} opening{'s' if count != 1 else ''}."
+    return ""
 
 
 def _jobs_reason(outcomes: Any, ats_provider: Optional[str], hiring_signal: Optional[str],
@@ -634,9 +705,10 @@ def _jobs_reason(outcomes: Any, ats_provider: Optional[str], hiring_signal: Opti
         counts = " and ".join(x for x in seen if x)
         # Unconfirmed links came from the company's own page: point at it. Research claims have no page of ours.
         page = _readable_page(record) if unverified and not ats_provider else None
+        board = _board_read(ledger, ats_provider)
         return _reason(LISTINGS_UNVERIFIED, "Job listings could not be verified",
                        "Roles were reported" + (f" ({counts})" if counts else "") + ", but no source the company "
-                       "controls shows them as current openings, so none is counted.",
+                       "controls shows them as current openings, so none is counted." + (f" {board}" if board else ""),
                        url=page, http_status=200 if page else None)
     if _no_careers_page(record, ledger) and not ats_provider:
         return _reason(NO_CAREERS_PAGE, *_NO_CAREERS)
@@ -747,6 +819,11 @@ def audit(row: dict[str, Any]) -> dict[str, Any]:
         if isinstance(candidate, dict) and candidate.get("state") in ("unproven_openings", "cited_unproven", "ambiguous"):
             categories.append("unproven_board")
             detail["board"] = f"{candidate.get('provider')}:{candidate.get('token')}"
+        unmatched = None if row.get("ats_provider") else unmatched_board(record)
+        if unmatched and "unproven_board" not in categories:
+            categories.append("unproven_board")
+            detail.setdefault("board", f"{unmatched.get('provider')}:{unmatched.get('token')}")
+            detail.setdefault("url", unmatched.get("page"))
         if row.get("ats_provider") and not categories:
             claims = (ledger or {}).get("research_claims") or 0
             categories.append("board_read_roles_unconfirmed" if claims else "board_read_no_roles")

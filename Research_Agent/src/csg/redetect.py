@@ -42,7 +42,10 @@ DEFAULT_COOLDOWN_HOURS = source_access.DEFAULT_COOLDOWN_HOURS
 
 MISSING_EVIDENCE = "missing_evidence"
 UNCONFIRMED = "unconfirmed"
-SCOPES = (MISSING_EVIDENCE, UNCONFIRMED)
+# Companies whose careers page links a kind of board Research reads now but was recorded before it could
+# (an ADP Workforce Now board, a Gem, JazzHR or TriNet Hire board): ``source_access.audit``'s adapter_available.
+ADAPTER_AVAILABLE = "adapter_available"
+SCOPES = (MISSING_EVIDENCE, UNCONFIRMED, ADAPTER_AVAILABLE)
 
 
 def _now() -> datetime:
@@ -69,7 +72,9 @@ latest_evidence = source_access.latest_evidence
 
 def select(rows: Iterable[dict[str, Any]], scope: str = MISSING_EVIDENCE) -> list[dict[str, Any]]:
     """The stored companies to re-detect. ``missing_evidence`` (the default): no job signal and no record of what
-    detection saw. ``unconfirmed``: every company with no confirmed job signal, whatever its record says."""
+    detection saw. ``unconfirmed``: every company with no confirmed job signal, whatever its record says.
+    ``adapter_available``: of those, the ones whose careers page links a board Research reads now but whose record
+    was made before it could (``source_access.audit``)."""
     chosen = []
     for row in rows:
         outcomes = row.get("research_outcomes") or {}
@@ -77,6 +82,10 @@ def select(rows: Iterable[dict[str, Any]], scope: str = MISSING_EVIDENCE) -> lis
             continue
         if scope == MISSING_EVIDENCE and (isinstance(outcomes.get(diagnostics.KEY), dict) or history(outcomes)):
             continue
+        if scope == ADAPTER_AVAILABLE:
+            found = source_access.audit(row)
+            if ADAPTER_AVAILABLE not in (found["category"], *found["also"]):
+                continue
         chosen.append(row)
     return chosen
 

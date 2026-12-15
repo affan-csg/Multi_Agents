@@ -528,7 +528,7 @@ EXTERNAL_BOARD_HOSTS = (
     "trakstar.com", "hirebridge.com",
     "applicantpro.com", "isolvedhire.com", "recruiterbox.com", "talentreef.com", "careerplug.com",
     "hrmdirect.com", "peopleadmin.com", "governmentjobs.com", "csod.com", "avature.net", "phenompeople.com",
-    "eightfold.ai", "cats.ninja", "catsone.com", "jobs.ashbyhq.com",
+    "eightfold.ai", "cats.ninja", "catsone.com", "jobs.ashbyhq.com", "trinethire.com", "jobs.gem.com",
 )
 
 

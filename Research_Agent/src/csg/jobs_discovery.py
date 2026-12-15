@@ -116,6 +116,33 @@ Checkpoint = Callable[[dict[str, Any], list["JobPosting"]], None]
 # How a board was found when nothing of the company's own links it.
 _UNLINKED = ("token_probe", ats.CITED_BY)
 
+# What reading a detected board showed, kept on the ledger's ATS stage as ``verification``. A detected board is never
+# by itself an open position: each step below is a separate fact, and only openings read from a board shown to be the
+# company's are ever counted (the hiring signal is decided from the postings, not from this record).
+BOARD_OPENINGS_FOUND = "open_positions_found"         # read, the company's, lists openings
+BOARD_NO_OPENINGS = "no_open_positions"               # read, linked from the company's own site, lists none
+BOARD_OWNERSHIP_UNCONFIRMED = "ownership_unconfirmed"  # read, but nothing shows it is the company's
+BOARD_INACCESSIBLE = "board_inaccessible"             # refused, throttled or down: not read
+BOARD_EXTRACTION_FAILED = "extraction_failed"         # answered, but nothing could be extracted (or reading raised)
+BOARD_NOT_DETECTED = "not_detected"
+BOARD_STATES = (BOARD_OPENINGS_FOUND, BOARD_NO_OPENINGS, BOARD_OWNERSHIP_UNCONFIRMED, BOARD_INACCESSIBLE,
+                BOARD_EXTRACTION_FAILED, BOARD_NOT_DETECTED)
+
+
+def board_verification(state: str, detected_by: Optional[str] = None, listed: Optional[int] = None) -> dict:
+    """The separate facts behind one board's ``state``: was an ATS detected, is it shown to be the company's, was
+    it read, and how many openings it listed (None: not known, because it was not read or nothing was counted)."""
+    linked = detected_by == "careers_page"
+    owned = {BOARD_OPENINGS_FOUND: True, BOARD_NO_OPENINGS: True, BOARD_OWNERSHIP_UNCONFIRMED: False,
+             BOARD_INACCESSIBLE: True if linked else None, BOARD_EXTRACTION_FAILED: True if linked else None,
+             BOARD_NOT_DETECTED: None}[state]
+    accessed = {BOARD_INACCESSIBLE: False, BOARD_EXTRACTION_FAILED: False, BOARD_NOT_DETECTED: None}.get(state, True)
+    return {"state": state, "ats_detected": state != BOARD_NOT_DETECTED, "ownership_confirmed": owned,
+            "board_accessed": accessed,
+            "openings": listed if state in (BOARD_OPENINGS_FOUND, BOARD_OWNERSHIP_UNCONFIRMED) else
+            0 if state == BOARD_NO_OPENINGS else None,
+            **({"detected_by": detected_by} if detected_by else {})}
+
 
 @dataclass
 class JobDiscoveryResult:
@@ -692,7 +719,8 @@ async def _ats_postings(
         _mark_validation(p, ownership="verified" if shown else "unverified",
                          current="verified" if shown else "unverified", source_url=p.url,
                          reason=reason, active_source="live_ats_board", evidence=evidence)
-    return Listing(_deduplicate_postings(postings), unreadable=bool(getattr(postings, "unreadable", False)))
+    return Listing(_deduplicate_postings(postings), unreadable=bool(getattr(postings, "unreadable", False)),
+                   malformed=bool(getattr(postings, "malformed", False)))
 
 
 def _unreadable(postings: object) -> bool:
@@ -1176,36 +1204,44 @@ async def discover_jobs(
             postings = await _ats_postings(fetcher, company, provider, token, detected_by)
         except Exception as exc:
             run.failures.append("ats")
-            run.stage("ats", "failed", error=classify_error(exc))
+            run.stage("ats", "failed", error=classify_error(exc), provider=provider, token=token,
+                      verification=board_verification(BOARD_EXTRACTION_FAILED, detected_by))
             run.notes.append(f"ATS fetch failed ({classify_error(exc)}): {exc}; continuing to careers-page fallback")
         else:
             if postings and _unproven(postings):
                 unproven = True
-                run.stage("ats", "unproven", provider=provider, listed=len(postings))
+                run.stage("ats", "unproven", provider=provider, listed=len(postings),
+                          verification=board_verification(BOARD_OWNERSHIP_UNCONFIRMED, detected_by, len(postings)))
                 run.notes.append(f"a guessed {provider} board '{token}' lists {len(postings)} openings, but nothing "
                                  f"shows it is this company's: none were counted")
             elif postings:
                 run.ats = postings
                 run.board = ats_result
                 run.url = _main_careers_page(board_url, company)
-                run.stage("ats", "done", provider=provider, token=token, found=len(postings))
+                run.stage("ats", "done", provider=provider, token=token, found=len(postings),
+                          verification=board_verification(BOARD_OPENINGS_FOUND, detected_by, len(postings)))
                 run.notes.extend(_coverage_notes(postings, provider))
             elif _unreadable(postings):
                 # Refused, throttled or down: the board was not read, so it is not known to be empty. It
                 # is a source that could not be read, and it never shows the company has no openings.
                 run.inaccessible.append(f"{provider} board '{token}'")
-                run.stage("ats", "unreachable", provider=provider, token=token)
+                malformed = bool(getattr(postings, "malformed", False))
+                run.stage("ats", "unreachable", provider=provider, token=token,
+                          verification=board_verification(BOARD_EXTRACTION_FAILED if malformed else BOARD_INACCESSIBLE,
+                                                          detected_by))
                 run.notes.append(f"the {provider} board '{token}' could not be read (refused, rate-limited or "
                                  "unavailable), which is not the same as a board with no openings")
             else:
                 run.empty_board = True
-                run.stage("ats", "empty", provider=provider, token=token)
+                run.stage("ats", "empty", provider=provider, token=token,
+                          verification=board_verification(BOARD_OWNERSHIP_UNCONFIRMED if probed else BOARD_NO_OPENINGS,
+                                                          detected_by, 0))
                 kind = ("guessed" if detected_by == "token_probe" else "cited" if detected_by == ats.CITED_BY
                         else "linked")
                 run.notes.append(f"{kind} {provider} board '{token}' lists no open postings"
                                  + ("; nothing of the company's own links it, so that shows nothing" if probed else ""))
     else:
-        run.stage("ats", "not_detected")
+        run.stage("ats", "not_detected", verification=board_verification(BOARD_NOT_DETECTED))
         run.notes.append("ATS not detected")
 
     # A board that already gave a sufficient answer ends discovery here.
@@ -1253,7 +1289,8 @@ async def discover_jobs(
             run.ats = [*run.ats, *postings]
             run.board = scraped.board
             run.url = scraped.listing_url
-            run.stage("ats_linked", "done", provider=provider, found=len(postings))
+            run.stage("ats_linked", "done", provider=provider, found=len(postings),
+                      verification=board_verification(BOARD_OPENINGS_FOUND, detected_by, len(postings)))
             ats_result = ats_result or scraped.board
             if not run.needs_more():
                 return _finish(run, company, ats_result, probed, careers_url, checkpoint)

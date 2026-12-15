@@ -1,0 +1,17 @@
+[
+  {
+    "id": "am9icG9zdDoxt66pB6mvVDH0kCIS4bLF",
+    "title": "Engineering Manager (AI Products)",
+    "absolute_url": "https://jobs.gem.com/gem/am9icG9zdDoxt66pB6mvVDH0kCIS4bLF",
+    "location": {"name": "San Francisco, United States"},
+    "location_type": "hybrid",
+    "departments": [{"id": "ZGVwYXJ0bWVudDo", "name": "Engineering"}],
+    "offices": [{"id": "b2ZmaWNlOg", "name": "San Francisco", "location": {"name": "San Francisco, United States"}}],
+    "employment_type": "full_time",
+    "first_published_at": "2026-03-05T00:36:12.573Z",
+    "created_at": "2026-03-04T21:10:00.000Z",
+    "updated_at": "2026-12-01T18:00:00.000Z",
+    "requisition_id": null,
+    "content_plain": "We are hiring an engineering manager for our AI products team."
+  }
+]
