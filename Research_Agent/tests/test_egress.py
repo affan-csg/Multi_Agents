@@ -465,9 +465,21 @@ class _Frame:
 class _Request:
     def __init__(self, url, frame, navigation=True):
         self.url, self.frame, self._navigation = url, frame, navigation
+        self.resource_type = "document" if navigation else "xhr"
 
     def is_navigation_request(self):
         return self._navigation
+
+
+class _Route:
+    def __init__(self, request):
+        self.request, self.aborted = request, False
+
+    async def abort(self):
+        self.aborted = True
+
+    async def continue_(self):
+        pass
 
 
 class _Response:
@@ -483,14 +495,15 @@ class _Page:
 
     def __init__(self, plan, proxy):
         self.plan, self.proxy, self.url = plan, proxy, "about:blank"
-        self.main_frame, self._listeners = _Frame(), []
+        self.main_frame, self._listeners, self._gate = _Frame(), [], None
+        self.connected = []                               # requests the gate let through to the network
 
     def on(self, event, handler):
         if event == "request":
             self._listeners.append(handler)
 
     async def route(self, pattern, handler):
-        pass
+        self._gate = handler
 
     async def goto(self, url, **_):
         from csg.egress import Refusal
@@ -500,6 +513,14 @@ class _Page:
                 request = _Request(step[1], self.main_frame, navigation=kind == "navigate")
                 for listener in self._listeners:
                     listener(request)
+                route = _Route(request)
+                if self._gate is not None:
+                    await self._gate(route)
+                if route.aborted:
+                    if kind == "navigate":                # Chromium fails the navigation the gate stopped
+                        raise RuntimeError("net::ERR_FAILED")
+                else:
+                    self.connected.append(step[1])
             elif kind == "refused":                       # the proxy refused a connection to this host
                 self.proxy.refusals.append(Refusal(step[1], 443, "resolves to a non-public address"))
             elif kind == "wait":
@@ -594,6 +615,62 @@ def test_a_failure_after_only_a_script_call_was_refused_is_not_called_a_refused_
 def test_other_navigation_failures_are_not_called_refusals():
     result = _one([("navigate", "http://acme.com/careers"), ("fail", "net::ERR_NAME_NOT_RESOLVED")])
     assert result.state == js_render.ERROR
+
+
+@pytest.mark.parametrize("hop", ["http://127.0.0.1/", "http://localhost/", "http://[::1]/",
+                                 "http://169.254.169.254/latest/meta-data/", "https://10.0.0.7/",
+                                 "http://metadata.google.internal/"])
+def test_a_redirect_hop_the_browser_gate_stops_is_reported_as_a_refused_address(hop):
+    """A hop to a bare IP address, localhost or an internal name is stopped by the browser's own gate before any
+    connection, so the proxy never sees it; the page is still a refused address, not a generic error."""
+    async def go():
+        proxy = EgressProxy()
+        renderer = _renderer(proxy, {"http://acme.com/careers": [
+            ("navigate", "http://acme.com/careers"), ("navigate", hop), ("answer", 200, {}, hop)]})
+        result = await renderer.render("http://acme.com/careers")
+        return result, renderer._browser
+    result, _ = run(go())
+    assert result.state == js_render.REFUSED_HOST and result.html == ""
+
+
+@pytest.mark.parametrize("start", ["http://127.0.0.1/", "http://localhost/", "http://2130706433/",
+                                   "http://169.254.169.254/", "https://127.0.0.1/"])
+def test_a_page_the_browser_gate_stops_outright_is_reported_as_a_refused_address(start):
+    async def go():
+        proxy = EgressProxy()
+        page_plan = {start: [("navigate", start), ("answer", 200, {}, start)]}
+        return await _renderer(proxy, page_plan).render(start)
+    result = run(go())
+    assert result.state == js_render.REFUSED_HOST and result.html == ""
+
+
+def test_a_script_call_the_gate_stops_does_not_make_the_page_a_refused_address():
+    result = _one([("navigate", "http://acme.com/careers"), ("subresource", "http://127.0.0.1/api"),
+                   ("answer", 200, {}, "http://acme.com/careers")])
+    assert result.state == js_render.RENDERED
+
+
+def test_a_failure_after_only_a_script_call_was_gated_is_not_called_a_refused_address():
+    result = _one([("navigate", "http://acme.com/careers"), ("subresource", "http://169.254.169.254/x"),
+                   ("fail", "Timeout 20000ms exceeded")])
+    assert result.state == js_render.ERROR
+
+
+def test_simultaneous_pages_never_take_each_others_gate_refusals(monkeypatch):
+    monkeypatch.setattr(js_render, "RENDER_CONCURRENCY", 4)
+
+    async def go():
+        proxy = EgressProxy()
+        slow_failure = [("navigate", "http://acme.com/careers"), ("wait", 0.05), ("fail", "Timeout 20000ms exceeded")]
+        gated_now = [("navigate", "http://other.example.com/jobs"), ("navigate", "http://127.0.0.1/"),
+                     ("answer", 200, {}, "http://127.0.0.1/")]
+        renderer = _renderer(proxy, {"http://acme.com/careers": slow_failure,
+                                     "http://other.example.com/jobs": gated_now})
+        return await asyncio.gather(renderer.render("http://acme.com/careers"),
+                                    renderer.render("http://other.example.com/jobs"))
+    slow, gated = run(go())
+    assert slow.state == js_render.ERROR
+    assert gated.state == js_render.REFUSED_HOST
 
 
 def test_a_normal_page_still_renders():

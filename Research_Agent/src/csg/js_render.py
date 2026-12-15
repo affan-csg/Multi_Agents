@@ -279,10 +279,22 @@ class Renderer:
         try:
             page = await context.new_page()
             called: list[str] = []
+            # Hosts of this page's own navigation that the gate below stopped before any connection was made.
+            gated: set[str] = set()
+
+            def own_navigation(request: Any) -> bool:
+                try:
+                    return bool(request.is_navigation_request() and request.frame == page.main_frame)
+                except Exception:
+                    return False
 
             async def gate(route: Any) -> None:
                 kind = route.request.resource_type
                 if not admit_request(route.request.url, kind):
+                    if own_navigation(route.request):
+                        host = host_key(urlparse(route.request.url).hostname or "")
+                        navigated.add(host)
+                        gated.add(host)
                     await route.abort()
                     return
                 if kind in _KEPT_TYPES and len(called) < MAX_REQUESTS and route.request.url not in called:
@@ -295,11 +307,8 @@ class Renderer:
             navigated: set[str] = {host_key(urlparse(url).hostname or "")}
 
             def on_request(request: Any) -> None:
-                try:
-                    if request.is_navigation_request() and request.frame == page.main_frame:
-                        navigated.add(host_key(urlparse(request.url).hostname or ""))
-                except Exception:
-                    pass
+                if own_navigation(request):
+                    navigated.add(host_key(urlparse(request.url).hostname or ""))
 
             page.on("request", on_request)
             await page.route("**/*", gate)
@@ -307,8 +316,12 @@ class Renderer:
             try:
                 response = await page.goto(url, wait_until="domcontentloaded", timeout=timeout * 1000)
             except Exception:
-                # An https page or hop the proxy refused fails as a navigation error (the tunnel was refused).
-                if self._egress is not None and navigated & self._egress.refused_hosts(mark):
+                # An https page or hop the proxy refused fails as a navigation error (the tunnel was refused), and so
+                # does a page or hop the gate stopped (a bare IP address, localhost or an internal name).
+                refused = set(gated)
+                if self._egress is not None:
+                    refused |= self._egress.refused_hosts(mark)
+                if navigated & refused:
                     return Rendered(REFUSED_HOST, final_url=url, detail=_EGRESS_REFUSED)
                 raise
             if (response is not None and self._egress is not None
