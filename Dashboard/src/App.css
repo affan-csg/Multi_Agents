@@ -6336,3 +6336,181 @@ button.ghost:hover:not(:disabled) {
 .recipient-status--bad { background: #fde1e1; color: #a12626; }
 .recipient-warning { color: #8a5a00; }
 .recipient-more { border-top: 1px solid var(--border); padding-top: 12px; }
+
+/* -------------------------------------------------------------------- */
+/* Prospects table: every column keeps its own space                     */
+/* -------------------------------------------------------------------- */
+/* The Targeting pills used to run past their column (nowrap) and sit on top of the Contact text. Here
+   they wrap inside it, each column has a width of its own, and a narrow screen scrolls the table
+   sideways instead of squeezing columns into each other. */
+
+.data-table--prospects {
+  min-width: 1080px;
+  table-layout: fixed;
+}
+
+.data-table--prospects tbody tr {
+  cursor: default;
+}
+
+.data-table--prospects td {
+  vertical-align: top;
+  padding: 16px 14px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.data-table--prospects th {
+  padding: 13px 14px;
+}
+
+.data-table--prospects [data-col="company"] { width: 19%; }
+.data-table--prospects [data-col="tier"] { width: 56px; }
+.data-table--prospects [data-col="score"] { width: 70px; }
+.data-table--prospects [data-col="industry"] { width: 13%; }
+.data-table--prospects [data-col="assessment"] { width: 25%; }
+.data-table--prospects [data-col="contact_name"] { width: 25%; }
+.data-table--prospects [data-col="pain"] { width: 88px; }
+.data-table--prospects [data-col="actions"] { width: 56px; }
+
+.data-table--prospects .cell-company {
+  min-width: 0;
+  align-items: flex-start;
+}
+
+.data-table--prospects .cell-company-text {
+  min-width: 0;
+}
+
+.data-table--prospects .assessment-summary {
+  max-width: none;
+  min-width: 0;
+  gap: 3px;
+}
+
+.data-table--prospects .assessment-state {
+  white-space: normal;
+  border-radius: 8px;
+  padding: 2px 7px;
+  font-size: 10px;
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+}
+
+.prospect-contact {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.prospect-contact-name {
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.prospect-contact-role {
+  font-size: 12.5px;
+  color: var(--text-dim);
+  line-height: 1.35;
+}
+
+.prospect-contact-email {
+  font-size: 12px;
+  color: var(--text-faint);
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.data-table--prospects [data-col="actions"] {
+  position: sticky;
+  right: 0;
+  background: var(--surface);
+  text-align: right;
+}
+
+.data-table--prospects tbody tr:hover [data-col="actions"] {
+  background: var(--surface-hover);
+}
+
+.data-table--prospects .delete-btn {
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  padding: 6px;
+  color: var(--text-faint);
+  border-radius: var(--radius-sm);
+}
+
+.data-table--prospects .delete-btn:hover,
+.data-table--prospects .delete-btn:focus-visible {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+@media (max-width: 760px) {
+  .data-table--prospects {
+    min-width: 960px;
+  }
+}
+
+/* -------------------------------------------------------------------- */
+/* Delete confirmation (company and prospect)                            */
+/* -------------------------------------------------------------------- */
+
+.confirm-modal.delete-impact {
+  max-width: 560px;
+  max-height: 88vh;
+  overflow-y: auto;
+}
+
+.delete-impact-block {
+  margin: 12px 0;
+  padding: 10px 12px;
+  border: 1px solid var(--danger-border, var(--border));
+  border-radius: var(--radius-sm);
+  background: var(--danger-soft);
+}
+
+.delete-impact-block--keep {
+  border-color: var(--border);
+  background: var(--surface-hover);
+}
+
+.delete-impact-block h4 {
+  margin: 0 0 6px;
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-dim);
+}
+
+.delete-impact-block ul {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.delete-impact-warning {
+  margin: 12px 0;
+  padding: 10px 12px;
+  border-left: 3px solid var(--danger);
+  background: var(--danger-soft);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.delete-impact-warning p {
+  margin: 0;
+}
+
+.delete-impact-warning p + p {
+  margin-top: 6px;
+}
+
+.delete-impact-status,
+.delete-impact-final {
+  font-size: 13px;
+  color: var(--text-dim);
+}

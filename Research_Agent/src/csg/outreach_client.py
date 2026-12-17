@@ -34,15 +34,28 @@ from __future__ import annotations
 
 import os
 import time
+from urllib.parse import quote
 from typing import Any, Optional
 
 import httpx
 
 
 class OutreachClientError(RuntimeError):
-    def __init__(self, message: str, *, retryable: bool = False) -> None:
+    def __init__(self, message: str, *, retryable: bool = False, status: Optional[int] = None,
+                 detail: Optional[str] = None) -> None:
         super().__init__(message)
         self.retryable = retryable
+        self.status = status      # the HTTP status Outreach answered with, when it answered
+        self.detail = detail      # Outreach's own explanation (its `detail` field), when it gave one
+
+
+def _detail(response: Any) -> Optional[str]:
+    """The `detail` string of a FastAPI error body, if it has one."""
+    try:
+        detail = response.json().get("detail")
+    except Exception:
+        return None
+    return detail if isinstance(detail, str) else None
 
 
 DEFAULT_CAMPAIGN_TIMEOUT_SECONDS = 300.0
@@ -111,6 +124,7 @@ class OutreachClient:
             raise OutreachClientError(
                 f"GET {self.base}{path} -> {r.status_code}: {r.text}",
                 retryable=r.status_code == 408 or r.status_code == 429 or r.status_code >= 500,
+                status=r.status_code, detail=_detail(r),
             )
         return _body(r, "GET", self.base, path)
 
@@ -125,6 +139,7 @@ class OutreachClient:
             raise OutreachClientError(
                 f"DELETE {self.base}{path} -> {r.status_code}: {r.text}",
                 retryable=r.status_code == 408 or r.status_code == 429 or r.status_code >= 500,
+                status=r.status_code, detail=_detail(r),
             )
         return _body(r, "DELETE", self.base, path)
 
@@ -179,6 +194,17 @@ class OutreachClient:
         if domains is not None:
             body["domains"] = domains
         return self._post("/campaigns", body, timeout=self.campaign_timeout)
+
+    def prospect_delete_plan(self, domain: str) -> dict[str, Any]:
+        """What Outreach would remove for this company (items, drafts, conversation, audit rows), counted."""
+        return self._get(f"/prospects/{quote(domain, safe='')}/delete-plan")
+
+    def delete_prospect(self, domain: str, *, acknowledge_engaged: bool = False) -> dict[str, Any]:
+        """Delete the company's prospect, campaign items, drafts and their history in Outreach. Idempotent
+        (a company Outreach never imported answers `found: false`); refused with 409 for items already sent
+        or answered unless `acknowledge_engaged`."""
+        flag = "?acknowledge_engaged=true" if acknowledge_engaged else ""
+        return self._delete(f"/prospects/{quote(domain, safe='')}{flag}")
 
     def delete_research_run(self, run_id: str) -> dict[str, Any]:
         """Cascade-delete whatever Outreach imported for this run (campaigns,

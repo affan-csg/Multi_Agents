@@ -9,6 +9,7 @@ import {
   type RegionOptions,
   type RunSummary,
   type SavedCompany,
+  type CompanyDeletePlan,
   type ScoredCompany,
 } from "./agents/research";
 import { outreachApi, type Campaign } from "./agents/outreach";
@@ -38,7 +39,8 @@ import { Learning as OutreachLearning } from "./pages/outreach/Learning";
 import { useRoute } from "./router";
 import { getStoredActiveResearchJobId, JobMonitor } from "./jobMonitor";
 import { describeDiscoverResult } from "./discoverResult";
-import { deleteCompanyMessage, deleteErrorMessage } from "./deleteCompany";
+import { companyDeleteSummary, companyDeletedText, deleteErrorMessage } from "./deleteCompany";
+import { DeleteConfirmModal } from "./components/DeleteConfirmModal";
 import { TopNRefill } from "./components/TopNRefill";
 import "./App.css";
 
@@ -82,6 +84,10 @@ function App() {
   const [pendingAction, setPendingAction] = useState<PendingAction | null>(null);
   const [runError, setRunError] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<ScoredCompany | null>(null);
+  // What the confirmation shows: the server's own count of what the delete would remove (research + Outreach).
+  const [deletePlan, setDeletePlan] = useState<{ domain: string; plan: CompanyDeletePlan | null; error: string | null }>(
+    { domain: "", plan: null, error: null });
+  const [deleting, setDeleting] = useState(false);
   const [runFormResetKey, setRunFormResetKey] = useState(0);
 
   const [toasts, setToasts] = useState<ToastData[]>([]);
@@ -300,29 +306,41 @@ function App() {
     }
   }
 
+  function openDeleteCompany(row: ScoredCompany) {
+    setDeleteTarget(row);
+    setDeletePlan({ domain: row.domain, plan: null, error: null });
+    researchApi.companyDeletePlan(row.domain).then(
+      (plan) => setDeletePlan((cur) => (cur.domain === row.domain ? { domain: row.domain, plan, error: null } : cur)),
+      (e) => setDeletePlan((cur) => (cur.domain === row.domain
+        ? { domain: row.domain, plan: null, error: deleteErrorMessage(e) } : cur)),
+    );
+  }
+
   // Not optimistic: the delete is permanent and can be refused, so the row only
-  // leaves the screen once the server says it is gone.
+  // leaves the screen once the server says it is gone. The server removes the company's Outreach
+  // prospect, campaign items and drafts too, so every Outreach list is refreshed as well.
   async function confirmDeleteCompany() {
     const target = deleteTarget;
-    if (!target) return;
-    setDeleteTarget(null);
+    if (!target || deleting) return;
+    const engaged = deletePlan.plan?.outreach.status === "ok" && deletePlan.plan.outreach.engaged_items > 0;
+    setDeleting(true);
     try {
-      const { domain, also_claimed_by } = await researchApi.deleteCompany(target.domain);
+      const result = await researchApi.deleteCompany(target.domain, { confirmEngaged: engaged });
+      const { domain } = result;
+      setDeleteTarget(null);
       setSelectedDomain((current) => (current === target.domain ? null : current));
       setSaved((prev) => prev.filter((s) => s.domain !== domain));
       patchPrefix<ScoredCompany[]>("companies", (cur) => cur.filter((c) => c.domain !== domain));
-      for (const key of ["companies", "company-detail", "contacts", "qualify-failed", "research-analytics", "analytics", "suppression"]) {
+      for (const key of ["companies", "company-detail", "contacts", "qualify-failed", "research-analytics", "analytics",
+        "suppression", "prospects", "campaigns", "campaign-items", "outreach-analytics", "bookings", "refill-plan"]) {
         invalidate(key);
       }
-      pushToast({
-        tone: "success",
-        title: `${target.name || domain} deleted`,
-        message: also_claimed_by.length
-          ? `${also_claimed_by.join(", ")} also lists ${domain} as its own address, so a future run may still treat it as that company.`
-          : "A future research run can discover it again.",
-      });
+      pushToast({ tone: "success", title: `${target.name || domain} deleted`, message: companyDeletedText(result) });
     } catch (e) {
-      pushToast({ tone: "error", title: "Couldn't delete company", message: deleteErrorMessage(e) });
+      // Stay open with the reason: a refusal or an unreachable Outreach means nothing was deleted.
+      setDeletePlan((cur) => ({ ...cur, error: deleteErrorMessage(e) }));
+    } finally {
+      setDeleting(false);
     }
   }
 
@@ -457,7 +475,7 @@ function App() {
               onFilterChange={setCompanyFilter}
               onSelect={setSelectedDomain}
               onToggleSave={toggleSave}
-              onDelete={setDeleteTarget}
+              onDelete={openDeleteCompany}
               onNewRun={() => navigate({ name: "research-runs" })}
             />
           </>
@@ -542,11 +560,13 @@ function App() {
       )}
 
       {deleteTarget && (
-        <ConfirmModal
+        <DeleteConfirmModal
           title="Delete company?"
-          message={deleteCompanyMessage(deleteTarget.name || "", deleteTarget.domain)}
+          summary={companyDeleteSummary(deleteTarget.name || "", deleteTarget.domain,
+            deletePlan.domain === deleteTarget.domain ? deletePlan.plan : null)}
+          error={deletePlan.domain === deleteTarget.domain ? deletePlan.error : null}
+          busy={deleting}
           confirmLabel="Delete company"
-          danger
           onConfirm={confirmDeleteCompany}
           onCancel={() => setDeleteTarget(null)}
         />

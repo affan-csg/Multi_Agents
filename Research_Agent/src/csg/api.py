@@ -1502,24 +1502,111 @@ def company_research_dossier(run_id: str, domain: str) -> dict[str, Any]:
         conn.close()
 
 
-@app.delete("/companies/{domain}")
-def delete_company(domain: str) -> dict[str, Any]:
-    """Permanently delete one company from the research system (every run), so a
-    later run can discover it again. See db.delete_company for exactly what goes
-    and what is kept. Outreach is not called: what it already imported stays.
+def _outreach_client():
+    """A client for the Outreach Agent, or None when OUTREACH_API_BASE is not configured (a standalone
+    Research install: there is no Outreach to clean)."""
+    from .outreach_client import OutreachClient
 
-    409 and nothing deleted for a suppression-listed company, or while a job that
-    could use it is unfinished."""
+    base = load_config().outreach_api_base
+    return OutreachClient(base) if base else None
+
+
+@app.get("/companies/{domain}/delete-plan")
+def company_delete_plan(domain: str) -> dict[str, Any]:
+    """What `DELETE /companies/{domain}` would remove, counted: the Research records, and (asked of the
+    Outreach Agent) its prospect, campaign items, drafts and conversation. Reads only. `refusal` says why a
+    delete would be refused right now; `outreach.status` is `ok`, `not_configured` or `unreachable`."""
+    from .outreach_client import OutreachClientError
+
     conn = db.connect()
     try:
-        result = db.delete_company(conn, domain)
-    except db.CompanyDeleteRefused as exc:
-        raise HTTPException(409, str(exc)) from exc
+        research = db.plan_company_delete(conn, domain)
     finally:
         conn.close()
-    if result is None:
+    if research is None:
         raise HTTPException(404, f"{domain} not found")
-    return {"status": "ok", **result}
+    outreach: dict[str, Any]
+    client = _outreach_client()
+    if client is None:
+        outreach = {"status": "not_configured"}
+    else:
+        try:
+            outreach = {"status": "ok", **client.prospect_delete_plan(research["domain"])}
+        except OutreachClientError as exc:
+            outreach = {"status": "unreachable", "error": exc.detail or str(exc)}
+        finally:
+            client.close()
+    return {"domain": research["domain"], "name": research["name"], "refusal": research["refusal"],
+            "research": {k: v for k, v in research.items() if k not in ("domain", "name", "refusal")},
+            "outreach": outreach}
+
+
+@app.delete("/companies/{domain}")
+def delete_company(domain: str, confirm_engaged: bool = False) -> dict[str, Any]:
+    """Permanently delete one company from the active system, so a later run can discover it again: its
+    research records (every run; see db.delete_company for exactly what goes and what is kept) AND its
+    Outreach prospect, campaign items, drafts and conversation (`DELETE /prospects/{domain}` there).
+
+    Order, so a failure never leaves an orphan or a half-deleted company the person cannot retry:
+
+    1. Research checks it may delete (409, nothing written: suppression list, unfinished job).
+    2. Outreach removes its records (idempotent). If Outreach cannot be reached, or refuses (409: an item
+       was already sent or answered and `confirm_engaged` was not given), NOTHING has been deleted anywhere.
+    3. Research removes the company. If that fails, the Outreach records are already gone and the company
+       is still listed here: the answer says so and the same call can be repeated.
+
+    Without OUTREACH_API_BASE (standalone Research) step 2 is skipped. Historical `research_*` records and
+    the `company_deleted` diagnostics event (which carries Outreach's counts) are kept."""
+    from .outreach_client import OutreachClientError
+
+    conn = db.connect()
+    try:
+        try:
+            stored_domain = db.check_company_deletable(conn, domain)
+        except db.CompanyDeleteRefused as exc:
+            raise HTTPException(409, str(exc)) from exc
+        if stored_domain is None:
+            raise HTTPException(404, f"{domain} not found")
+
+        outreach: dict[str, Any]
+        client = _outreach_client()
+        if client is None:
+            outreach = {"status": "not_configured"}
+        else:
+            try:
+                outreach = {"status": "ok", **client.delete_prospect(stored_domain, acknowledge_engaged=confirm_engaged)}
+            except OutreachClientError as exc:
+                if exc.status == 409:
+                    raise HTTPException(409, exc.detail or str(exc)) from exc
+                raise HTTPException(502, (
+                    f"Nothing was deleted: the Outreach records for {stored_domain} could not be removed "
+                    f"({exc.detail or exc}). Try again when Outreach is reachable.")) from exc
+            finally:
+                client.close()
+
+        try:
+            result = db.delete_company(conn, stored_domain)
+        except db.CompanyDeleteRefused as exc:
+            raise HTTPException(409, _after_outreach(stored_domain, outreach, str(exc))) from exc
+        except Exception as exc:
+            raise HTTPException(500, _after_outreach(stored_domain, outreach, f"the research records could not be removed ({exc})")) from exc
+    finally:
+        conn.close()
+    if result is None:  # deleted by someone else between the check and now: Outreach is already clean
+        raise HTTPException(404, f"{domain} not found")
+    log_event("company_deleted_outreach", domain=stored_domain,
+              **{k: v for k, v in outreach.items() if k in ("status", "found", "prospects_removed", "items_removed",
+                                                           "engaged_items_removed", "drafts_removed",
+                                                           "messages_removed", "events_removed", "campaigns_touched")})
+    return {"status": "ok", **result, "outreach": outreach}
+
+
+def _after_outreach(domain: str, outreach: dict[str, Any], why: str) -> str:
+    removed = outreach.get("items_removed") or outreach.get("prospects_removed")
+    if removed:
+        return (f"The Outreach records for {domain} were already removed, but {why}. "
+                "The company is still listed in Research; delete it again to finish.")
+    return f"{why[:1].upper()}{why[1:]}. Nothing was deleted; the company is still listed."
 
 
 @app.get("/companies/{domain}/research-assessment")

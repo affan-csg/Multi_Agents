@@ -506,6 +506,37 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
   return res.json();
 }
 
+/** What a delete would remove for one company in Outreach (GET /prospects/{domain}/delete-plan). */
+export interface ProspectDeletePlan {
+  domain: string;
+  found: boolean;
+  name: string | null;
+  items: number;
+  items_by_stage: Record<string, number>;
+  /** Items already sent or answered: their conversation history goes with them. */
+  engaged_items: number;
+  campaigns: Array<{ campaign_id: string; name: string; items_removed: number; items_left: number }>;
+  drafts: number;
+  messages: number;
+  events: number;
+  /** Calendly bookings: kept, only un-linked. */
+  bookings_kept: number;
+}
+
+export interface ProspectDeleteResult {
+  status: string;
+  domain: string;
+  found: boolean;
+  prospects_removed: number;
+  items_removed: number;
+  engaged_items_removed: number;
+  campaigns_touched: string[];
+  events_removed: number;
+  messages_removed: number;
+  drafts_removed: number;
+  followups_removed: number;
+}
+
 export const outreachApi = {
   baseUrl: BASE,
 
@@ -525,6 +556,18 @@ export const outreachApi = {
   deleteProspectsByRun: (runId: string) =>
     req<{ status: string; campaigns_removed: number; items_removed: number; prospects_removed: number }>(
       `/research/runs/${encodeURIComponent(runId)}`,
+      { method: "DELETE" },
+    ),
+
+  /** What deleting this prospect would remove (items, drafts, conversation, audit rows), counted. Reads only. */
+  prospectDeletePlan: (domain: string) =>
+    req<ProspectDeletePlan>(`/prospects/${encodeURIComponent(domain)}/delete-plan`),
+
+  /** Permanently deletes one prospect with its campaign items, drafts, conversation and audit events (Calendly
+   *  bookings are kept). Items already sent or answered need `acknowledgeEngaged`. */
+  deleteProspect: (domain: string, opts: { acknowledgeEngaged?: boolean } = {}) =>
+    req<ProspectDeleteResult>(
+      `/prospects/${encodeURIComponent(domain)}${opts.acknowledgeEngaged ? "?acknowledge_engaged=true" : ""}`,
       { method: "DELETE" },
     ),
 

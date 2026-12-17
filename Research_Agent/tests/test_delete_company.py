@@ -213,6 +213,8 @@ def test_a_deleted_company_is_discovered_and_researched_again(monkeypatch):
 @pytest.fixture
 def client(conn, monkeypatch):
     monkeypatch.setattr(api.db, "connect", lambda *a, **k: conn)
+    # Standalone Research: no Outreach to clean (test_delete_company_outreach.py covers the cascade).
+    monkeypatch.setattr(api, "_outreach_client", lambda: None)
     return TestClient(api.app)
 
 
@@ -220,7 +222,8 @@ def test_route_deletes_and_clears_every_list(conn, client):
     seed(conn, "a.com")
     response = client.delete("/companies/a.com")
     assert response.status_code == 200
-    assert response.json() == {"status": "ok", "domain": "a.com", "also_claimed_by": []}
+    assert response.json() == {"status": "ok", "domain": "a.com", "also_claimed_by": [],
+                               "outreach": {"status": "not_configured"}}
     assert db.get_scores(conn, "A") == [] and db.get_saved(conn) == []
     assert client.delete("/companies/a.com").status_code == 404
 

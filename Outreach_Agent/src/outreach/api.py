@@ -24,7 +24,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 from .automation.routes import router as automation_router
-from . import db, draft_review, export_excel, ingest, personalize, pipeline, recipient_change, recipients
+from . import db, draft_review, export_excel, ingest, personalize, pipeline, prospect_delete, recipient_change, recipients
 from .calendly import db as calendly_db
 from .calendly.routes import router as calendly_router
 from .config import load_config
@@ -364,6 +364,38 @@ def list_prospects(run_id: Optional[str] = None) -> list[dict[str, Any]]:
         return [p.model_dump(mode="json") for p in db.list_prospects(conn, run_id=run_id)]
     finally:
         conn.close()
+
+
+@app.get("/prospects/{domain}/delete-plan")
+def prospect_delete_plan(domain: str) -> dict[str, Any]:
+    """What deleting this prospect would remove (its campaign items, drafts, conversation and audit rows),
+    counted, and what is kept. Reads only: the Dashboard's confirmation shows it before anything is deleted."""
+    conn = db.connect()
+    try:
+        return prospect_delete.plan(conn, domain)
+    except prospect_delete.ProspectDeleteRefused as exc:
+        raise HTTPException(exc.status, str(exc)) from exc
+    finally:
+        conn.close()
+
+
+@app.delete("/prospects/{domain}")
+def delete_prospect(domain: str, acknowledge_engaged: bool = False) -> dict[str, Any]:
+    """Permanently delete one prospect from the active Outreach system: the prospect, every campaign item for
+    it, and those items' drafts, conversation, follow-up ledger and audit events. Calendly bookings are kept
+    (un-linked); campaigns and every other company are untouched. See `prospect_delete`.
+
+    Idempotent: a company with nothing here answers 200 with `found: false`. An item that was already sent or
+    answered refuses with 409 unless `acknowledge_engaged=true`. Used by the Prospects page's Delete button and
+    by the Research Agent's Delete company."""
+    conn = db.connect()
+    try:
+        result = prospect_delete.delete(conn, domain, acknowledge_engaged=acknowledge_engaged)
+    except prospect_delete.ProspectDeleteRefused as exc:
+        raise HTTPException(exc.status, str(exc)) from exc
+    finally:
+        conn.close()
+    return {"status": "ok", **result}
 
 
 # ----------------------------------------------------------------------------

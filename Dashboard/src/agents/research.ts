@@ -6,6 +6,7 @@
 
 import { agentBaseUrl } from "./registry";
 import { withToken } from "../auth";
+import type { ProspectDeletePlan, ProspectDeleteResult } from "./outreach";
 
 const BASE = agentBaseUrl("research");
 
@@ -964,6 +965,31 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
   return res.json();
 }
 
+/** The Outreach half of a company delete plan (see Outreach's ProspectDeletePlan). */
+export type OutreachDeleteImpact =
+  | ({ status: "ok" } & ProspectDeletePlan)
+  | { status: "not_configured" }
+  | { status: "unreachable"; error?: string };
+
+export interface CompanyDeletePlan {
+  domain: string;
+  name: string | null;
+  /** Why a delete would be refused right now (suppression list, unfinished job), or null. */
+  refusal: string | null;
+  research: { scores: number; qualifications: number; job_postings: number; contacts: number;
+              saved_companies: number; runs: number };
+  outreach: OutreachDeleteImpact;
+}
+
+export interface CompanyDeleteResult {
+  status: string;
+  domain: string;
+  also_claimed_by: string[];
+  outreach:
+    | { status: "not_configured" }
+    | ({ status: "ok" } & Partial<ProspectDeleteResult>);
+}
+
 export const researchApi = {
   baseUrl: BASE,
 
@@ -985,11 +1011,17 @@ export const researchApi = {
 
   deleteRun: (runId: string) => req<{ status: string }>(`/runs/${runId}`, { method: "DELETE" }),
 
-  /** Permanently removes a company from research (every run). `also_claimed_by`
-   *  names other stored companies that list this domain as their own address. */
-  deleteCompany: (domain: string) =>
-    req<{ status: string; domain: string; also_claimed_by: string[] }>(
-      `/companies/${encodeURIComponent(domain)}`,
+  /** What deleting a company would remove, counted: its research records and (asked of Outreach) its prospect,
+   *  campaign items, drafts and conversation. Reads only. */
+  companyDeletePlan: (domain: string) =>
+    req<CompanyDeletePlan>(`/companies/${encodeURIComponent(domain)}/delete-plan`),
+
+  /** Permanently removes a company from the active system: its research records (every run) AND its Outreach
+   *  prospect, campaign items and drafts. Items already sent or answered need `confirmEngaged`.
+   *  `also_claimed_by` names other stored companies that list this domain as their own address. */
+  deleteCompany: (domain: string, opts: { confirmEngaged?: boolean } = {}) =>
+    req<CompanyDeleteResult>(
+      `/companies/${encodeURIComponent(domain)}${opts.confirmEngaged ? "?confirm_engaged=true" : ""}`,
       { method: "DELETE" },
     ),
 

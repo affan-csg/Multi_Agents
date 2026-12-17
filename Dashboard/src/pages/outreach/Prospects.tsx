@@ -1,22 +1,15 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useCachedFetch } from "../../hooks/useCachedFetch";
-import {
-  createColumnHelper,
-  flexRender,
-  getCoreRowModel,
-  getSortedRowModel,
-  useReactTable,
-  type SortingState,
-} from "@tanstack/react-table";
+import type { SortingState } from "@tanstack/react-table";
 import { researchApi, type RunSummary } from "../../agents/research";
-import { outreachApi, type ExcludedProspect, type ImportedProspect, type JobSnapshot } from "../../agents/outreach";
-import { Avatar, EmptyState, Icon, ScorePill, StatCard, TableRowsSkeleton } from "../../components/ui";
+import { outreachApi, type ExcludedProspect, type ImportedProspect, type JobSnapshot, type ProspectDeletePlan } from "../../agents/outreach";
+import { EmptyState, Icon, StatCard } from "../../components/ui";
+import { ProspectsTable } from "../../components/ProspectsTable";
 import { RunOverlay } from "../../components/RunOverlay";
 import { ConfirmModal } from "../../components/ConfirmModal";
+import { DeleteConfirmModal } from "../../components/DeleteConfirmModal";
+import { deleteErrorMessage, prospectDeleteSummary, prospectDeletedText } from "../../deleteCompany";
 import { invalidate } from "../../hooks/useCachedFetch";
-import {
-  AssessmentSummary,
-} from "../../components/ResearchAssessment";
 import {
   AssessmentFilterControls,
 } from "../../components/ResearchAssessmentFilters";
@@ -25,101 +18,6 @@ import {
   matchesAssessmentFilters,
   type AssessmentFilters,
 } from "../../components/assessmentFilterLogic";
-
-const columnHelper = createColumnHelper<ImportedProspect>();
-
-function makeColumns(runLabels: Map<string, string>) {
-  return [
-  columnHelper.accessor((r) => r.name || r.research_domain, {
-    id: "company",
-    header: "Company",
-    cell: (info) => {
-      const row = info.row.original;
-      const runCount = row.research_run_ids?.length ?? 0;
-      return (
-        <div className="cell-company">
-          <Avatar name={row.name || row.research_domain} size="sm" />
-          <div>
-            <div className="cell-company-name">
-              {row.name || row.research_domain}
-              {runCount > 1 && (
-                <span
-                  className="run-count-badge"
-                  title={`Imported from ${runCount} research runs: ${row.research_run_ids
-                    .map((id) => runLabels.get(id) || id)
-                    .join(", ")}`}
-                >
-                  in {runCount} runs
-                </span>
-              )}
-            </div>
-            <div className="cell-company-domain">{row.research_domain}</div>
-          </div>
-        </div>
-      );
-    },
-  }),
-  columnHelper.accessor("tier", {
-    header: "Tier",
-    cell: (info) => (info.getValue() ? <span className={`tier-badge tier-${info.getValue()}`}>{info.getValue()}</span> : <span className="cell-muted">—</span>),
-  }),
-  columnHelper.accessor("score", {
-    header: "Score",
-    cell: (info) => {
-      const v = info.getValue();
-      return v != null ? <ScorePill score={v} /> : <span className="cell-muted">—</span>;
-    },
-  }),
-  columnHelper.accessor("industry", {
-    header: "Industry",
-    cell: (info) => <span className="cell-muted">{info.getValue() || "—"}</span>,
-  }),
-  columnHelper.display({
-    id: "assessment",
-    header: "Targeting",
-    cell: (info) => <AssessmentSummary assessment={info.row.original.raw_prospect?.research_assessment} />,
-  }),
-  columnHelper.accessor("contact_name", {
-    header: "Contact",
-    cell: (info) => {
-      const row = info.row.original;
-      return row.contact_email ? (
-        <div>
-          <div>{row.contact_name || row.contact_email}</div>
-          <div className="cell-company-domain">{row.contact_email}</div>
-        </div>
-      ) : (
-        <span className="cell-muted">Needs contact</span>
-      );
-    },
-  }),
-  columnHelper.display({
-    id: "pain",
-    header: "Qualified",
-    cell: (info) => {
-      const row = info.row.original;
-      if (row.pain_summary) {
-        return (
-          <span className="tier-badge tier-A">
-            <Icon name="sparkle" size={12} /> yes
-          </span>
-        );
-      }
-      if (row.qualification_failed) {
-        return (
-          <span
-            className="tier-badge tier-D"
-            title="AI qualification failed after retries in the Research Agent -- not silently marked complete. Retry it from the company's profile in Research, then re-import here."
-          >
-            <Icon name="info" size={12} /> failed
-          </span>
-        );
-      }
-      return <span className="cell-muted">—</span>;
-    },
-  }),
-  ];
-}
 
 const TIER_OPTIONS = ["A", "B", "C", "D"] as const;
 const CONTACT_OPTIONS = [
@@ -133,7 +31,11 @@ export function Prospects() {
   const { data: runsData } = useCachedFetch<RunSummary[]>("research-runs", () => researchApi.listRuns());
   const runs = runsData ?? [];
   const runLabels = useMemo(() => new Map(runs.map((r) => [r.run_id, r.label || r.run_id])), [runs]);
-  const columns = useMemo(() => makeColumns(runLabels), [runLabels]);
+  const [deleteTarget, setDeleteTarget] = useState<ImportedProspect | null>(null);
+  const [deletePlan, setDeletePlan] = useState<{ domain: string; plan: ProspectDeletePlan | null; error: string | null }>(
+    { domain: "", plan: null, error: null });
+  const [deletingProspect, setDeletingProspect] = useState(false);
+  const [prospectDeleteResult, setProspectDeleteResult] = useState<string | null>(null);
   const [selectedRun, setSelectedRun] = useState<string>("");
   const [tiers, setTiers] = useState("A,B");
   const [sorting, setSorting] = useState<SortingState>([{ id: "score", desc: true }]);
@@ -204,15 +106,6 @@ export function Prospects() {
     if (runs.length > 0 && !selectedRun) setSelectedRun(runs[0].run_id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [runs]);
-
-  const table = useReactTable({
-    data: prospects,
-    columns,
-    state: { sorting },
-    onSortingChange: setSorting,
-    getCoreRowModel: getCoreRowModel(),
-    getSortedRowModel: getSortedRowModel(),
-  });
 
   const stats = useMemo(() => ({
     total: allProspects.length,
@@ -303,6 +196,37 @@ export function Prospects() {
       setDeleteRunError(e instanceof Error ? e.message : String(e));
     } finally {
       setDeletingRun(false);
+    }
+  }
+
+  const openDelete = useCallback((row: ImportedProspect) => {
+    const domain = row.research_domain;
+    setDeleteTarget(row);
+    setProspectDeleteResult(null);
+    setDeletePlan({ domain, plan: null, error: null });
+    outreachApi.prospectDeletePlan(domain).then(
+      (plan) => setDeletePlan((cur) => (cur.domain === domain ? { domain, plan, error: null } : cur)),
+      (e) => setDeletePlan((cur) => (cur.domain === domain ? { domain, plan: null, error: deleteErrorMessage(e) } : cur)),
+    );
+  }, []);
+
+  // Not optimistic: the row leaves only once the server says it is gone. The delete also removes the
+  // prospect's campaign items and drafts, so every list that shows them is refreshed.
+  async function confirmDeleteProspect() {
+    const target = deleteTarget;
+    if (!target || deletingProspect) return;
+    const engaged = (deletePlan.plan?.engaged_items ?? 0) > 0;
+    setDeletingProspect(true);
+    try {
+      const result = await outreachApi.deleteProspect(target.research_domain, { acknowledgeEngaged: engaged });
+      setDeleteTarget(null);
+      for (const key of ["prospects", "campaigns", "campaign-items", "outreach-analytics", "bookings"]) invalidate(key);
+      refreshProspects();
+      setProspectDeleteResult(`${target.name || target.research_domain} deleted. ${prospectDeletedText(result)}`);
+    } catch (e) {
+      setDeletePlan((cur) => ({ ...cur, error: deleteErrorMessage(e) }));
+    } finally {
+      setDeletingProspect(false);
     }
   }
 
@@ -450,6 +374,7 @@ export function Prospects() {
 
       {deleteRunError && <p className="error-text">{deleteRunError}</p>}
       {deleteRunResult && <p className="success-text">{deleteRunResult}</p>}
+      {prospectDeleteResult && <p className="success-text" role="status">{prospectDeleteResult}</p>}
 
       <div className="table-card">
         {!loading && allProspects.length === 0 ? (
@@ -457,40 +382,31 @@ export function Prospects() {
         ) : !loading && prospects.length === 0 ? (
           <EmptyState icon="search" message="No prospects match your filters." />
         ) : (
-          <div className="table-scroll">
-            <table className="data-table">
-              <thead>
-                {table.getHeaderGroups().map((hg) => (
-                  <tr key={hg.id}>
-                    {hg.headers.map((header) => (
-                      <th key={header.id} onClick={header.column.getToggleSortingHandler()}>
-                        <span className="th-inner">
-                          {flexRender(header.column.columnDef.header, header.getContext())}
-                        </span>
-                      </th>
-                    ))}
-                  </tr>
-                ))}
-              </thead>
-              <tbody>
-                {loading ? (
-                  <TableRowsSkeleton columns={columns.length} />
-                ) : (
-                  table.getRowModel().rows.map((row) => (
-                    <tr key={row.id}>
-                      {row.getVisibleCells().map((cell) => (
-                        <td key={cell.id}>{flexRender(cell.column.columnDef.cell, cell.getContext())}</td>
-                      ))}
-                    </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-          </div>
+          <ProspectsTable
+            prospects={prospects}
+            loading={loading}
+            runLabels={runLabels}
+            sorting={sorting}
+            onSortingChange={setSorting}
+            onDelete={openDelete}
+          />
         )}
       </div>
 
       {activeJob && busy && <RunOverlay job={activeJob} />}
+
+      {deleteTarget && (
+        <DeleteConfirmModal
+          title="Delete prospect?"
+          summary={prospectDeleteSummary(deleteTarget.name || "", deleteTarget.research_domain,
+            deletePlan.domain === deleteTarget.research_domain ? deletePlan.plan : null)}
+          error={deletePlan.domain === deleteTarget.research_domain ? deletePlan.error : null}
+          busy={deletingProspect}
+          confirmLabel="Delete prospect"
+          onConfirm={confirmDeleteProspect}
+          onCancel={() => setDeleteTarget(null)}
+        />
+      )}
 
       {confirmDeleteRun && viewRun && (
         <ConfirmModal

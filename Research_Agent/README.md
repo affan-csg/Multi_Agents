@@ -571,7 +571,17 @@ The trash icon beside a company's Save icon in the Companies table (`DELETE /com
 - **Kept:** the append-only `research_*` history (scores are copied into it as they are deleted), a
   run's recorded Top-N `advancement` list, job results and usage telemetry. The owner can erase the
   history with `purge_research_history` in the SQL editor.
-- **Not touched:** Outreach. Prospects, drafts and campaigns already imported stay and can still send.
+- **Outreach too:** before it removes its own record, Research asks the Outreach Agent to forget the company
+  (`DELETE /outreach/prospects/{domain}`): the prospect, every campaign item for it and those items'
+  drafts, conversation, follow-up ledger and audit events. Campaigns stay (even with no items left) and
+  Calendly bookings are only un-linked. The order is Research check, then Outreach, then Research, so a
+  failure never leaves an orphan: if Outreach is unreachable nothing is deleted anywhere (502); if a
+  campaign item was already sent or answered the call is refused (409) until the request carries
+  `confirm_engaged=true` (the Dashboard sends it only after showing that warning); if the last Research step
+  fails, the answer says the Outreach records are already gone and the same call can be repeated.
+  `GET /companies/{domain}/delete-plan` counts everything on both sides first (reads only) and is what the
+  Dashboard's confirmation shows. Without `OUTREACH_API_BASE` (standalone Research) the Outreach step is
+  skipped and reported as `not_configured`.
 - **Refused (409):** a suppression-listed company (remove it from Settings first), and while a job
   that could use it is unfinished (any running discovery, or a pending, running or quota-blocked job
   of a run that holds the company). A command-line run has no job record and cannot be detected.

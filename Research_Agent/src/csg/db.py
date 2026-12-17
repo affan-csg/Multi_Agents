@@ -528,6 +528,53 @@ def _also_claimed_by(conn: Any, domain: str) -> list[str]:
     return sorted(found)
 
 
+def find_stored_company(conn: Any, domain: str) -> Optional[dict[str, Any]]:
+    """The stored `companies` row (domain, name, research_outcomes) for a domain or a URL spelling of it."""
+    for candidate in dict.fromkeys((domain, normalize_domain(domain))):
+        rows = conn.select("companies", domain=f"eq.{candidate}", select="domain,name,research_outcomes", limit=1)
+        if rows:
+            return rows[0]
+    return None
+
+
+# What a company delete removes, by table, for the confirmation a person reads first.
+_PLAN_TABLES = (
+    ("scores", "scores"), ("qualifications", "qualifications"), ("job_postings", "job_postings"),
+    ("contacts", "contacts"), ("saved_companies", "saved_companies"),
+)
+
+
+def plan_company_delete(conn: Any, domain: str) -> Optional[dict[str, Any]]:
+    """What `delete_company` would remove, counted, and whether it would refuse. Reads only.
+
+    None when no such company is stored. `refusal` is the reason a delete would be refused right now
+    (suppression list, unfinished job), or None."""
+    stored = find_stored_company(conn, domain)
+    if stored is None:
+        return None
+    domain = stored["domain"]
+    counts = {label: len(conn.select(table, domain=f"eq.{domain}", select="domain"))
+              for label, table in _PLAN_TABLES}
+    try:
+        _refuse_company_delete(conn, domain, stored.get("research_outcomes"))
+        refusal = None
+    except CompanyDeleteRefused as exc:
+        refusal = str(exc)
+    return {"domain": domain, "name": stored.get("name"), "refusal": refusal,
+            "runs": len(_company_run_ids(conn, domain, stored.get("research_outcomes"))), **counts}
+
+
+def check_company_deletable(conn: Any, domain: str) -> Optional[str]:
+    """The stored domain when `delete_company` would go ahead; None when no such company is stored.
+    Raises CompanyDeleteRefused (nothing written) for a suppression-listed company or unfinished work. The
+    API runs this before it asks Outreach to forget the company, so a refusal changes nothing anywhere."""
+    stored = find_stored_company(conn, domain)
+    if stored is None:
+        return None
+    _refuse_company_delete(conn, stored["domain"], stored.get("research_outcomes"))
+    return stored["domain"]
+
+
 def delete_company(conn: SupabaseConn, domain: str) -> Optional[dict[str, Any]]:
     """Permanently delete one company and everything the research system keeps about it.
 
@@ -543,7 +590,8 @@ def delete_company(conn: SupabaseConn, domain: str) -> Optional[dict[str, Any]]:
 
     Kept: the append-only `research_*` history (migration 017; scores are copied into it by the
     018 trigger as they are deleted), a run's write-once `advancement` selection, job results and
-    usage telemetry. Nothing in Outreach is touched.
+    usage telemetry. This function never reaches Outreach: the API (`DELETE /companies/{domain}`) asks
+    Outreach to forget the company first (`prospect_delete`), then calls this.
 
     Refused (`CompanyDeleteRefused`, nothing written) for a suppression-listed company, and while a
     job that could use the company is unfinished.
@@ -551,12 +599,7 @@ def delete_company(conn: SupabaseConn, domain: str) -> Optional[dict[str, Any]]:
     Order matters for a retry: checkpoints first, the company row last, so a failure part-way
     leaves the company listed and deletable again.
     """
-    stored = None
-    for candidate in dict.fromkeys((domain, normalize_domain(domain))):
-        rows = conn.select("companies", domain=f"eq.{candidate}", select="domain,research_outcomes", limit=1)
-        if rows:
-            stored = rows[0]
-            break
+    stored = find_stored_company(conn, domain)
     if stored is None:
         return None
     domain, outcomes = stored["domain"], stored.get("research_outcomes")

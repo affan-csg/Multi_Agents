@@ -22,13 +22,13 @@ describe("delete company", () => {
     expect(html).toMatch(/aria-label="Save company".*?aria-label="Delete Acme"/s);
   });
 
-  it("says what is removed, what stays and that it cannot be undone", () => {
+  it("no longer claims Outreach records are untouched", () => {
     const text = deleteCompanyMessage("Acme", "acme.com");
     expect(text).toContain("Acme (acme.com)");
     expect(text).toContain("discover it again");
-    expect(text).toContain("Outreach");
     expect(text).toContain("cannot be undone");
-    expect(deleteCompanyMessage("", "acme.com")).toContain("delete acme.com from research");
+    expect(text).not.toMatch(/not removed|is not removed|unaffected/i);
+    expect(text).toContain("Research and Outreach");
   });
 
   it("shows the server's reason for a refusal", () => {
@@ -49,5 +49,11 @@ describe("delete company", () => {
     const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
     expect(url.endsWith("/companies/acme.com")).toBe(true);
     expect(init.method).toBe("DELETE");
+    await researchApi.deleteCompany("acme.com", { confirmEngaged: true });
+    expect((fetchMock.mock.calls[1] as unknown as [string])[0].endsWith("/companies/acme.com?confirm_engaged=true")).toBe(true);
+    await researchApi.companyDeletePlan("acme.com");
+    const [planUrl, planInit] = fetchMock.mock.calls[2] as unknown as [string, RequestInit | undefined];
+    expect(planUrl.endsWith("/companies/acme.com/delete-plan")).toBe(true);
+    expect(planInit?.method ?? "GET").toBe("GET");
   });
 });
