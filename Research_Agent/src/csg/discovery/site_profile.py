@@ -43,7 +43,7 @@ from urllib.parse import urljoin, urlparse, urlunparse
 
 import httpx
 
-from .. import recency, titles
+from .. import geo_scope, recency, titles
 from ..claim_quality import customer_name_problem, is_legal_page, offering_problem, usable_items
 from ..models import Company, ProvenanceValue
 from ..nav_labels import is_navigation_label
@@ -1605,13 +1605,15 @@ async def profile_official_site(
         if site.home is None:
             # The home page was refused; other pages of the site were not.
             if site.pages:
-                walled = _dedupe_facts(extract_facts(company, site.crawl_domain, site.pages, has_home=False))
+                walled = _dedupe_facts(_with_headquarters_check(
+                    company, site.pages, extract_facts(company, site.crawl_domain, site.pages, has_home=False), metadata))
                 applied = _apply_facts(company, walled, retrieved_at=retrieved_at)
                 recency.reconcile(company)
                 metadata["fields"].update({field_name: "accepted" for field_name in applied})
             return metadata
         home, pages, crawl_domain = site.home, site.pages, site.crawl_domain
-        facts = _dedupe_facts(extract_facts(company, crawl_domain, pages))
+        facts = _dedupe_facts(_with_headquarters_check(
+            company, pages, extract_facts(company, crawl_domain, pages), metadata))
         careers = _extract_careers(pages, crawl_domain)
         if careers.get("careers_url") and not company.careers_url:
             # A first-party careers URL discovered on the official site is
@@ -1776,6 +1778,221 @@ def _settle_person(company: Company, fact: SiteFact) -> bool:
     return True
 
 
+def _same_website(stored: Any, stated: Any) -> bool:
+    """The company's own page names the same web address (host) as the accepted value."""
+    a, b = normalize_domain(str(stored or "")), normalize_domain(str(stated or ""))
+    return bool(a) and a == b
+
+
+def _place(value: Any) -> tuple[str, str]:
+    if not isinstance(value, dict):
+        return "", ""
+    clean = lambda v: re.sub(r"[^a-z0-9 ]", "", str(v or "").casefold()).strip()  # noqa: E731
+    state = geo_scope.normalize_state(value.get("state"))
+    return clean(value.get("city")), (state or clean(value.get("state")))
+
+
+def _state_agrees(a: str, b: str) -> bool:
+    """Two states named on both sides are one state: ``Georgia`` and ``GA`` agree, so do ``Mich.`` and ``MI``
+    (a traditional abbreviation agrees with the one state it begins); ``OH`` and ``GA`` never do."""
+    clean = lambda v: re.sub(r"[^a-z0-9 ]", "", str(v or "").casefold()).strip()  # noqa: E731
+    code_a, code_b = geo_scope.normalize_state(a), geo_scope.normalize_state(b)
+    if code_a and code_b:
+        return code_a == code_b
+    for code, other in ((code_a, clean(b)), (code_b, clean(a))):
+        name = clean(geo_scope.US_STATES.get(code or "", ""))
+        if code and len(other) >= 3 and name.startswith(other):
+            return True
+    return clean(a) == clean(b)
+
+
+def _same_headquarters(stored: Any, stated: Any) -> bool:
+    """The company's own page names the same city and state as the accepted headquarters. A state that is
+    stated on both sides must agree (``Georgia`` and ``GA`` are one state); a city that is missing never
+    agrees."""
+    (city_a, state_a), (city_b, state_b) = _place(stored), _place(stated)
+    agree = not state_a or not state_b or state_a == state_b or _state_agrees(
+        str((stored or {}).get("state") or ""), str((stated or {}).get("state") or ""))
+    return bool(city_a) and city_a == city_b and agree
+
+
+# --- confirming an accepted headquarters on the company's own pages ------------------------
+#
+# What the company says about where its headquarters is takes more shapes than the one labelled line the
+# new-value extraction reads: a sentence in an About page, a careers FAQ or a press-release boilerplate, a
+# labelled address on a contact page or in a footer, an Organization address in structured data, a page's
+# location metadata. They are used here only to CHECK a headquarters the research already accepted:
+#
+# * a statement that names the accepted city (and the same state, when both say one) is stored as a
+#   first-party source of that value, as the web address is (``_support_accepted_value``);
+# * nothing accepted is changed, and a different place is never written over it;
+# * when the company's own pages state a different place as THE headquarters, nothing is added (the pages
+#   disagree with the value, or with each other): the disagreement is recorded in the site metadata for a
+#   person, and counted by ``scripts/replay_evidence.py``.
+
+_CITY_ALIASES = {"new york city": "new york", "nyc": "new york", "washington dc": "washington",
+                 "washington d c": "washington", "saint louis": "st louis", "saint paul": "st paul"}
+
+
+def _city_key(city: Any) -> str:
+    key = re.sub(r"[^a-z0-9 ]", " ", str(city or "").casefold().replace(".", ""))
+    key = re.sub(r"\bsaint\b", "st", " ".join(key.split()))
+    return _CITY_ALIASES.get(key, key)
+
+
+def _statement_matches(accepted: dict[str, Any], statement: "site_extractors.HqStatement") -> bool:
+    """The page's headquarters is the accepted city (a street that ran into a labelled address block is
+    allowed before it) and, where both name a state, the same state."""
+    wanted, stated = _city_key(accepted.get("city")), _city_key(statement.city)
+    if not wanted or not stated:
+        return False
+    if stated != wanted and not (statement.kind in ("label", "markup") and stated.endswith(" " + wanted)):
+        return False
+    state_a, state_b = str(accepted.get("state") or "").strip(), (statement.state or "").strip()
+    return not state_a or not state_b or _state_agrees(state_a, state_b)
+
+
+def _markup_places(page: "FetchedPage") -> list["site_extractors.HqStatement"]:
+    """The one address an Organization's structured data gives, or its location metadata. Several addresses
+    are branches, not a headquarters, and are not read."""
+    found: list[site_extractors.HqStatement] = []
+    for node in _walk_json(_json_ld(page.body)):
+        if not _is_organization_node(node):
+            continue
+        addresses: list[Any] = []
+        for key in ("address", "location"):
+            value = node.get(key)
+            if isinstance(value, dict) and isinstance(value.get("address"), (dict, str)):
+                value = value["address"]
+            addresses.extend(value if isinstance(value, list) else [value])
+        addresses = [a for a in addresses if a]
+        if len(addresses) != 1:
+            continue
+        address = addresses[0]
+        if isinstance(address, dict):
+            parts = _address_parts(address)
+            city, region = parts.get("addressLocality", ""), parts.get("addressRegion", "")
+        elif isinstance(address, str):
+            tail = site_extractors._ADDRESS_TAIL.search(address)
+            city, region = (tail.group("city").strip(), tail.group("state").strip()) if tail else ("", "")
+        else:
+            continue
+        if city:
+            found.append(site_extractors.HqStatement(
+                city, region, json.dumps(address, ensure_ascii=False, sort_keys=True, default=str)[:400], "markup"))
+    locality = _meta_content(page.body, "business:contact_data:locality") or _meta_content(page.body, "og:locality")
+    region = _meta_content(page.body, "business:contact_data:region") or _meta_content(page.body, "og:region")
+    if locality:
+        found.append(site_extractors.HqStatement(
+            locality, region, _meta_tag(page.body, "business:contact_data:locality")
+            or _meta_tag(page.body, "og:locality") or locality, "markup"))
+    return found
+
+
+def _confirm_headquarters(company: Company, pages: list[FetchedPage]) -> tuple[Optional[SiteFact], dict[str, Any]]:
+    """The company's own statement of the headquarters the research already accepted, and what its pages say
+    when they say something else. ``({}``-metadata and no fact when no headquarters was accepted."""
+    outcome = company.research_outcomes.get("headquarters")
+    accepted = company.headquarters.value if company.headquarters else None
+    if (not isinstance(outcome, dict) or outcome.get("status") != "accepted_and_mapped"
+            or not isinstance(accepted, dict) or not accepted.get("city")):
+        return None, {}
+    names = _statement_names(company)
+    groups: dict[tuple[str, str, str], list[tuple[FetchedPage, Any]]] = {}
+    for page in pages:
+        for statement in [*site_extractors.hq_statements(page.body, names), *_markup_places(page)]:
+            groups.setdefault((page.url, statement.kind, statement.excerpt), []).append((page, statement))
+    supporting: list[tuple[FetchedPage, Any]] = []
+    contradicting: list[dict[str, Any]] = []
+    for (url, kind, excerpt), members in groups.items():
+        hit = next(((p, st) for p, st in members if _statement_matches(accepted, st)), None)
+        if hit:
+            supporting.append(hit)
+        elif kind == "prose":
+            # A sentence naming other places as the headquarters and not the accepted one. A labelled address
+            # block ("Belgium (Global HQ)") is one of several offices and is not a contradiction.
+            contradicting.append({"url": url, "excerpt": excerpt[:240],
+                                  "places": [{"city": st.city, "state": st.state} for _, st in members]})
+    check: dict[str, Any] = {"accepted": {k: accepted.get(k) for k in ("city", "state") if accepted.get(k)}}
+    if contradicting:
+        check.update(status="conflict", statements=contradicting[:3], supporting=len(supporting))
+        return None, check
+    if not supporting:
+        check["status"] = "not_stated"
+        return None, check
+    supporting.sort(key=lambda hit: (not _is_hq_source(hit[0]), hit[0].url))
+    page, statement = supporting[0]
+    if _text_is_malformed(statement.excerpt):
+        check["status"] = "not_stated"
+        return None, check
+    basis = f"stated_headquarters:{statement.kind}" + ("" if statement.state else ":state_not_stated")
+    check.update(status="supported", source_url=page.url, excerpt=statement.excerpt[:240], basis=basis)
+    return SiteFact(field="headquarters", value=dict(accepted), url=page.url, excerpt=statement.excerpt[:1200],
+                    basis=basis), check
+
+
+def _with_headquarters_check(company: Company, pages: list[FetchedPage], facts: list[SiteFact],
+                             metadata: dict[str, Any]) -> list[SiteFact]:
+    """Add the confirmation of the accepted headquarters to ``facts`` and record what the pages said."""
+    fact, check = _confirm_headquarters(company, pages)
+    if check:
+        metadata["headquarters_check"] = check
+    return [*facts, fact] if fact else facts
+
+
+# Accepted fields whose value the company's own page can state word for word, and how "the same" is judged.
+# Only single-valued facts: a list (services) or free text (description) is never "the same" as a page's, and
+# those fields are also the ones compared for conflict, which a first-party line must never cause.
+_FIRST_PARTY_SUPPORT = {
+    "official_website": (lambda company: company.website.value if company.website else None, _same_website),
+    "headquarters": (lambda company: company.headquarters.value if company.headquarters else None,
+                     _same_headquarters),
+}
+
+
+def _site_evidence_item(company: Company, fact: SiteFact, criterion: str, evidence_key: str,
+                        retrieved_at: str) -> dict[str, Any]:
+    return {
+        "evidence_key": evidence_key,
+        "field": fact.field,
+        "criterion": criterion,
+        "claim": {fact.field: fact.value},
+        "source_name": f"{company.name or company.domain} — official website",
+        "source_url": fact.url,
+        "excerpt": fact.excerpt,
+        "evidence_type": "direct",
+        "confidence": fact.confidence,
+        "source_tier": 1,
+        "verification_method": SOURCE_NAME,
+        "retrieved_at": retrieved_at,
+        **({"extraction": fact.basis} if fact.basis else {}),
+    }
+
+
+def _support_accepted_value(company: Company, fact: SiteFact, criterion: str, *, retrieved_at: str) -> bool:
+    """The model already settled this field; the company's own page, read just now, states the same value.
+
+    The page's statement is stored beside the model's as a first-party source of the field (it is the same
+    evidence item an unsettled field would have been given). The accepted value, its status, its verification
+    and every other source are untouched, and a page that states a different value adds nothing: it is neither
+    a source for the accepted value nor a correction of it. Returns whether a source was added."""
+    rule = _FIRST_PARTY_SUPPORT.get(fact.field)
+    outcome = company.research_outcomes.get(fact.field)
+    if rule is None or not isinstance(outcome, dict) or outcome.get("status") != "accepted_and_mapped":
+        return False
+    read, same = rule
+    if not same(read(company), fact.value):
+        return False
+    evidence_key = _evidence_key(fact.field, criterion, {fact.field: fact.value}, fact.url, fact.excerpt)
+    if any(isinstance(item, dict) and item.get("evidence_key") == evidence_key for item in company.research_evidence):
+        return False
+    company.research_evidence.append(_site_evidence_item(company, fact, criterion, evidence_key, retrieved_at))
+    keys = list(outcome.get("evidence_keys") or [])
+    if keys and evidence_key not in keys:  # no keys means the field is read from every item of the field
+        outcome["evidence_keys"] = [*keys, evidence_key]
+    return True
+
+
 def _apply_facts(company: Company, facts: list[SiteFact], *, retrieved_at: str) -> set[str]:
     applied: set[str] = set()
     for fact in facts:
@@ -1789,6 +2006,7 @@ def _apply_facts(company: Company, facts: list[SiteFact], *, retrieved_at: str) 
             if not _settle_person(company, fact):
                 continue
         elif _outcome_is_accepted(company, fact.field) or _value_present(company, fact.field):
+            _support_accepted_value(company, fact, criterion, retrieved_at=retrieved_at)
             continue
         rejected = company.research_outcomes.get(fact.field)
         if isinstance(rejected, dict) and rejected.get("status") == "found_but_rejected":
@@ -1813,21 +2031,8 @@ def _apply_facts(company: Company, facts: list[SiteFact], *, retrieved_at: str) 
             isinstance(item, dict) and item.get("evidence_key") == evidence_key
             for item in company.research_evidence
         ):
-            company.research_evidence.append({
-                "evidence_key": evidence_key,
-                "field": fact.field,
-                "criterion": criterion,
-                "claim": claim,
-                "source_name": f"{company.name or company.domain} — official website",
-                "source_url": fact.url,
-                "excerpt": fact.excerpt,
-                "evidence_type": "direct",
-                "confidence": fact.confidence,
-                "source_tier": 1,
-                "verification_method": SOURCE_NAME,
-                "retrieved_at": retrieved_at,
-                **({"extraction": fact.basis} if fact.basis else {}),
-            })
+            company.research_evidence.append(
+                _site_evidence_item(company, fact, criterion, evidence_key, retrieved_at))
         acceptance = {
             "status": "accepted_and_mapped",
             "criterion": criterion,

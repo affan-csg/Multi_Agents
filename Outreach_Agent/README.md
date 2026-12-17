@@ -61,6 +61,79 @@ is already queued elsewhere, the existing "no contactable prospects" error fires
 (Failed items do not block — a company that said no can be re-queued if
 a later research run qualifies it anew.)
 
+## Who can be emailed
+
+`outreach/recipients.py` is the one rule, used by import, campaign creation, approval and redrafting.
+
+| Hunter status of the address | Effect |
+|---|---|
+| `valid` | may start `pending` (with a personalized draft and research that is not weak) |
+| `accept_all`, `unknown`, `webmail`, none | `needs_review` until a person approves it |
+| `invalid`, `disposable`, or no address | never chosen; the company is not imported and gets no item ("Needs contact") |
+
+The one recipient per company is a senior decision-maker if any has a usable address, else anyone who
+does; within each, HR/recruiting first, then engineering, then leadership or procurement. On
+re-import, an unsent item keeps its recipient while that address is still usable. If it disappeared,
+changed or stopped being `valid`, a `pending` item returns to `needs_review`. Sent items are not
+touched. To pick up a contact found later: run **Find contacts** in Research, import the run again,
+then create a campaign.
+
+**Exporting a campaign to Excel.** On the Dashboard's Campaigns page the kebab menu of each campaign has **Export to
+Excel** (`GET /campaigns/{id}/export/excel`, `outreach/export_excel.py`). One row per company and contact of that
+campaign, built when the option is chosen and never stored: company, domain, contact name, email and job title,
+email subject and body, campaign stage, why a held item is held, email verification (Verified / Accept-all /
+Unverified / Invalid / No email), and the dates created, last updated and sent. Items in every stage are included,
+held ones first. No internal id, key, message id or sending mailbox is exported, every cell is text (a subject that
+begins with `=` cannot run as a formula), and an empty campaign gives a workbook with the headings only. It reads the
+campaign and changes nothing (`tests/test_campaign_export.py`). `openpyxl` is now an Outreach dependency.
+
+**Fixing a held draft by hand moves it on (`outreach/draft_review.py`).** An item sits in `needs_review` for
+independent reasons: the recipient, research Research does not stand behind, or because personalization failed
+(the generic fallback template). After any edit of the draft -- an instruction sent to `/items/{id}/revise`, text
+saved by hand with `POST /items/{id}/draft`, or `POST /items/{id}/recheck` for a card fixed before this existed --
+one rule decides, and it can settle only the last reason:
+
+- the message must be real (a subject of at least two words with no line break, a body of at least 30 words
+  without the signature), have no unresolved placeholder (`{{name}}`, `[Company]`, `<first name>`,
+  `BODY_UNAVAILABLE`, ...), not be the generic template with names filled in (word-level similarity to the
+  fallback template for that company, 0.8 or more), and state at least two things Research knows about the
+  company that the template and the company's own name do not carry (its description, qualification angle, score
+  reasons, region, industry and open roles are compared; nothing is asked of a model);
+- the item moves to `pending` only when it was held for personalization (the template is still its draft, or the
+  last edit was checked and did not clear it) **and** nothing else holds it: a usable, `valid` address that is
+  still the one the draft was prepared for (`to_email`), and research Research stands behind. A missing,
+  invalid, accept-all, unknown or changed recipient, or weak research, keeps it in `needs_review` exactly as
+  before (the response and the card name the reason); an accept-all or unknown address still needs a person's
+  `approve`;
+- every edit is recorded in the item's history (`draft_edited`: source, whether personalization is resolved, the
+  problems, what else still holds it), and the move is its own `stage_change` (`needs_review` -> `pending`,
+  actor `system`, `reason: "personalization resolved by an edit"`, the recipient);
+- moving to `pending` sends nothing. A person still starts every send, and the last check below still runs for
+  each item.
+
+A card whose message was fixed by an earlier version, which recorded nothing, can be checked again with
+`POST /items/{id}/recheck`; it moves only if it was not put back into review by a safety check (a changed or
+unusable recipient, an unconfirmed address). If Research knows nothing about the company the message can be
+compared with, the check cannot say it is specific, so a person approves it as before.
+
+**The last check is at Send.** Whatever put an item in `pending` (an approval, a redraft, an import, a row
+from before these rules), `pipeline.send_campaign` checks each item again right before its email. It is
+**not** sent, and goes back to `needs_review` with the reason in its audit trail, when
+
+- the address cannot be used (missing, `invalid`, `disposable`, malformed);
+- it is not the address the draft was prepared for (`to_email`): a different person is a different email;
+- Hunter has not confirmed it (`accept_all`, unknown, webmail, none) and no person approved **that exact
+  address**. The approval is the `stage_change` into `pending` made by a person; it records the address
+  and Hunter's status (`detail.recipient`, `detail.verification`). An approval made before the address was
+  recorded, or a move into `pending` by the system, does not count.
+
+A `valid` address needs no approval. Nothing is marked failed and no draft, event or recipient record is
+deleted; the job result lists what was held (`held`). On the board a `pending` card Send would hold shows
+why ("Accept-all email", "Unverified email", "Invalid email", "Recipient changed"), and a person can
+approve the address in place (`POST /items/{id}/approve` also accepts such a `pending` item) instead of
+waiting for Send to return it. The synthetic Test Campaign (`*.csg-internal.invalid`, sent to your own
+mailboxes) is exempt. The rate limit, the draft that is sent and auto-send are unchanged.
+
 ## Stack
 
 - **Backend**: Python (FastAPI + Typer CLI), talking to its own Supabase
@@ -383,18 +456,9 @@ code changes needed to adjust it:
 - `research.qualified_tiers` — which Research tiers count as "qualified"
   (default `A`, `B`).
 - `selection` — how `campaign create` picks the top-N.
-  `require_contact_email` (default `true`) controls the **import** step —
-  whether a tier-matching prospect with no contact email is cached at all.
-  Left at the default, a contact-less Tier A/B company never reaches the
-  `prospects` cache, so it can never be selected into a campaign either
-  (`create_campaign_from_prospects` only ever sees what's cached, and filters
-  on `has_contact` again independently at selection time regardless of this
-  setting — see [WORKFLOW.md](WORKFLOW.md#2-create-campaign--ingestpy)). Set
-  to `false` to import a no-contact prospect anyway, purely so it's visible
-  on the Prospects page for manual follow-up — it will still never be
-  selected into a campaign on its own. Either way, every company excluded
-  for lacking a contact is reported back as `excluded_no_contact` from both
-  `POST /import` and `POST /campaigns`, not silently dropped.
+  `require_contact_email` (default `true`) controls whether **import** honours
+  Research's readiness flag. A company with no usable contact email is never
+  imported either way (see "Who can be emailed").
 - `sending` — `from_email`/`from_name`/`reply_to`, and `dry_run` to test the
   pipeline without spending real send quota.
 - `personalization` — LLM prompt/behavior for drafting emails.
@@ -500,6 +564,16 @@ Integration + 29 Analytics tests, by file:
   and stage transitions.
 - [test_db_roundtrip.py](tests/test_db_roundtrip.py) — every model field
   survives a write/read cycle against Supabase.
+- [test_draft_review.py](tests/test_draft_review.py) — editing a held draft: a personalization-failed card (the
+  PathAI East Coast case) moves to `pending` after a valid edit by instruction or by hand; the generic template
+  with names filled in, unresolved placeholders, a one-line or empty message and a message that says nothing
+  about the company stay; a missing, invalid, accept-all, unknown or changed recipient and weak research are
+  never overridden; the edit and the move are in the item's history; nothing is sent and the final send check
+  still holds.
+- [test_campaign_export.py](tests/test_campaign_export.py) — the campaign Excel export: only that campaign's rows, the
+  columns and their values, held reasons, no internal data, text-only cells, empty campaign, 404/500 handling, no writes.
+- [test_top_n_refill_import.py](tests/test_top_n_refill_import.py) — a company a person added to a run's Top N
+  is imported under that run, adds one item to an existing campaign and never a second.
 - [test_redraft.py](tests/test_redraft.py) — the redraft auto-promotion
   rule: a `needs_review` item only advances to `pending` when the new draft
   is genuinely personalized *and* the prospect still has a contact email —

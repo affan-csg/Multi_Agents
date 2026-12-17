@@ -17,6 +17,7 @@ from typing import Any, Optional
 
 import httpx
 
+from . import recipients
 from .config import Config
 
 
@@ -38,6 +39,16 @@ def advances(detail: dict[str, Any]) -> bool:
     if isinstance(handoff, dict) and "ready" in handoff:
         return bool(handoff["ready"])
     return bool(detail.get("outreach_ready"))
+
+
+def _no_contact_on_record(detail: dict[str, Any]) -> bool:
+    """True when the company really has no usable contact, as opposed to Research withholding
+    the contacts it has (held for review, or a selection that could not be read)."""
+    handoff = detail.get("handoff")
+    codes = [r.get("code") for r in (handoff or {}).get("reasons") or []] if isinstance(handoff, dict) else []
+    if "no_contact_email" in codes:
+        return True
+    return not codes and not detail.get("handoff_blocked")
 
 
 class ResearchClient:
@@ -141,15 +152,23 @@ class ResearchClient:
 
         out: list[dict[str, Any]] = []
         excluded: list[dict[str, Any]] = []
+        # Details of the companies Research reports with no usable address, for the
+        # caller to bring a previously cached prospect in line.
+        self.without_contact: list[dict[str, Any]] = []
         for r in rows:
             detail = self.company_detail(run_id, r["domain"])
-            if require_contact_email and not advances(detail):
+            # No usable address, no import -- whatever `require_contact_email` says and
+            # whatever Research's readiness flag says.
+            unreachable = not recipients.usable_contacts(detail.get("contacts") or [])
+            if unreachable or (require_contact_email and not advances(detail)):
                 company = detail.get("company") or {}
                 excluded.append({
                     "domain": r["domain"],
                     "name": company.get("name") or r["domain"],
                     "tier": r.get("tier"),
                 })
+                if unreachable and _no_contact_on_record(detail):
+                    self.without_contact.append(detail)
                 continue
             out.append(detail)
             if limit and len(out) >= limit:

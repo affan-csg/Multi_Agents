@@ -266,6 +266,7 @@ def test_pipeline_stamps_the_actual_sender(conn, tmp_path, monkeypatch):
     monkeypatch.setattr(pipeline, "send_via_channel", lambda cfg, ch, **kw: sent_with.append(kw["sender_email"]) or "mid-1")
     db.upsert_prospect(conn, ImportedProspect(
         research_domain="p.com", name="P", contact_email="p@p.com", tier="A", score=1,
+        raw_prospect={"contacts": [{"email": "p@p.com", "verification": "valid"}]},
     ))
     db.create_campaign(conn, Campaign(campaign_id="c1", name="C", channel="email"))
     db.create_item(conn, OutreachItem(
@@ -290,6 +291,7 @@ def test_failed_send_is_still_attributed(conn, tmp_path, monkeypatch):
     monkeypatch.setattr(pipeline, "send_via_channel", fail)
     db.upsert_prospect(conn, ImportedProspect(
         research_domain="p.com", name="P", contact_email="p@p.com", tier="A", score=1,
+        raw_prospect={"contacts": [{"email": "p@p.com", "verification": "valid"}]},
     ))
     db.create_campaign(conn, Campaign(campaign_id="c1", name="C", channel="email"))
     db.create_item(conn, OutreachItem(

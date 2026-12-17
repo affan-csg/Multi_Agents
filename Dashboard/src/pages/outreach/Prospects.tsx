@@ -89,7 +89,7 @@ function makeColumns(runLabels: Map<string, string>) {
           <div className="cell-company-domain">{row.contact_email}</div>
         </div>
       ) : (
-        <span className="cell-muted">no contact</span>
+        <span className="cell-muted">Needs contact</span>
       );
     },
   }),
@@ -254,7 +254,7 @@ export function Prospects() {
                 `${blocked.length > 5 ? ", …" : ""}).`
               : "";
             const excludedNote = blockedNote + (excluded.length
-              ? " " + excluded.map((e) => `No contacts found for ${e.name}, so it was not added to prospects.`).join(" ")
+              ? ` ${excluded.length} not added, needs contact or not ready: ${excluded.map((e) => e.name).join(", ")}.`
               : "");
             if (imported === 0) {
               setImportResult({

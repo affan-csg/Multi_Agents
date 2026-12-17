@@ -241,6 +241,12 @@ export function describeDiscoverResult(
     parts.push(`${contacts.contacts_saved} contact(s) found`);
   }
 
+  const waiting = (run.needs_contact as string[] | undefined) ?? [];
+  if (waiting.length) {
+    const named = waiting.slice(0, 5).join(", ") + (waiting.length > 5 ? ", …" : "");
+    parts.push(`${waiting.length} selected compan${waiting.length === 1 ? "y needs" : "ies need"} a contact and ${waiting.length === 1 ? "was" : "were"} not sent to Outreach: ${named}`);
+  }
+
   const held = Object.keys((run.held_for_review as Record<string, unknown> | undefined) ?? {});
   if (held.length) {
     const named = held.slice(0, 5).join(", ") + (held.length > 5 ? ", …" : "");

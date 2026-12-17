@@ -1,0 +1,80 @@
+import { describe, expect, it } from "vitest";
+import {
+  HOLD_EXPLANATION, HOLD_LABEL, RECIPIENT_REASONS, describeSendResult, holdSummary, pendingNote, sendBlockSummary,
+} from "./recipientHold";
+import { describeDiscoverResult } from "./discoverResult";
+
+describe("hold reasons", () => {
+  it("counts each reason among the held items only", () => {
+    expect(
+      holdSummary([
+        { stage: "needs_review", hold_reasons: ["needs_contact", "weak_research"] },
+        { stage: "needs_review", hold_reasons: ["weak_research"] },
+        { stage: "needs_review", hold_reasons: ["accept_all_recipient"] },
+        { stage: "pending", hold_reasons: [] },
+      ]),
+    ).toBe("3 prospects need review: 1 needs contact, 1 accept-all email, 2 weak research");
+  });
+
+  it("tells every kind of recipient problem apart", () => {
+    const labels = RECIPIENT_REASONS.map((r) => HOLD_LABEL[r]);
+    expect(new Set(labels).size).toBe(labels.length);
+    expect(HOLD_LABEL.invalid_recipient).toBe("Invalid email");
+    expect(HOLD_LABEL.accept_all_recipient).toBe("Accept-all email");
+    expect(HOLD_LABEL.unknown_recipient).toBe("Unverified email");
+    expect(HOLD_EXPLANATION.accept_all_recipient).toContain("approve this exact address");
+    expect(HOLD_EXPLANATION.invalid_recipient).toContain("cannot be approved or sent");
+  });
+
+  it("says nothing when nothing is held, and copes with an older server", () => {
+    expect(holdSummary([{ stage: "pending" }])).toBeNull();
+    expect(holdSummary([{ stage: "needs_review" }])).toBe("1 prospect needs review");
+  });
+
+  it("names and explains every reason", () => {
+    expect(Object.keys(HOLD_EXPLANATION).sort()).toEqual(Object.keys(HOLD_LABEL).sort());
+    expect(HOLD_LABEL.needs_contact).toBe("Needs contact");
+    expect(HOLD_EXPLANATION.needs_contact).toContain("cannot be approved or sent");
+  });
+});
+
+describe("pending items Send would hold", () => {
+  it("counts them apart from the review column", () => {
+    const items = [
+      { stage: "pending", send_blocked: true, hold_reasons: ["accept_all_recipient" as const] },
+      { stage: "pending", send_blocked: true, hold_reasons: ["recipient_changed" as const] },
+      { stage: "pending", send_blocked: false, hold_reasons: [] },
+      { stage: "needs_review", hold_reasons: ["needs_contact" as const] },
+    ];
+    expect(sendBlockSummary(items)).toBe(
+      "2 pending prospects will be held at Send: 1 accept-all email, 1 recipient changed",
+    );
+    expect(sendBlockSummary([{ stage: "pending" }])).toBeNull();
+    expect(holdSummary(items)).toBe("1 prospect needs review: 1 needs contact");
+  });
+
+  it("shows how a ready recipient was cleared", () => {
+    expect(pendingNote({ stage: "pending", recipient_status: "valid" })).toEqual({ label: "Verified email", tone: "ok" });
+    expect(pendingNote({ stage: "pending", recipient_status: "unverified", recipient_approved: true }))
+      .toEqual({ label: "Approved unverified email", tone: "warn" });
+    expect(pendingNote({ stage: "pending", recipient_status: "unverified", send_blocked: true })).toBeNull();
+    expect(pendingNote({ stage: "needs_review", recipient_status: "valid" })).toBeNull();
+  });
+
+  it("reports what Send held back, and nothing when it held nothing", () => {
+    expect(describeSendResult({ sent: 3, held: { "onetrust.com": "an accept-all address" } })).toBe(
+      "1 prospect was not sent and moved back to Needs Review: onetrust.com (an accept-all address)",
+    );
+    expect(describeSendResult({ sent: 3, held: {} })).toBeNull();
+    expect(describeSendResult({ sent: 3 })).toBeNull();
+    expect(describeSendResult(null)).toBeNull();
+  });
+});
+
+describe("run result", () => {
+  it("reports how many selected companies are waiting for a contact", () => {
+    const { message } = describeDiscoverResult({ needs_contact: ["id.me", "callrail.com"] });
+    expect(message).toContain("2 selected companies need a contact and were not sent to Outreach: id.me, callrail.com");
+    expect(describeDiscoverResult({ needs_contact: [] }).message).not.toContain("need a contact");
+  });
+});

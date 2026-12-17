@@ -29,7 +29,7 @@ from openpyxl.styles import Font
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.worksheet import Worksheet
 
-from . import db, found_values, handoff, job_display, snapshots
+from . import db, found_values, handoff, job_display, recipients, snapshots
 from .db import SupabaseConn
 from .models import provenance_value, size_cell
 
@@ -131,12 +131,14 @@ def _sheets_for_run(conn: SupabaseConn, run_id: str) -> tuple[list[dict[str, Any
             qualification=db.get_qualification(conn, r["domain"], r.get("run_id")),
             contacts=people, selected=bool(chosen) and r["domain"] in chosen) if people else None
         ready = bool(people) and decision.ready
-        if people and not ready:
+        if people and not recipients.has_usable(people):
+            status = f"Needs contact: none of the {len(people)} stored contact(s) has a usable email"
+        elif people and not ready:
             status = f"Held for review: {len(people)} contact(s) on the '{HELD_SHEET}' sheet, not cleared for outreach"
         elif people:
             status = "Cleared for outreach"
         else:
-            status = "No contacts"
+            status = "Needs contact"
         base = {
             "company_name": r.get("name") or "",
             "domain": r["domain"],

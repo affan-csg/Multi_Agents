@@ -33,7 +33,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Optional
 
-from . import db, evidence_strength, snapshots
+from . import db, evidence_strength, recipients, snapshots
 from .job_outcomes import readable_notes
 from .models import Company, JobPosting
 from .nav_labels import is_navigation_label
@@ -43,6 +43,10 @@ ADVANCING_TIERS = ("A", "B")
 # run asks for; the tiers themselves are the ones scoring assigned (``score_row["tier"]``), never recomputed.
 TIER_MODES: dict[str, tuple[str, ...]] = {"A": ("A",), "AB": ("A", "B")}
 ADVANCEMENT_KEY = "advancement"   # the job checkpoint that records a run's selection
+# Companies a person added to a run's Top N after the fact, to take the places of selected companies that have
+# no usable email (``csg.refill``). A separate, append-only record: the original selection above is never
+# edited. ``advancement`` and ``selection_state`` read the two together; ``recorded_checkpoint`` is the original.
+REFILL_KEY = "advancement_refill"
 # Advisory codes that mean the research behind a company is weak, incomplete,
 # contradicted or conflicting. A Tier A/B company carrying one still advances,
 # but Outreach holds its drafts for a person (`needs_review`) instead of
@@ -60,6 +64,8 @@ EVIDENCE_REVIEW_CODES = frozenset({
 # is sendable. Contradiction, menu text, job-data conflicts and a missing company record
 # additionally block readiness.
 ADVISORY_ONLY_CODES = frozenset({"research_coverage_low", "research_evidence_weak"})
+# No usable contact email: the one finding that holds a company the run selected.
+NEEDS_CONTACT_CODE = "no_contact_email"
 MIN_CORE_COVERAGE = 0.75
 MIN_SUPPORTED_SHARE = 0.40
 _ACCEPTED = ("accepted_and_mapped", "carried_forward")
@@ -255,14 +261,39 @@ def recorded_checkpoint(conn: Any, run_id: Optional[str], *, strict: bool = Fals
         return None
 
 
+def refilled_domains(conn: Any, run_id: Optional[str], *, strict: bool = False) -> list[str]:
+    """The companies a person added to the run's Top N (``csg.refill``), in the order they were added.
+
+    Only ever read next to a recorded selection. A store that cannot be read raises ``SelectionReadError``
+    when ``strict``; otherwise it answers none, so fewer companies advance, never more."""
+    if not run_id:
+        return []
+    try:
+        from . import jobs
+        found = jobs.list_run_checkpoints(conn, run_id, REFILL_KEY)
+    except Exception as exc:
+        if strict:
+            raise SelectionReadError(
+                f"could not read the added companies of run {run_id}: {type(exc).__name__}: {exc}") from exc
+        return []
+    added: list[str] = []
+    for checkpoint in found:
+        for domain in (checkpoint.get("payload") or {}).get("domains") or []:
+            if isinstance(domain, str) and domain not in added:
+                added.append(domain)
+    return added
+
+
 def advancement(conn: Any, run_id: Optional[str], *, strict: bool = False) -> Optional[frozenset[str]]:
     """The domains the run selected for advancement, or None when none was
     recorded (a run that never selected, or -- unless ``strict`` -- a store that
     cannot be read). None means "no selection known": every company is then
     judged by the full readiness rule, never by tier. An empty set is a recorded
-    selection of nobody."""
+    selection of nobody. Companies added by a refill (``refilled_domains``) advance like selected ones."""
     domains = ((recorded_checkpoint(conn, run_id, strict=strict) or {}).get("payload") or {}).get("domains")
-    return frozenset(domains) if isinstance(domains, list) else None
+    if not isinstance(domains, list):
+        return None
+    return frozenset(domains) | frozenset(refilled_domains(conn, run_id, strict=strict))
 
 
 @dataclass(frozen=True)
@@ -288,7 +319,12 @@ def selection_state(conn: Any, run_id: Optional[str]) -> SelectionState:
     except SelectionReadError as exc:
         return SelectionState("unreadable", error=str(exc))
     domains = ((checkpoint or {}).get("payload") or {}).get("domains")
-    return SelectionState("recorded", frozenset(domains)) if isinstance(domains, list) else SelectionState("none")
+    if not isinstance(domains, list):
+        return SelectionState("none")
+    try:
+        return SelectionState("recorded", frozenset(domains) | frozenset(refilled_domains(conn, run_id, strict=True)))
+    except SelectionReadError as exc:
+        return SelectionState("unreadable", error=str(exc))
 
 
 @dataclass
@@ -431,8 +467,11 @@ def decide(conn: Any, *, run_id: Optional[str], company: Optional[Company],
 
     ``selected`` says the run's Top-N selection (see ``advancement``) includes
     this company. A selected company that is still a candidate (``advances``) is
-    always ready; the checks that would have held it are returned as
-    ``advisories``. Anyone else, whatever their tier, needs every check to pass."""
+    ready as soon as a contact with a usable email address is stored; the other
+    checks that would have held it are returned as ``advisories``. Without such
+    an address nothing goes further, whatever the tier, score or qualification:
+    the company keeps its place in the selection and needs a contact. Anyone
+    else, whatever their tier, needs every check to pass."""
     found = _readiness_reasons(conn, run_id=run_id, company=company, score_row=score_row,
                                qualification=qualification, contacts=contacts)
     # Advisory-only findings stay visible but never hold anyone.
@@ -446,6 +485,10 @@ def decide(conn: Any, *, run_id: Optional[str], company: Optional[Company],
                                         "this company advances is unknown; try again"), *reasons],
                         notes, selection="unreadable")
     if selected and advances(score_row):
+        missing = [r for r in found if r["code"] == NEEDS_CONTACT_CODE]
+        if missing:
+            return Decision(False, missing, [r for r in found if r["code"] != NEEDS_CONTACT_CODE],
+                            selection="recorded")
         return Decision(True, [], found, advanced=True, selection="recorded")
     return Decision(not reasons, reasons, notes, selection=selection_status)
 
@@ -454,8 +497,8 @@ def _readiness_reasons(conn: Any, *, run_id: Optional[str], company: Optional[Co
                        score_row: Optional[dict[str, Any]], qualification: Optional[dict[str, Any]],
                        contacts: Iterable[dict[str, Any]]) -> list[dict[str, str]]:
     reasons = []
-    if not any(c.get("email") for c in contacts):
-        reasons.append(_reason("no_contact_email", "no contact with an email address"))
+    if not recipients.has_usable(contacts):
+        reasons.append(_reason(NEEDS_CONTACT_CODE, "no contact with a usable email address"))
     if score_row is None:
         reasons.append(_reason("not_scored_in_run",
                                "this run did not score the company (a matched company is not "

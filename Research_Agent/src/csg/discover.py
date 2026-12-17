@@ -411,6 +411,8 @@ class DiscoveryStats:
     # The run's Top-N selection, in rank order: the only companies qualified,
     # looked up for contacts and handed to Outreach. None until the stage runs.
     advanced_domains: Optional[list] = None
+    # Selected companies with no usable contact email: saved with their scores, not handed over.
+    needs_contact: list = field(default_factory=list)
     # Tier A/B companies ranked below the cap: kept in the results, not advanced.
     not_advanced_beyond_cap: list = field(default_factory=list)
     # Whether the selection above was stored where every later stage reads it.
@@ -541,6 +543,7 @@ class DiscoveryStats:
             "held_for_review": self.held_for_review,
             "advanced_with_notes": self.advanced_with_notes,
             "advanced_domains": self.advanced_domains,
+            "needs_contact": self.needs_contact,
             "not_advanced_beyond_cap": self.not_advanced_beyond_cap,
             "advancement_recorded": self.advancement_recorded,
             "advancement_error": self.advancement_error,
@@ -1771,6 +1774,10 @@ async def _auto_qualify_and_contact(
         )
     except contacts_mod.ContactDiscoveryError as exc:
         stats.contacts = {"error": str(exc)}
+    try:
+        stats.needs_contact = [d for d in domains if not db.has_contacts(conn, d)]
+    except Exception as exc:  # a report only; the hand-off checks each company again
+        print(f"  [WARN] could not list companies still needing a contact: {type(exc).__name__}: {exc}")
 
     # Re-export so the CSV/JSONL handoff includes the qualification + contact
     # fields just written -- otherwise Outreach's import would only see the

@@ -51,8 +51,8 @@ See [WORKFLOW.md](WORKFLOW.md) for how the pipeline works end to end.
      `0.5` RPM); successful calls gradually raise it and rate-limit responses
      lower it. The limit is coordinated across API and worker instances.
    - `HUNTER_API_KEY` — only needed for `csg contacts` (contact discovery).
-     Every saved contact is guaranteed to have a verified email (Hunter
-     entries without one are discarded at parse time); LinkedIn is carried
+     Every saved contact has an email address (Hunter entries without one are
+     discarded at parse time), though not necessarily a verified one; LinkedIn is carried
      through when Hunter finds it but is never required. A company becomes
      `outreach_ready` once it has one email contact — see
      [models.Prospect.compute_outreach_flags](src/csg/models.py).
@@ -226,28 +226,46 @@ When it's set, every run started via `POST /discover` (the Dashboard) does
 this automatically once qualify + contacts finish for the run's Tier A/B
 companies:
 
-1. **Import** — the same Tier A/B domains are pulled into Outreach's local
+1. **Import** — the run's selected companies are pulled into Outreach's local
    `prospects` cache (`POST /import` on Outreach's API, polled to
-   completion) — but only the ones Hunter actually found a contact for. A
-   Tier A/B company with no contact is excluded here, not carried through as
-   a contact-less row, and is reported back as `excluded_no_contact`.
-2. **Draft a campaign** — `POST /campaigns` on Outreach selects the
-   contactable cached prospects (up to Outreach's configured limit) and
-   drafts a personalized message for each one.
+   completion) — only those with a usable contact email.
+2. **Draft a campaign** — `POST /campaigns` on Outreach drafts a personalized
+   message for each imported company.
 
-**This never sends anything.** A drafted item lands in Outreach's `pending`
-(ready to send, a person still has to click Send) or `needs_review` (Manual
-Review — genuinely personalized draft not yet possible). Every selected item
-already has a contact by this point, so `needs_review` here means only one
-thing: no real `pain_summary`/`recommended_angle` to personalize from (a
-thin/failed qualification) — see
-[Outreach_Agent/WORKFLOW.md](../Outreach_Agent/WORKFLOW.md#2-create-campaign--ingestpy)
-for the exact gating. A company with **no contact at all** never gets an
-item, in either stage — it's excluded from the hand-off outright, its
-tier/score untouched in Research's own data, and reported via
-`stats.outreach["excluded_no_contact"]` (e.g. "No contacts found for Acme
-Co, so it was not added to prospects/campaign") rather than silently
-missing.
+**This never sends anything.** A drafted item lands in `pending` (verified
+address, personalized draft, research that is not weak; a person still clicks
+Send) or `needs_review` (anything less).
+
+**No email, no progression.** A company with no contact that has a usable
+address (missing, `invalid` or `disposable`) is not imported and gets no
+campaign item, whatever its tier, score, qualification or place in the Top N.
+Its research, score, tier and selection are kept; it shows as **Needs contact**
+(`needs_contact` in the run's stats and company list, `excluded_no_contact` in
+`stats.outreach`). Contact discovery widens from senior HR to any senior person
+to anyone (up to three Hunter searches for a company it cannot answer), and
+**Find contacts** on the company page retries that one company. Hunter's free tier is 25 searches a
+month, so a company whose every step already ran in the last 30 days and left no usable address
+(`contacts.completed_lookup`, read from the `api_usage` rows each Hunter call writes) is not searched again
+unless **Find contacts** is forced; what the earlier steps returned is stored even if a later step fails,
+and the job's result reports `hunter_searches` (requests made) and `recently_searched` (companies skipped).
+
+**Filling empty Top N places (manual).** A Top 10 with three **Needs contact** companies hands Outreach seven.
+The Companies page then offers **Review replacements** (`GET /runs/{id}/advancement/refill`, read-only): the
+next-ranked Tier A/B companies of the same run, one per empty place, each with its rank, score, and what it could
+cost -- no Hunter search when an email is already stored, otherwise up to three -- beside the searches this month
+has used (`HUNTER_MONTHLY_SEARCHES`, default 25, counted from `api_usage`). A company already searched in full in
+the last 30 days with nothing usable, or on the suppression list, is passed over and said so. **Confirm** is
+refused (`POST` of the same path) unless it carries an `approved_searches` that covers the most the chosen
+companies could spend and the month has that many left; only then are they added and a contact job started for
+those that need one. Nothing is added, searched or qualified automatically, and Gemini is not called (qualify
+them from the Companies page if wanted). The addition is its own append-only record (`advancement_refill`
+checkpoint, one per confirmation, with who was replaced, the candidates and the approved searches): the run's
+recorded selection (`advancement`, write-once) and the companies it left out are untouched, and the selection
+every stage reads -- the Outreach import, the company page, the exports -- is the two together
+(`handoff.advancement` / `selection_state`; the recorded list alone is `recorded_domains` in `GET
+/runs/{id}/advancement`). It applies to a count selection only: a run that selected "All Tier A" has no Top N to
+refill, and a lower tier is never added in its place. An added company that has been searched in full and still
+has no usable email gives its place back, so a person can choose another; no place is ever filled twice.
 
 Unset `OUTREACH_API_BASE` (the default) and nothing changes about how a
 research run behaves — the hand-off is skipped, not attempted-and-failed.
@@ -539,6 +557,26 @@ company is removed only when no other run owns its research.
 
 **Database requirement:** migration 005 must be applied (see **Applying schema
 migrations** below). Without it, attempting to save a match will fail.
+
+## Deleting a company
+
+The trash icon beside a company's Save icon in the Companies table (`DELETE /companies/{domain}`,
+`db.delete_company`) permanently removes that one company, from every run. No migration is needed.
+
+- **Removed:** the company record and, by `ON DELETE CASCADE`, its job postings, discovery sources,
+  scores, qualifications and attempts, contacts, saved entry, run matches, research assessments and
+  evidence; and the job checkpoints holding its research or saved model replies.
+- **Rediscovery:** nothing de-duplicates against the domain afterwards, so a later run can find and
+  research it again (spending Gemini and Hunter quota again).
+- **Kept:** the append-only `research_*` history (scores are copied into it as they are deleted), a
+  run's recorded Top-N `advancement` list, job results and usage telemetry. The owner can erase the
+  history with `purge_research_history` in the SQL editor.
+- **Not touched:** Outreach. Prospects, drafts and campaigns already imported stay and can still send.
+- **Refused (409):** a suppression-listed company (remove it from Settings first), and while a job
+  that could use it is unfinished (any running discovery, or a pending, running or quota-blocked job
+  of a run that holds the company). A command-line run has no job record and cannot be detected.
+- Another stored company that lists the domain as its own alias is reported, not changed; it can still
+  cause a later run to treat the domain as that company.
 
 ## Applying schema migrations
 

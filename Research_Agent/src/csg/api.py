@@ -26,7 +26,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, model_validator
 
 from . import contacts as contacts_mod, db, dedupe as dedupe_mod, discover as discover_mod, qualify as qualify_mod, handoff
-from . import job_display, source_access
+from . import job_display, recipients, source_access
+from . import refill as refill_mod
 from . import rescore as rescore_mod
 from . import snapshots
 from . import export_excel, export_pdf
@@ -329,6 +330,15 @@ class ContactsRequest(BaseModel):
     tiers: list[str] = ["A", "B"]
     limit_per_domain: int = 5
     force: bool = False
+    # Only these companies of the run (the company page's "Find contacts"); None means
+    # every company in the tiers. Each lookup spends Hunter quota.
+    domains: Optional[list[str]] = None
+
+
+def _contact_targets(conn: Any, run_id: str, req: ContactsRequest) -> list[str]:
+    wanted = None if req.domains is None else {normalize_domain(d) for d in req.domains}
+    return [r["domain"] for r in db.get_scores(conn, run_id)
+            if r["tier"] in req.tiers and (wanted is None or r["domain"] in wanted)]
 
 
 class SuppressRequest(BaseModel):
@@ -556,8 +566,7 @@ def _run_contacts_job(job: Job, run_id: str, req: ContactsRequest) -> None:
         heartbeat = _start_job_heartbeat(job, worker_id)
         job.publish(worker_id, status="running")
 
-        rows = [r for r in db.get_scores(conn, run_id) if r["tier"] in req.tiers]
-        domains = [r["domain"] for r in rows]
+        domains = _contact_targets(conn, run_id, req)
         pending = domains if req.force else [d for d in domains if not db.has_contacts(conn, d)]
         job.publish(worker_id, total=len(pending))
 
@@ -1195,6 +1204,24 @@ def _job_source_reasons(conn: Any, rows: list[dict[str, Any]]) -> dict[str, dict
     return found
 
 
+def _needs_contact(conn: Any, rows: list[dict[str, Any]]) -> set[str]:
+    """Listed companies a run selected that have no usable contact email, so they are not handed to
+    Outreach. Each row is judged by the selection of the run that scored it. A store that cannot be
+    read flags none; it never fails the list."""
+    try:
+        chosen: dict[Any, frozenset] = {}
+        for run in {r.get("run_id") for r in rows if r.get("run_id")}:
+            chosen[run] = handoff.advancement(conn, run) or frozenset()
+        selected = sorted({r["domain"] for r in rows if r["domain"] in chosen.get(r.get("run_id"), ())})
+        if not selected:
+            return set()
+        contacts = db.contacts_by_domain(conn, selected)
+    except Exception:
+        logger.warning("contact state could not be read for the company list", exc_info=True)
+        return set()
+    return {d for d in selected if not recipients.has_usable(contacts.get(d, []))}
+
+
 @app.get("/runs/{run_id}/companies")
 def run_companies(
     run_id: str,
@@ -1246,9 +1273,11 @@ def run_companies(
 
         assessments = db.latest_research_assessment_summaries(conn, [row["domain"] for row in rows])
         reasons = _job_source_reasons(conn, rows)
+        waiting = _needs_contact(conn, rows)
         return [
             {
                 **row,
+                "needs_contact": row["domain"] in waiting,
                 "research_assessment": assessments.get(row["domain"]),
                 "job_source_reason": reasons.get(row["domain"]),
             }
@@ -1282,13 +1311,61 @@ def run_advancement(run_id: str) -> dict[str, Any]:
         checkpoint = handoff.recorded_checkpoint(conn, run_id, strict=True)
         payload = (checkpoint or {}).get("payload") or {}
         recorded = isinstance(payload.get("domains"), list)
+        # Companies a person added with the Top N refill advance like selected ones; the recorded selection
+        # itself is untouched and still reported as ``recorded_domains``.
+        added = handoff.refilled_domains(conn, run_id, strict=True) if recorded else []
+        domains = (list(payload["domains"]) + [d for d in added if d not in payload["domains"]]) if recorded else []
         return {"run_id": run_id, "recorded": recorded, "top_n": payload.get("top_n") if recorded else None,
-                "domains": list(payload["domains"]) if recorded else [],
+                "domains": domains, "recorded_domains": list(payload["domains"]) if recorded else [],
+                "refilled": added,
                 "beyond_cap": list(payload.get("beyond_cap") or []) if recorded else []}
     except handoff.SelectionReadError as exc:
         raise HTTPException(503, str(exc))
     finally:
         conn.close()
+
+
+class RefillRequest(BaseModel):
+    domains: list[str]
+    # The most Hunter searches the person agrees to spend on these companies. Never assumed.
+    approved_searches: int = 0
+
+
+@app.get("/runs/{run_id}/advancement/refill")
+def refill_plan(run_id: str) -> dict[str, Any]:
+    """What a manual Top N refill would add: the selected companies with no usable email, the next-ranked
+    replacements, and the most Hunter searches they could spend. Read-only; nothing is searched or recorded."""
+    conn = db.connect()
+    try:
+        return refill_mod.plan(conn, run_id)
+    except handoff.SelectionReadError as exc:
+        raise HTTPException(503, str(exc))
+    finally:
+        conn.close()
+
+
+@app.post("/runs/{run_id}/advancement/refill")
+def refill_apply(run_id: str, req: RefillRequest,
+                 idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key")) -> dict[str, Any]:
+    """Add the chosen replacements to the run's Top N (a separate record; the original selection is untouched)
+    and start the contact lookup for those that need one. Refused unless ``approved_searches`` covers the most
+    Hunter searches they could spend."""
+    conn = db.connect()
+    try:
+        added = refill_mod.apply(conn, run_id, [normalize_domain(d) for d in req.domains], req.approved_searches)
+    except refill_mod.RefillError as exc:
+        raise HTTPException(exc.status, str(exc))
+    except handoff.SelectionReadError as exc:
+        raise HTTPException(503, str(exc))
+    finally:
+        conn.close()
+    job_id = None
+    if added["search_domains"]:
+        job = _new_job(kind="contacts", run_id=run_id,
+                       payload=ContactsRequest(domains=added["search_domains"]).model_dump(),
+                       idempotency_key=idempotency_key, total=len(added["search_domains"]))
+        job_id = job.job_id
+    return {**added, "job_id": job_id}
 
 
 @app.get("/runs/{run_id}/companies/{domain}")
@@ -1419,6 +1496,26 @@ def company_research_dossier(run_id: str, domain: str) -> dict[str, Any]:
         return build_dossier(company, postings=postings)
     finally:
         conn.close()
+
+
+@app.delete("/companies/{domain}")
+def delete_company(domain: str) -> dict[str, Any]:
+    """Permanently delete one company from the research system (every run), so a
+    later run can discover it again. See db.delete_company for exactly what goes
+    and what is kept. Outreach is not called: what it already imported stays.
+
+    409 and nothing deleted for a suppression-listed company, or while a job that
+    could use it is unfinished."""
+    conn = db.connect()
+    try:
+        result = db.delete_company(conn, domain)
+    except db.CompanyDeleteRefused as exc:
+        raise HTTPException(409, str(exc)) from exc
+    finally:
+        conn.close()
+    if result is None:
+        raise HTTPException(404, f"{domain} not found")
+    return {"status": "ok", **result}
 
 
 @app.get("/companies/{domain}/research-assessment")
@@ -2017,8 +2114,7 @@ def start_qualify_retry(run_id: str, idempotency_key: Optional[str] = Header(def
 def start_contacts(run_id: str, req: ContactsRequest, idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key")) -> dict[str, Any]:
     conn = db.connect()
     try:
-        rows = [r for r in db.get_scores(conn, run_id) if r["tier"] in req.tiers]
-        domains = [r["domain"] for r in rows]
+        domains = _contact_targets(conn, run_id, req)
         pending = domains if req.force else [d for d in domains if not db.has_contacts(conn, d)]
         if not pending:
             return {"job_id": None, "message": "nothing to look up"}

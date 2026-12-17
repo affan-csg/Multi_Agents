@@ -38,6 +38,8 @@ import { Learning as OutreachLearning } from "./pages/outreach/Learning";
 import { useRoute } from "./router";
 import { getStoredActiveResearchJobId, JobMonitor } from "./jobMonitor";
 import { describeDiscoverResult } from "./discoverResult";
+import { deleteCompanyMessage, deleteErrorMessage } from "./deleteCompany";
+import { TopNRefill } from "./components/TopNRefill";
 import "./App.css";
 
 type PendingAction = { kind: "qualify" | "contacts"; domains?: string[] };
@@ -79,6 +81,7 @@ function App() {
   const [selectedDomain, setSelectedDomain] = useState<string | null>(null);
   const [pendingAction, setPendingAction] = useState<PendingAction | null>(null);
   const [runError, setRunError] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<ScoredCompany | null>(null);
   const [runFormResetKey, setRunFormResetKey] = useState(0);
 
   const [toasts, setToasts] = useState<ToastData[]>([]);
@@ -297,6 +300,32 @@ function App() {
     }
   }
 
+  // Not optimistic: the delete is permanent and can be refused, so the row only
+  // leaves the screen once the server says it is gone.
+  async function confirmDeleteCompany() {
+    const target = deleteTarget;
+    if (!target) return;
+    setDeleteTarget(null);
+    try {
+      const { domain, also_claimed_by } = await researchApi.deleteCompany(target.domain);
+      setSelectedDomain((current) => (current === target.domain ? null : current));
+      setSaved((prev) => prev.filter((s) => s.domain !== domain));
+      patchPrefix<ScoredCompany[]>("companies", (cur) => cur.filter((c) => c.domain !== domain));
+      for (const key of ["companies", "company-detail", "contacts", "qualify-failed", "research-analytics", "analytics", "suppression"]) {
+        invalidate(key);
+      }
+      pushToast({
+        tone: "success",
+        title: `${target.name || domain} deleted`,
+        message: also_claimed_by.length
+          ? `${also_claimed_by.join(", ")} also lists ${domain} as its own address, so a future run may still treat it as that company.`
+          : "A future research run can discover it again.",
+      });
+    } catch (e) {
+      pushToast({ tone: "error", title: "Couldn't delete company", message: deleteErrorMessage(e) });
+    }
+  }
+
   async function confirmPendingAction() {
     if (!pendingAction || !actionRunId) return;
     const tiers = pendingAction.domains ? ["A", "B", "C", "D"] : ["A", "B"];
@@ -315,7 +344,7 @@ function App() {
       // already-qualified check.
       const resp = kind === "qualify"
         ? await researchApi.startQualify(actionRunId, tiers, !!pendingAction.domains, pendingAction.domains)
-        : await researchApi.startContacts(actionRunId, tiers);
+        : await researchApi.startContacts(actionRunId, tiers, false, pendingAction.domains);
       if (!resp.job_id) {
         pushToast({ tone: "success", title: resp.message || "Nothing to do" });
         return;
@@ -406,6 +435,18 @@ function App() {
                 watchJob(jobId);
               }}
             />
+            <TopNRefill
+              runId={actionRunId}
+              onSearchStarted={(jobId, total) => {
+                setActiveJob({
+                  job_id: jobId, kind: "contacts", run_id: actionRunId,
+                  status: "pending", done: 0, total, current_domain: null,
+                  result: null, error: null,
+                });
+                watchJob(jobId);
+              }}
+              onDone={(message) => pushToast({ tone: "success", title: "Top N updated", message })}
+            />
             <Companies
               rows={rows}
               loading={rowsLoading}
@@ -416,6 +457,7 @@ function App() {
               onFilterChange={setCompanyFilter}
               onSelect={setSelectedDomain}
               onToggleSave={toggleSave}
+              onDelete={setDeleteTarget}
               onNewRun={() => navigate({ name: "research-runs" })}
             />
           </>
@@ -496,6 +538,17 @@ function App() {
           }
           onConfirm={confirmPendingAction}
           onCancel={() => setPendingAction(null)}
+        />
+      )}
+
+      {deleteTarget && (
+        <ConfirmModal
+          title="Delete company?"
+          message={deleteCompanyMessage(deleteTarget.name || "", deleteTarget.domain)}
+          confirmLabel="Delete company"
+          danger
+          onConfirm={confirmDeleteCompany}
+          onCancel={() => setDeleteTarget(null)}
         />
       )}
 

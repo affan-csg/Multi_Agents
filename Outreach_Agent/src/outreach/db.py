@@ -338,6 +338,12 @@ def list_items(conn: SupabaseConn, campaign_id: Optional[str] = None, stage: Opt
     return [OutreachItem(**r) for r in rows]
 
 
+def unsent_items_for_domain(conn: SupabaseConn, domain: str) -> list[OutreachItem]:
+    """This company's items that have not been sent and still can be: their recipient may change."""
+    rows = conn.select("outreach_items", research_domain=f"eq.{domain}")
+    return [i for i in (OutreachItem(**r) for r in rows) if i.stage in ("needs_review", "pending")]
+
+
 def update_item_fields(conn: SupabaseConn, item_id: str, **fields: Any) -> None:
     conn.update("outreach_items", fields, item_id=f"eq.{item_id}")
 
@@ -413,6 +419,31 @@ def add_event(conn: SupabaseConn, e: OutreachEvent) -> None:
 def list_events(conn: SupabaseConn, item_id: str) -> list[OutreachEvent]:
     rows = conn.select("outreach_events", item_id=f"eq.{item_id}", order="created_at.asc")
     return [OutreachEvent(**r) for r in rows]
+
+
+def pending_moves_by_item(conn: SupabaseConn, item_ids: list[str]) -> dict[str, list[OutreachEvent]]:
+    """Each item's moves into ``pending``, oldest first: who put it there, and (for an approval) the
+    address they approved. One read for any number of items."""
+    out: dict[str, list[OutreachEvent]] = {i: [] for i in item_ids}
+    for start in range(0, len(item_ids), 40):
+        part = item_ids[start:start + 40]
+        rows = conn.select("outreach_events", item_id=f"in.({','.join(part)})", to_stage="eq.pending",
+                           event_type="eq.stage_change", order="created_at.asc")
+        for r in rows:
+            out.setdefault(r["item_id"], []).append(OutreachEvent(**r))
+    return out
+
+
+def events_by_item(conn: SupabaseConn, item_ids: list[str]) -> dict[str, list[OutreachEvent]]:
+    """Every audit event of each item, oldest first, in one read per 40 items. For the few items whose hold
+    reason depends on their history (``draft_review.unresolved``)."""
+    out: dict[str, list[OutreachEvent]] = {i: [] for i in item_ids}
+    for start in range(0, len(item_ids), 40):
+        part = item_ids[start:start + 40]
+        rows = conn.select("outreach_events", item_id=f"in.({','.join(part)})", order="created_at.asc")
+        for r in rows:
+            out.setdefault(r["item_id"], []).append(OutreachEvent(**r))
+    return out
 
 
 # --- conversation settings (the per-campaign ON/OFF toggle) ------------------

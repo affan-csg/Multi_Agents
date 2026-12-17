@@ -34,14 +34,10 @@ selection:
   limit: 25
   tiers: [A, B]
   min_score: 50
-  # A Tier A/B company with no contact email is excluded from import
-  # entirely -- it never reaches the `prospects` cache, so it can never be
-  # selected into a campaign either (create_campaign_from_prospects only ever
-  # sees what's cached). Set false to instead import it anyway (still
-  # excluded from campaign selection regardless -- see ingest.py's
-  # create_campaign_from_prospects, which filters on has_contact
-  # independently of this flag) if you want contact-less companies visible on
-  # the Prospects page for manual follow-up.
+  # A company with no usable contact email is never imported and never gets a
+  # campaign item, whatever this says (see recipients.py). This flag only
+  # decides whether Research's readiness flag is honoured for companies that do
+  # have one.
   require_contact_email: true
 
 # --- Sending ------------------------------------------------------------

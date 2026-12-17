@@ -25,7 +25,9 @@ from typing import Any, Iterable, Optional
 import httpx
 from dotenv import load_dotenv
 
+from . import recipients
 from .config import PROJECT_ROOT
+from .dedupe import normalize_domain
 from .diagnostics import log_event
 from .models import Company, JobPosting, ScoreResult
 from .normalization import normalize_company_type_row
@@ -465,6 +467,113 @@ def delete_run(conn: SupabaseConn, run_id: str) -> int:
     log_event("run_deleted", run_id=run_id, removed_scored=removed_scored,
               removed_unscored=removed_unscored, kept=plan.kept)
     return removed_scored + removed_unscored
+
+
+# --- deleting one company ------------------------------------------------------
+
+# A job checkpoint that carries one company's research, saved replies or lookup state.
+# `reply:<domain>:<stage>` is matched by prefix; the rest are exact keys.
+_COMPANY_CHECKPOINT_KEYS = ("enrich:{}", "site:{}", "contacts:{}", "auto:contacts:{}")
+_REPLY_CHECKPOINT_PREFIX = "reply:{}:"
+
+
+class CompanyDeleteRefused(RuntimeError):
+    """A company delete that was refused before anything was written."""
+
+
+def _company_run_ids(conn: Any, domain: str, outcomes: Any) -> set[str]:
+    """Every run that scored, matched or saved this company."""
+    ids = set(run_claims(outcomes))
+    for table in ("scores", "run_company_matches"):
+        ids |= {r["run_id"] for r in conn.select(table, domain=f"eq.{domain}", select="run_id")}
+    return ids
+
+
+def _refuse_company_delete(conn: Any, domain: str, outcomes: Any) -> None:
+    if _on_suppression_list(conn, domain):
+        raise CompanyDeleteRefused(
+            f"{domain} is on the do-not-contact (suppression) list, and deleting it would remove that "
+            "restriction. Remove it from Settings > Suppression first if you really want it deleted.")
+    active = select_all(conn, "agent_jobs", key="job_id", select="job_id,kind,run_id,status",
+                        status=f"in.({','.join(sorted(_ACTIVE_JOB_STATES | {'reserving'}))})")
+    if not active:
+        return
+    runs = _company_run_ids(conn, domain, outcomes)
+    holders = {r["job_id"] for r in conn.select(
+        "agent_job_checkpoints", checkpoint_key=f"eq.{_ENRICH_CHECKPOINT_PREFIX}{domain}", select="job_id")}
+    for job in active:
+        # A discovery in progress may hold this company as a match it has not saved yet, which
+        # nothing stored says, so any running one blocks.
+        searching = job.get("kind") == "discover" and job.get("status") == "running"
+        if searching or job.get("run_id") in runs or job["job_id"] in holders:
+            raise CompanyDeleteRefused(
+                f"A research job is still in progress ({job.get('status')}) and could use {domain}. "
+                "Wait for it to finish, or cancel it, then delete the company.")
+
+
+def _also_claimed_by(conn: Any, domain: str) -> list[str]:
+    """Other stored companies that have proven `domain` to be one of their own addresses."""
+    try:
+        rows = select_all(conn, "companies", key="domain", select="domain,identity:research_outcomes->_identity")
+    except SupabaseError:
+        rows = select_all(conn, "companies", key="domain", select="domain,research_outcomes")
+    wanted = normalize_domain(domain)
+    found = []
+    for row in rows:
+        identity = row.get("identity") or (row.get("research_outcomes") or {}).get("_identity")
+        aliases = identity.get("aliases") if isinstance(identity, dict) else None
+        if row["domain"] != domain and any(normalize_domain(a) == wanted for a in aliases or []
+                                           if isinstance(a, str)):
+            found.append(row["domain"])
+    return sorted(found)
+
+
+def delete_company(conn: SupabaseConn, domain: str) -> Optional[dict[str, Any]]:
+    """Permanently delete one company and everything the research system keeps about it.
+
+    Returns None when no such company is stored. Otherwise deletes:
+
+    * the `companies` row, which cascades (ON DELETE CASCADE, see schema.sql) to job postings,
+      discovery sources, scores, qualifications and their attempts, contacts, saved-list entry,
+      run matches, research assessments and evidence;
+    * the job checkpoints that hold this company's research, so no resume can reuse it.
+
+    With the row gone, nothing de-duplicates against the domain, so a later run can discover and
+    research it again.
+
+    Kept: the append-only `research_*` history (migration 017; scores are copied into it by the
+    018 trigger as they are deleted), a run's write-once `advancement` selection, job results and
+    usage telemetry. Nothing in Outreach is touched.
+
+    Refused (`CompanyDeleteRefused`, nothing written) for a suppression-listed company, and while a
+    job that could use the company is unfinished.
+
+    Order matters for a retry: checkpoints first, the company row last, so a failure part-way
+    leaves the company listed and deletable again.
+    """
+    stored = None
+    for candidate in dict.fromkeys((domain, normalize_domain(domain))):
+        rows = conn.select("companies", domain=f"eq.{candidate}", select="domain,research_outcomes", limit=1)
+        if rows:
+            stored = rows[0]
+            break
+    if stored is None:
+        return None
+    domain, outcomes = stored["domain"], stored.get("research_outcomes")
+
+    _refuse_company_delete(conn, domain, outcomes)
+    also_claimed_by = _also_claimed_by(conn, domain)
+    # Again just before the first write: a job or a suppression may have appeared meanwhile.
+    _refuse_company_delete(conn, domain, outcomes)
+
+    for key in _COMPANY_CHECKPOINT_KEYS:
+        conn.delete("agent_job_checkpoints", checkpoint_key=f"eq.{key.format(domain)}")
+    prefix = _REPLY_CHECKPOINT_PREFIX.format(domain).replace("_", r"\_")
+    conn.delete("agent_job_checkpoints", checkpoint_key=f"like.{prefix}*")
+    conn.delete("companies", domain=f"eq.{domain}")
+    _PENDING_CLASSIFICATION_EVIDENCE.pop(domain, None)
+    log_event("company_deleted", domain=domain, also_claimed_by=also_claimed_by)
+    return {"domain": domain, "also_claimed_by": also_claimed_by}
 
 
 # --- companies ---------------------------------------------------------------
@@ -1372,8 +1481,9 @@ def _contact_priority(contact: dict[str, Any]) -> tuple[int, int, float]:
 
 
 def has_contacts(conn: SupabaseConn, domain: str) -> bool:
-    rows = conn.select("contacts", domain=f"eq.{domain}", limit=1, select="domain")
-    return bool(rows)
+    """Whether a contact that can actually be written to is stored (``recipients.usable``). A
+    company holding only unusable addresses is looked up again by the next contact search."""
+    return recipients.has_usable(conn.select("contacts", domain=f"eq.{domain}", select="email,verification"))
 
 
 def contacts_by_domain(conn: SupabaseConn, domains: list[str]) -> dict[str, list[dict[str, Any]]]:
@@ -1553,6 +1663,38 @@ def insert_diagnostic_event(conn: SupabaseConn, row: dict[str, Any]) -> None:
 
 def api_usage_since(conn: SupabaseConn, since_iso: str) -> list[dict[str, Any]]:
     return conn.select("api_usage", created_at=f"gte.{since_iso}", order="created_at.asc", limit=10000)
+
+
+def hunter_searches_since(conn: SupabaseConn, domain: str, since_iso: str) -> list[str]:
+    """When Hunter was successfully searched for ``domain`` since ``since_iso``, newest first. Read from
+    ``api_usage`` (one row per Hunter call, written best-effort): it is how a later contact search knows a
+    company was already looked up, without a table of its own."""
+    rows = conn.select("api_usage", provider="eq.hunter", call_kind="eq.domain_search", domain=f"eq.{domain}",
+                       select="created_at,success", order="created_at.desc", limit=50)
+    cutoff = datetime.fromisoformat(since_iso.replace("Z", "+00:00"))
+    found = []
+    for row in rows:
+        try:
+            when = datetime.fromisoformat(str(row.get("created_at")).replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        if row.get("success") and when >= cutoff:
+            found.append(str(row["created_at"]))
+    return found
+
+
+def hunter_search_count_since(conn: SupabaseConn, since_iso: str) -> int:
+    """How many Hunter searches ``api_usage`` has on record since ``since_iso`` (one row per request,
+    written best-effort, so it can undercount a search that was never recorded but never invents one).
+
+    Read a page at a time (``select_all``, keyed on the unique ``id``) until an empty page, so a month with
+    more rows than one response may carry -- a server cap such as Supabase's default 1,000 -- is counted in
+    full. A single capped read would report the cap as the month's usage and make the quota look unspent."""
+    rows = select_all(conn, "api_usage", key="id", select="id", provider="eq.hunter", call_kind="eq.domain_search",
+                      created_at=f"gte.{since_iso}")
+    return len(rows)
 
 
 def api_usage_all(conn: SupabaseConn) -> list[dict[str, Any]]:

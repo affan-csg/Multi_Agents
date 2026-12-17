@@ -19,7 +19,11 @@ import {
 import { Avatar, EmptyState, Icon, ScorePill, type IconName } from "../../components/ui";
 import { RunOverlay } from "../../components/RunOverlay";
 import { useCachedFetch, invalidate, patch } from "../../hooks/useCachedFetch";
+import {
+  HOLD_EXPLANATION, HOLD_LABEL, describeSendResult, holdSummary, pendingNote, sendBlockSummary,
+} from "../../recipientHold";
 import { ConfirmModal } from "../../components/ConfirmModal";
+import { cardPatch, editOutcomeText, isError as editNeedsWork } from "../../draftEdit";
 import { routeToPath } from "../../router";
 import { UNCONFIRMED_JOBS_HINT } from "../../jobDiscovery";
 
@@ -55,7 +59,7 @@ const STAGE_STAT_LABEL: Record<Stage, string> = {
 };
 
 const STAGE_SUBLABEL: Record<Stage, string> = {
-  needs_review: "Generic draft, not send-ready",
+  needs_review: "Held for a person, not send-ready",
   pending: "Ready to send",
   sent: "Delivered",
   waiting: "Follow-up due",
@@ -99,7 +103,7 @@ const STAGE_EMPTY: Record<Stage, string> = {
 };
 
 const STAGE_EMPTY_SUB: Record<Stage, string> = {
-  needs_review: "Prospects with no usable research data at all (or a failed draft) land here for approval.",
+  needs_review: "Drafts with an unverified email, weak research or a generic template wait here.",
   pending: "Import prospects and create a campaign to fill this column.",
   sent: "Send a message to move prospects here.",
   waiting: "Replies will appear here once prospects respond or reach their follow-up date.",
@@ -155,13 +159,21 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
 
   const [editOpen, setEditOpen] = useState(false);
   const [editInstruction, setEditInstruction] = useState("");
+  // "instruction": tell the assistant what to change; "text": write the subject and message yourself.
+  const [editMode, setEditMode] = useState<"instruction" | "text">("instruction");
+  const [textSubject, setTextSubject] = useState("");
+  const [textBody, setTextBody] = useState("");
+  const [editNote, setEditNote] = useState<{ itemId: string; text: string; problem: boolean } | null>(null);
+  const [rechecking, setRechecking] = useState(false);
   const [revising, setRevising] = useState(false);
   const [reviseError, setReviseError] = useState<string | null>(null);
 
   const [redrafting, setRedrafting] = useState(false);
   const [bulkRedrafting, setBulkRedrafting] = useState(false);
   const [bulkRedraftResult, setBulkRedraftResult] = useState<string | null>(null);
+  const [sendNote, setSendNote] = useState<string | null>(null);
   const [approving, setApproving] = useState(false);
+  const [adding, setAdding] = useState(false);
 
   const [campaignScheduleOpen, setCampaignScheduleOpen] = useState(false);
   const [campaignScheduleValue, setCampaignScheduleValue] = useState("");
@@ -449,12 +461,14 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
   }
 
   const pendingCount = items.filter((i) => i.stage === "pending").length;
+  const heldAtSend = items.filter((i) => i.stage === "pending" && i.send_blocked).length;
   const sentCount = items.filter((i) => i.stage === "sent").length;
   const busy = activeJob?.status === "running" || activeJob?.status === "pending";
   const isDraft = sentCount === 0 && items.every((i) => i.stage === "pending" || i.stage === "needs_review" || i.stage === "failed");
 
   const pendingItems = items.filter((i) => i.stage === "pending");
-  const needsReviewCount = items.filter((i) => i.stage === "needs_review").length;
+  const holdBanner = holdSummary(items);
+  const sendBlockBanner = sendBlockSummary(items);
   const genericPendingCount = items.filter(
     (i) => (i.stage === "pending" || i.stage === "needs_review") && i.personalized_from === "template_only",
   ).length;
@@ -464,6 +478,7 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
 
   async function handleSend() {
     setError(null);
+    setSendNote(null);
     try {
       const resp = await outreachApi.startSend(campaignId);
       if (!resp.job_id) return;
@@ -475,6 +490,7 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
         setActiveJob(snap);
         if (snap.status === "done" || snap.status === "error") {
           ws.close();
+          setSendNote(describeSendResult(snap.result));
           refreshItems();
           invalidate("outreach-analytics");
           setTimeout(() => setActiveJob((cur) => (cur?.job_id === resp.job_id ? null : cur)), 4000);
@@ -586,28 +602,66 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
     }
   }
 
+  // One place that applies what the server says after a draft changed (instruction edit, text saved by
+  // hand, re-check): the card, the open drawer and the board all take the stage and hold reasons the
+  // server just computed, so a card that left review shows as Pending without a reload.
+  function applyEdit(outcome: Parameters<typeof cardPatch>[0], draft: Parameters<typeof cardPatch>[1]) {
+    if (!selected) return;
+    const fields = cardPatch(outcome, draft);
+    setPreview({ subject: draft.subject, body: draft.body, personalized_from: draft.personalized_from });
+    setSelected((cur) => (cur ? { ...cur, ...fields } : cur));
+    patch<OutreachItem[]>(`campaign-items:${campaignId}`, (cur) =>
+      (cur ?? []).map((i) => (i.item_id === selected.item_id ? { ...i, ...fields } : i)),
+    );
+    invalidate(`campaign-items:${campaignId}`);
+    invalidate("outreach-analytics");
+    const text = editOutcomeText(outcome);
+    setEditNote(text ? { itemId: selected.item_id, text, problem: editNeedsWork(outcome) } : null);
+  }
+
   async function handleRevise() {
     if (!selected || !editInstruction.trim()) return;
     setRevising(true);
     setReviseError(null);
     try {
       const revised = await outreachApi.reviseItem(selected.item_id, editInstruction.trim());
-      setPreview(revised);
-      setSelected((cur) => (cur ? { ...cur, subject: revised.subject, body: revised.body, personalized_from: revised.personalized_from } : cur));
-      patch<OutreachItem[]>(`campaign-items:${campaignId}`, (cur) =>
-        (cur ?? []).map((i) =>
-          i.item_id === selected.item_id
-            ? { ...i, subject: revised.subject, body: revised.body, personalized_from: revised.personalized_from }
-            : i,
-        ),
-      );
-      invalidate("outreach-analytics");
+      applyEdit(revised, revised);
       setEditOpen(false);
       setEditInstruction("");
     } catch (e) {
       setReviseError(e instanceof Error ? e.message : String(e));
     } finally {
       setRevising(false);
+    }
+  }
+
+  async function handleSaveText() {
+    if (!selected || !textSubject.trim() || !textBody.trim()) return;
+    setRevising(true);
+    setReviseError(null);
+    try {
+      const saved = await outreachApi.saveDraft(selected.item_id, textSubject, textBody);
+      applyEdit(saved, saved);
+      setEditOpen(false);
+    } catch (e) {
+      setReviseError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setRevising(false);
+    }
+  }
+
+  async function handleRecheck() {
+    if (!selected) return;
+    setRechecking(true);
+    setReviseError(null);
+    try {
+      const checked = await outreachApi.recheckItem(selected.item_id);
+      applyEdit(checked, checked);
+      if (!editOutcomeText(checked)) setEditNote({ itemId: selected.item_id, text: "Checked: nothing about this card changed.", problem: false });
+    } catch (e) {
+      setReviseError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setRechecking(false);
     }
   }
 
@@ -628,6 +682,7 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
             : i,
         ),
       );
+      invalidate(`campaign-items:${campaignId}`);
       invalidate("outreach-analytics");
     } catch (e) {
       setReviseError(e instanceof Error ? e.message : String(e));
@@ -642,15 +697,49 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
     setReviseError(null);
     try {
       await outreachApi.approveItem(selected.item_id);
-      setSelected((cur) => (cur ? { ...cur, stage: "pending" } : cur));
+      const to_email = selected.recipient ?? selected.to_email;
+      const cleared = { stage: "pending" as const, to_email, send_blocked: false,
+                        recipient_approved: selected.recipient_status === "unverified", hold_reasons: [] };
+      setSelected((cur) => (cur ? { ...cur, ...cleared } : cur));
       patch<OutreachItem[]>(`campaign-items:${campaignId}`, (cur) =>
-        (cur ?? []).map((i) => (i.item_id === selected.item_id ? { ...i, stage: "pending" } : i)),
+        (cur ?? []).map((i) => (i.item_id === selected.item_id ? { ...i, ...cleared } : i)),
       );
+      invalidate(`campaign-items:${campaignId}`);
       invalidate("outreach-analytics");
     } catch (e) {
+      // A refusal can mean the recipient changed; reload so the card shows the current one.
+      invalidate(`campaign-items:${campaignId}`);
       setReviseError(e instanceof Error ? e.message : String(e));
     } finally {
       setApproving(false);
+    }
+  }
+
+  // A contact found after the campaign was made: import the run again, then this
+  // drafts items for the newly contactable companies. It sends nothing.
+  async function handleAddProspects() {
+    if (!campaign?.research_run_id) return;
+    setAdding(true);
+    setBulkRedraftResult(null);
+    setError(null);
+    try {
+      const { item_count } = await outreachApi.createCampaign({
+        research_run_id: campaign.research_run_id,
+        campaign_id: campaignId,
+      });
+      const added = Math.max(item_count - items.length, 0);
+      setBulkRedraftResult(
+        added
+          ? `Added ${added} prospect${added === 1 ? "" : "s"}. Nothing was sent.`
+          : "Nothing to add: every imported company with a usable email is already in a campaign. To pick up new contacts, import the run again from Prospects first.",
+      );
+      invalidate(`campaign-items:${campaignId}`);
+      invalidate("prospects");
+      invalidate("outreach-analytics");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setAdding(false);
     }
   }
 
@@ -772,7 +861,7 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
 
           <button type="button" className="mint" onClick={handleSend} disabled={busy || pendingCount === 0}>
             <Icon name="send" size={15} />
-            {busy ? "Sending…" : `Send ${pendingCount} pending`}
+            {busy ? "Sending…" : `Send ${pendingCount - heldAtSend} pending${heldAtSend ? ` (${heldAtSend} will be held)` : ""}`}
           </button>
           <div className="menu-wrap">
             <button
@@ -826,6 +915,20 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
                     <Icon name="edit" size={14} />
                     Rename campaign
                   </button>
+                  {campaign?.research_run_id && (
+                    <button
+                      type="button"
+                      className="menu-item"
+                      disabled={adding}
+                      onClick={() => {
+                        setMenuOpen(false);
+                        handleAddProspects();
+                      }}
+                    >
+                      <Icon name="plus" size={14} />
+                      {adding ? "Adding…" : "Add newly contactable prospects"}
+                    </button>
+                  )}
                   {genericPendingCount > 0 && (
                     <button
                       type="button"
@@ -1013,14 +1116,22 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
         </div>
       )}
 
-      {needsReviewCount > 0 && (
+      {holdBanner && (
         <div className="schedule-banner">
           <Icon name="info" size={14} />
-          <span>
-            {needsReviewCount} prospect{needsReviewCount === 1 ? "" : "s"} need{needsReviewCount === 1 ? "s" : ""}{" "}
-            review — no usable research data was found to personalize automatically (or drafting failed).
-            Open a card in the Needs Review column to re-draft or approve it.
-          </span>
+          <span>{holdBanner}. Open a card in the Needs Review column to see what it needs.</span>
+        </div>
+      )}
+      {sendBlockBanner && (
+        <div className="schedule-banner">
+          <Icon name="info" size={14} />
+          <span>{sendBlockBanner}. Open the card to approve the address, or Send will return it to Needs Review.</span>
+        </div>
+      )}
+      {sendNote && (
+        <div className="schedule-banner">
+          <Icon name="info" size={14} />
+          <span>{sendNote}</span>
         </div>
       )}
 
@@ -1104,7 +1215,7 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
                           <Avatar name={prospect?.name || item.research_domain} size="sm" />
                           <div className="kanban-card-headtext">
                             <div className="cell-company-name">{prospect?.name || item.research_domain}</div>
-                            <div className="cell-company-domain">{item.to_email || "no contact"}</div>
+                            <div className="cell-company-domain">{item.to_email || "Needs contact"}</div>
                           </div>
                         </div>
                         <div className="kanban-card-row2">
@@ -1130,6 +1241,21 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
                             <span>Outreach angle:</span> {prospect.recommended_angle}
                           </div>
                         )}
+                        {(item.stage === "needs_review" || item.send_blocked) && item.hold_reasons && (
+                          <div className="kanban-card-holds">
+                            {item.hold_reasons.map((reason) => (
+                              <span className="kanban-hold-chip" key={reason}>{HOLD_LABEL[reason]}</span>
+                            ))}
+                          </div>
+                        )}
+                        {(() => {
+                          const note = pendingNote(item);
+                          return note && (
+                            <div className="kanban-card-holds">
+                              <span className={`kanban-hold-chip kanban-hold-chip--${note.tone}`}>{note.label}</span>
+                            </div>
+                          );
+                        })()}
                         {item.subject && <div className="kanban-card-subject">{item.subject}</div>}
                         {item.error && <div className="kanban-card-error">{item.error}</div>}
                       </button>
@@ -1177,7 +1303,16 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
                     <Icon name="refresh" size={12} className={redrafting ? "icon-spin" : undefined} />
                     {redrafting ? "Re-drafting…" : "Re-draft"}
                   </button>
-                  <button type="button" className="drawer-section-action" onClick={() => setEditOpen(true)}>
+                  <button
+                    type="button"
+                    className="drawer-section-action"
+                    onClick={() => {
+                      setTextSubject(displaySubject ?? "");
+                      setTextBody(displayBody ?? "");
+                      setEditNote(null);
+                      setEditOpen(true);
+                    }}
+                  >
                     <Icon name="edit" size={12} />
                     Edit
                   </button>
@@ -1194,8 +1329,23 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
               <p className="hint">
                 This is a generic template — every attempt to personalize it failed, including a live web
                 search for more information. Click "Re-draft" to try again (useful if the prospect has since
-                been qualified or re-imported with fresh research), or edit it manually.
+                been qualified or re-imported with fresh research), or write it yourself with "Edit". When the
+                message is genuinely about this company and nothing else holds the card, it moves to Pending
+                by itself; it is never sent until you click "Send pending".
               </p>
+            )}
+            {isLiveDraft && selected.stage === "needs_review" && selected.personalized_from === "revision" &&
+              selected.hold_reasons?.includes("awaiting_approval") && (
+              <p className="hint">
+                Already fixed this message?{" "}
+                <button type="button" className="link-button" onClick={handleRecheck} disabled={rechecking}>
+                  {rechecking ? "Checking…" : "Check it again"}
+                </button>{" "}
+                — it moves to Pending only if the message is personalized and nothing else holds the card.
+              </p>
+            )}
+            {editNote && editNote.itemId === selected.item_id && (
+              <p className={editNote.problem ? "error-text" : "hint"} role="status">{editNote.text}</p>
             )}
             {previewLoading && <p className="hint">Drafting…</p>}
             {previewError && <p className="error-text">Couldn't draft a message: {previewError}</p>}
@@ -1216,25 +1366,62 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
 
             {isLiveDraft && editOpen && (
               <div className="edit-draft-box">
-                <p className="hint">
-                  Describe what to change — the existing email will be edited, not rewritten from scratch.
-                </p>
-                <textarea
-                  className="edit-draft-textarea"
-                  rows={3}
-                  placeholder='e.g. "make it shorter" or "mention our AI hiring experience instead"'
-                  value={editInstruction}
-                  onChange={(e) => setEditInstruction(e.target.value)}
-                />
+                <div className="action-row" role="tablist" aria-label="How to edit">
+                  <button type="button" role="tab" aria-selected={editMode === "instruction"}
+                    className={editMode === "instruction" ? "mint" : undefined}
+                    onClick={() => setEditMode("instruction")} disabled={revising}>
+                    Tell the assistant what to change
+                  </button>
+                  <button type="button" role="tab" aria-selected={editMode === "text"}
+                    className={editMode === "text" ? "mint" : undefined}
+                    onClick={() => setEditMode("text")} disabled={revising}>
+                    Write it yourself
+                  </button>
+                </div>
+                {editMode === "text" ? (
+                  <>
+                    <p className="hint">
+                      Saved exactly as typed. A card held only because personalization failed moves to Pending when
+                      this is a real message about the company; any other reason keeps it in Needs review.
+                    </p>
+                    <input
+                      type="text"
+                      className="edit-draft-subject"
+                      aria-label="Subject"
+                      value={textSubject}
+                      onChange={(e) => setTextSubject(e.target.value)}
+                    />
+                    <textarea
+                      className="edit-draft-textarea"
+                      aria-label="Message"
+                      rows={12}
+                      value={textBody}
+                      onChange={(e) => setTextBody(e.target.value)}
+                    />
+                  </>
+                ) : (
+                  <>
+                    <p className="hint">
+                      Describe what to change — the existing email will be edited, not rewritten from scratch.
+                    </p>
+                    <textarea
+                      className="edit-draft-textarea"
+                      rows={3}
+                      placeholder='e.g. "make it shorter" or "mention our AI hiring experience instead"'
+                      value={editInstruction}
+                      onChange={(e) => setEditInstruction(e.target.value)}
+                    />
+                  </>
+                )}
                 {reviseError && <p className="error-text">{reviseError}</p>}
                 <div className="action-row">
                   <button
                     type="button"
                     className="mint"
-                    onClick={handleRevise}
-                    disabled={revising || !editInstruction.trim()}
+                    onClick={editMode === "text" ? handleSaveText : handleRevise}
+                    disabled={revising || (editMode === "text" ? !textSubject.trim() || !textBody.trim() : !editInstruction.trim())}
                   >
-                    {revising ? "Updating…" : "Update email"}
+                    {revising ? (editMode === "text" ? "Saving…" : "Updating…") : editMode === "text" ? "Save email" : "Update email"}
                   </button>
                   <button type="button" onClick={() => setEditOpen(false)} disabled={revising}>
                     Cancel
@@ -1353,18 +1540,42 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
                 <>
                   <h3 className="drawer-section-title">Approval needed</h3>
                   <div className="drawer-panel drawer-panel--attention">
-                    <p className="hint">
-                      This draft used the generic fallback template — personalizing it failed even after trying
-                      the prospect's cached research and a live web search for more information. Click
-                      "Re-draft" to try again, edit it manually, or approve it as-is to move it into the Pending
-                      column.
-                    </p>
+                    {(selected.hold_reasons ?? ["awaiting_approval" as const]).map((reason) => (
+                      <p className="hint" key={reason}>{HOLD_EXPLANATION[reason]}</p>
+                    ))}
+                    {selected.recipient && (
+                      <p className="hint">Approving makes this ready to send to <strong>{selected.recipient}</strong>.</p>
+                    )}
                     <div className="action-row">
-                      <button type="button" className="mint" onClick={handleApprove} disabled={approving}>
+                      <button
+                        type="button"
+                        className="mint"
+                        onClick={handleApprove}
+                        disabled={approving || selected.recipient_status === "missing"}
+                      >
                         <Icon name="check" size={14} />
                         {approving ? "Approving…" : "Approve → move to Pending"}
                       </button>
                     </div>
+                  </div>
+                </>
+              )}
+
+              {selected.stage === "pending" && selected.send_blocked && (
+                <>
+                  <h3 className="drawer-section-title">Send will hold this</h3>
+                  <div className="drawer-panel drawer-panel--attention">
+                    {(selected.hold_reasons ?? []).map((reason) => (
+                      <p className="hint" key={reason}>{HOLD_EXPLANATION[reason]}</p>
+                    ))}
+                    {selected.recipient && selected.recipient_status === "unverified" && (
+                      <div className="action-row">
+                        <button type="button" className="mint" onClick={handleApprove} disabled={approving}>
+                          <Icon name="check" size={14} />
+                          {approving ? "Approving…" : `Approve sending to ${selected.recipient}`}
+                        </button>
+                      </div>
+                    )}
                   </div>
                 </>
               )}

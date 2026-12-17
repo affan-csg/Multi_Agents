@@ -71,8 +71,9 @@ def test_selection_keeps_every_company_research_hands_over_and_reports_the_rest(
 
     kept, excluded = client.qualified_prospects("run-9", tiers=["A", "B", "C"])
 
-    assert [d["company"]["domain"] for d in kept] == ["a-no-contact.com", "b-no-contact.com", "c-contact.com"]
-    assert excluded == [{"domain": "c-no-contact.com", "name": "c-no-contact.com", "tier": "C"}]
+    # even a company Research reports ready is not imported without an address
+    assert [d["company"]["domain"] for d in kept] == ["c-contact.com"]
+    assert [e["domain"] for e in excluded] == ["a-no-contact.com", "b-no-contact.com", "c-no-contact.com"]
     # every company is read under the run it was asked for
     assert {run for run, _ in client.asked} == {"run-9"}
 
@@ -103,6 +104,7 @@ def _approve(monkeypatch, item, prospect):
     monkeypatch.setattr(db, "get_item", lambda *a: item)
     monkeypatch.setattr(db, "get_prospect", lambda *a: prospect)
     monkeypatch.setattr(db, "set_stage", lambda conn, item_id, stage, **k: moved.append((item_id, stage)))
+    monkeypatch.setattr(db, "update_item_fields", lambda conn, item_id, **fields: None)
     return moved
 
 

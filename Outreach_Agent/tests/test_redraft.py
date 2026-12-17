@@ -24,6 +24,7 @@ def _seed_prospect(conn, domain: str, *, has_contact: bool, qualified: bool) -> 
         research_domain=domain, research_run_id="run1", tier="A", score=80,
         contact_email=f"contact@{domain}" if has_contact else None,
         pain_summary="hiring urgently" if qualified else None,
+        raw_prospect={"contacts": [{"email": f"contact@{domain}", "verification": "valid"}]} if has_contact else {},
     ))
 
 

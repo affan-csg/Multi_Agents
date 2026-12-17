@@ -69,32 +69,30 @@ either agent's API is down.
 A Research run happens → Import + campaign (by hand, or automatic) → review drafts → send
 ```
 
-1. **Import** — pull qualified Tier A/B prospects (tier + score + contact)
-   from a Research Agent run into this agent's own `prospects` cache. A
-   company with no contact email is excluded here, not carried through as a
-   contact-less row — Research's `/companies/{domain}` response reports
-   `outreach_ready=false` for it, and that's checked before caching (see
-   `require_contact_email`/`qualified_prospects` in step 1 below). By hand
+1. **Import** — pull the run's selected Tier A/B prospects (tier + score +
+   contact) from a Research Agent run into this agent's own `prospects` cache.
+   A company with no usable contact email is excluded here. By hand
    (`outreach import-prospects`/Prospects page), or automatically right after
-   Research finds contacts for a run's Tier A/B companies. Either way, every
-   excluded company is reported back as `excluded_no_contact`, e.g. "No
-   contacts found for Acme Co, so it was not added to prospects."
+   Research finds contacts. Every excluded company is reported back as
+   `excluded_no_contact`.
 2. **Create campaign** — select the top N *contactable* cached prospects
    (ranked by Research's score — see step 1 below) that are not already queued
    in another campaign, draft every message up front, and file each item into
-   `pending` (genuinely personalized) or `needs_review` (generic template only —
-   held for review, never dropped from the campaign). A cached prospect can only
-   reach this step already having a contact (import already filtered on that), so
-   nothing here gets excluded for lacking one. Any domain with an active
-   `outreach_items` row (stage is not `failed`) in another campaign is skipped
-   to prevent re-queuing; failed items do not block, allowing a company that
-   said no to be re-queued if re-discovered and qualified anew. `limit` is still
-   a ceiling on however many *eligible* contactable prospects exist for this
-   run/tier. If every prospect is already queued, the existing "no contactable
+   `pending` (verified address, personalized draft, research that is not weak)
+   or `needs_review`. A prospect with no usable address gets no item and is
+   listed in `excluded_no_contact`. Any domain with an active `outreach_items`
+   row (stage is not `failed`) in another campaign is skipped to prevent
+   re-queuing; failed items do not block. `limit` is a ceiling on the
+   contactable prospects. If nothing is eligible, the "no contactable
    prospects" error fires. Same by-hand-or-automatic split as import.
 3. **Review** — a person reads `needs_review` items in the Dashboard kanban,
-   and either approves the generic/no-contact draft as-is, asks for a
-   redraft, or edits it with a free-text revise instruction.
+   and either approves it, asks for a redraft, edits it with a free-text
+   revise instruction or writes the message by hand. An item with no usable
+   address cannot be approved. When the only reason an item was held is that
+   personalization failed and an edit fixes it (a real, company-specific
+   message with no placeholder; `draft_review.py`), it moves to `pending` by
+   itself, recorded in its history; any other reason (recipient, weak
+   research) keeps it in review, and moving to `pending` never sends.
 4. **Send** — **always a manual trigger**, regardless of how the campaign was
    created. `campaign send` emails every `pending` item, rate-limited,
    skipping anything already sent so a retried run is safe.
@@ -119,18 +117,12 @@ and it creates no campaign — it only populates the local `prospects` cache.
    Research's own `score` descending, and **over-fetches** (`limit * 2`
    candidate rows when `require_contact_email` is set) before pulling
    per-company detail.
-2. **Contact gate.** `require_contact_email` (config, default `true`) controls
-   *this* step — whether a tier-matching company without a verified email is
-   skipped from import entirely, or cached anyway. It defaults to `true`
-   deliberately: a company Hunter never found a contact for can't be emailed,
-   so by default it never reaches the `prospects` cache (or a campaign,
-   since campaign creation only ever selects from what's cached) — it's
-   reported back as `excluded_no_contact` (see step 1 in
-   [Create campaign](#2-create-campaign--ingestpy) below) instead of silently
-   never appearing. Set it to `false` if you specifically want a no-contact
-   Tier A/B company cached anyway, visible on the Prospects page for manual
-   follow-up — it will still never be selected into a campaign on its own
-   (campaign creation filters on `has_contact` independently of this flag).
+2. **Contact gate.** A company whose released contacts hold no usable address
+   (`recipients.py`: missing, `invalid` or `disposable`) is never imported.
+   `require_contact_email` only decides whether Research's readiness flag is
+   also honoured. A prospect cached earlier that Research now reports with no
+   usable contact loses the address, and its unsent `pending` items return to
+   `needs_review`.
 3. **Cache.** Each result is upserted into `prospects`, keyed by
    `research_domain` (`db.upsert_prospect`, `on_conflict="research_domain"`),
    so a re-import of the same run is idempotent and cheap.

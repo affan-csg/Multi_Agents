@@ -686,11 +686,17 @@ def protected(cluster):
         cluster.sql("DROP TRIGGER scores_preserve_history ON scores; DROP FUNCTION csg_preserve_score();")
 
 
-def test_018_preserves_pre_017_scores(cluster, conn, cfg, protected):
+def test_018_preserves_pre_017_scores(cluster, conn, cfg, protected, monkeypatch):
     c = company()
     seed(conn, c, [])
+    # ``save_score`` stamps ``scored_at`` with the clock itself. Two scorings in the same clock tick (the Windows
+    # clock ticks every ~15 ms, so back to back they are usually identical) are the very same row, and rewriting a
+    # row with itself preserves nothing -- correctly -- so the test fixes the clock instead of racing it.
+    start = db.utcnow()
+    ticks = iter([start + timedelta(seconds=n) for n in range(10)])
+    monkeypatch.setattr(db, "utcnow", lambda: next(ticks))
     db.save_score(conn, "legacy", evaluate(cfg, c, [], db.utcnow()))
-    db.save_score(conn, "legacy", evaluate(cfg, c, [], db.utcnow()))   # older code re-scoring
+    db.save_score(conn, "legacy", evaluate(cfg, c, [], db.utcnow()))   # older code re-scoring, a moment later
     assert count(cluster, "research_score_records", "kind='preserved_prior'") == 1
     db.delete_run(conn, "legacy")                                      # cascade included
     assert count(cluster, "scores") == 0

@@ -2,7 +2,7 @@ import type { CompanyDetail, ReviewContacts } from "../agents/research";
 import { Icon } from "./ui";
 
 const REASON_LABEL: Record<string, string> = {
-  no_contact_email: "No contact email",
+  no_contact_email: "Needs contact",
   not_scored_in_run: "Not scored in this run",
   disqualified: "Disqualified",
   score_lineage_missing: "Score inputs not recorded",

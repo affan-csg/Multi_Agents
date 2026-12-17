@@ -4,6 +4,7 @@ import { outreachApi, type Campaign, type ExcludedProspect, type ImportedProspec
 import { EmptyState, Icon, StatCard } from "../../components/ui";
 import { useCachedFetch, invalidate, patch } from "../../hooks/useCachedFetch";
 import { ConfirmModal } from "../../components/ConfirmModal";
+import { EXCEL_TYPE, exportFileName } from "../../campaignExport";
 
 interface Props {
   onOpenCampaign: (campaignId: string, campaignName?: string | null) => void;
@@ -32,6 +33,8 @@ export function Campaigns({ onOpenCampaign }: Props) {
   const [creating, setCreating] = useState(false);
   const isTestMode = runId === "__test__";
   const [error, setError] = useState<string | null>(null);
+  // Shown on the page itself: `error` above is only rendered inside the "Create a campaign" form.
+  const [exportError, setExportError] = useState<string | null>(null);
   const [excludedNotice, setExcludedNotice] = useState<
     { campaignId: string; campaignName: string; excluded: ExcludedProspect[] } | null
   >(null);
@@ -57,6 +60,7 @@ export function Campaigns({ onOpenCampaign }: Props) {
   const [renameValue, setRenameValue] = useState("");
   const [renameSaving, setRenameSaving] = useState(false);
   const [renameError, setRenameError] = useState<string | null>(null);
+  const [exportingId, setExportingId] = useState<string | null>(null);
 
   function requestDelete(c: Campaign) {
     setMenuOpenId(null);
@@ -87,6 +91,28 @@ export function Campaigns({ onOpenCampaign }: Props) {
       setRenameError(e instanceof Error ? e.message : String(e));
     } finally {
       setRenameSaving(false);
+    }
+  }
+
+  // Builds the workbook on the server when asked, then saves it from the browser. Reads the campaign only.
+  async function exportCampaign(c: Campaign) {
+    setMenuOpenId(null);
+    setExportingId(c.campaign_id);
+    setExportError(null);
+    try {
+      const { blob, disposition } = await outreachApi.exportCampaignExcel(c.campaign_id);
+      const url = URL.createObjectURL(new Blob([blob], { type: EXCEL_TYPE }));
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = exportFileName(disposition, c.name);
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
+    } catch (e) {
+      setExportError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setExportingId(null);
     }
   }
 
@@ -172,17 +198,26 @@ export function Campaigns({ onOpenCampaign }: Props) {
         <StatCard icon="send" tone="accent" value={campaigns.length.toLocaleString()} label="Campaigns" />
       </div>
 
+      {exportError && (
+        <div className="card" role="alert" style={{ marginBottom: 20 }}>
+          <p className="error-text">{exportError}</p>
+          <div className="action-row" style={{ marginTop: 8 }}>
+            <button type="button" className="ghost" onClick={() => setExportError(null)}>Dismiss</button>
+          </div>
+        </div>
+      )}
+
       {excludedNotice && (
         <div className="card" style={{ marginBottom: 20 }}>
           <h3 className="card-title">"{excludedNotice.campaignName}" created</h3>
           <p className="warning-text" style={{ marginTop: 4 }}>
             {excludedNotice.excluded.length} Tier A/B compan{excludedNotice.excluded.length === 1 ? "y was" : "ies were"} left
-            out because no contact was found:
+            out because {excludedNotice.excluded.length === 1 ? "it needs" : "they need"} a contact:
           </p>
           <ul style={{ marginTop: 8, marginBottom: 12, paddingLeft: 20 }}>
             {excludedNotice.excluded.map((e) => (
               <li key={e.domain} className="warning-text">
-                No contacts found for {e.name}, so it was not added to the campaign.
+                {e.name}: needs contact, so it was not added to the campaign.
               </li>
             ))}
           </ul>
@@ -304,7 +339,7 @@ export function Campaigns({ onOpenCampaign }: Props) {
                           type="button"
                           className="ghost menu-trigger"
                           title="More actions"
-                          disabled={deletingId === c.campaign_id}
+                          disabled={deletingId === c.campaign_id || exportingId === c.campaign_id}
                           onClick={(e: MouseEvent<HTMLButtonElement>) => {
                             if (menuOpenId === c.campaign_id) {
                               setMenuOpenId(null);
@@ -327,6 +362,15 @@ export function Campaigns({ onOpenCampaign }: Props) {
                               <button type="button" className="menu-item" onClick={() => requestRename(c)}>
                                 <Icon name="edit" size={14} />
                                 Rename campaign
+                              </button>
+                              <button
+                                type="button"
+                                className="menu-item"
+                                disabled={exportingId === c.campaign_id}
+                                onClick={() => exportCampaign(c)}
+                              >
+                                <Icon name="export" size={14} />
+                                {exportingId === c.campaign_id ? "Exporting…" : "Export to Excel"}
                               </button>
                               <button
                                 type="button"

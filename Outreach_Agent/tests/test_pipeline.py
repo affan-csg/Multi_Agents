@@ -20,6 +20,7 @@ def test_send_campaign_marks_items_sent_in_dry_run(conn):
     cfg = _setup_campaign(conn, dry_run=True)
     db.upsert_prospect(conn, ImportedProspect(
         research_domain="acme.com", name="Acme", contact_email="jane@acme.com", contact_name="Jane",
+        raw_prospect={"contacts": [{"email": "jane@acme.com", "verification": "valid"}]},
     ))
     db.create_item(conn, OutreachItem(item_id="i1", campaign_id="c1", research_domain="acme.com"))
 
@@ -48,7 +49,10 @@ def test_send_campaign_skips_prospect_without_cached_contact(conn):
 
 def test_send_campaign_only_touches_pending_items(conn):
     cfg = _setup_campaign(conn, dry_run=True)
-    db.upsert_prospect(conn, ImportedProspect(research_domain="acme.com", contact_email="jane@acme.com"))
+    db.upsert_prospect(conn, ImportedProspect(
+        research_domain="acme.com", contact_email="jane@acme.com",
+        raw_prospect={"contacts": [{"email": "jane@acme.com", "verification": "valid"}]},
+    ))
     db.create_item(conn, OutreachItem(item_id="i1", campaign_id="c1", research_domain="acme.com"))
     db.set_stage(conn, "i1", "waiting", actor="user")  # already past sent
 
@@ -61,7 +65,10 @@ def test_send_campaign_only_touches_pending_items(conn):
 
 def test_send_campaign_never_sets_waiting_replied_or_booked(conn):
     cfg = _setup_campaign(conn, dry_run=True)
-    db.upsert_prospect(conn, ImportedProspect(research_domain="acme.com", contact_email="jane@acme.com"))
+    db.upsert_prospect(conn, ImportedProspect(
+        research_domain="acme.com", contact_email="jane@acme.com",
+        raw_prospect={"contacts": [{"email": "jane@acme.com", "verification": "valid"}]},
+    ))
     db.create_item(conn, OutreachItem(item_id="i1", campaign_id="c1", research_domain="acme.com"))
 
     pipeline.send_campaign(conn, cfg, "c1")

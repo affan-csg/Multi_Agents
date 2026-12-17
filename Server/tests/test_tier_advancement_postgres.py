@@ -50,6 +50,7 @@ pytestmark = pytest.mark.skipif(
 
 RUN = bridge.RUN
 RUN_DATA, SELECTED, BEYOND = bridge.RUN_DATA, bridge.SELECTED, bridge.BEYOND
+REACHABLE, WAITING = bridge.REACHABLE, bridge.WAITING
 support = bridge.support
 
 
@@ -193,15 +194,14 @@ def test_the_same_five_reach_qualification_contacts_import_and_campaign(monkeypa
     hand_off(monkeypatch, outreach, stats)
     assert bridge._DirectOutreach.calls == [("import", SELECTED), ("campaign", SELECTED)]
     prospects = {p.research_domain: p for p in outreach_db.list_prospects(outreach.conn, run_id=RUN)}
-    assert set(prospects) == set(SELECTED) and all(p.advanced for p in prospects.values())
+    assert set(prospects) == set(REACHABLE) and all(p.advanced for p in prospects.values())
     assert outreach.client.asked == SELECTED                    # Outreach read no company outside the selection
 
     items = {i.research_domain: i for i in outreach_db.list_items(outreach.conn, campaign_id=stats.outreach["campaign_id"])}
-    assert set(items) == set(SELECTED)
+    assert set(items) == set(REACHABLE)
     assert items["a1.example"].stage == "pending" and items["a1.example"].to_email == "pat@a1.example"
     assert items["b1.example"].stage == "needs_review" and items["b1.example"].to_email == "pat@b1.example"   # weak evidence
-    for domain in ("a2.example", "b2.example", "b3.example"):                                                  # no contact
-        assert items[domain].stage == "needs_review" and items[domain].to_email is None, domain
+    assert not set(WAITING) & (set(prospects) | set(items))       # no contact: not handed over
 
     # beyond the cap and Tier C/D stay in the research results, advance nowhere, and nothing is lost
     scores = {r["domain"]: r for r in db.get_scores(conn, RUN)}
@@ -216,17 +216,17 @@ def test_manual_imports_cannot_admit_the_other_three(monkeypatch, conn, provider
     select(conn, RUN, 5)
 
     imported, _, blocked = ingest.import_prospects_detailed(outreach.conn, outreach.cfg, RUN, tiers=["A", "B"])
-    assert [p.research_domain for p in imported] == SELECTED and [b["domain"] for b in blocked] == BEYOND
+    assert [p.research_domain for p in imported] == REACHABLE and [b["domain"] for b in blocked] == BEYOND
     imported, _, blocked = ingest.import_prospects_detailed(
         outreach.conn, outreach.cfg, RUN, tiers=["A", "B"], domains=SELECTED[:2] + BEYOND)
-    assert [p.research_domain for p in imported] == SELECTED[:2]
+    assert [p.research_domain for p in imported] == ["a1.example"]
     assert {b["domain"] for b in blocked} >= set(BEYOND)
     assert not set(BEYOND) & set(outreach.client.asked)
-    assert {p.research_domain for p in outreach_db.list_prospects(outreach.conn)} == set(SELECTED)
+    assert {p.research_domain for p in outreach_db.list_prospects(outreach.conn)} == set(REACHABLE)
 
     campaign, _ = ingest.create_campaign_from_prospects(
         outreach.conn, outreach.cfg, research_run_id=RUN, tiers=["A", "B"], domains=SELECTED + BEYOND)
-    assert {i.research_domain for i in outreach_db.list_items(outreach.conn, campaign_id=campaign.campaign_id)} == set(SELECTED)
+    assert {i.research_domain for i in outreach_db.list_items(outreach.conn, campaign_id=campaign.campaign_id)} == set(REACHABLE)
 
 
 def test_a_run_less_campaign_is_no_way_around_the_cap(monkeypatch, conn, providers, outreach):
@@ -240,7 +240,7 @@ def test_a_run_less_campaign_is_no_way_around_the_cap(monkeypatch, conn, provide
 
     campaign, _ = ingest.create_campaign_from_prospects(outreach.conn, outreach.cfg, tiers=["A", "B"], limit=50)
     created = {i.research_domain for i in outreach_db.list_items(outreach.conn, campaign_id=campaign.campaign_id)}
-    assert created == set(SELECTED)                             # only the stamped five; the unstamped contacts are refused
+    assert created == set(REACHABLE)                            # only the stamped, reachable ones; the unstamped contacts are refused
     via_api = outreach_db.list_items(outreach.conn)
     assert not {"legacy-a.example", "b5.example"} & {i.research_domain for i in via_api}
 
@@ -256,7 +256,7 @@ def test_dashboard_and_cli_record_the_same_selection_and_import_the_same_five(mo
 
     for run in ("run-dash", "run-cli"):
         imported, _, blocked = ingest.import_prospects_detailed(outreach.conn, outreach.cfg, run, tiers=["A", "B"])
-        assert [p.research_domain for p in imported] == SELECTED and [b["domain"] for b in blocked] == BEYOND, run
+        assert [p.research_domain for p in imported] == REACHABLE and [b["domain"] for b in blocked] == BEYOND, run
 
 
 def test_a_resumed_run_keeps_its_original_five_even_when_n_changes(monkeypatch, conn, providers, outreach):
@@ -271,7 +271,7 @@ def test_a_resumed_run_keeps_its_original_five_even_when_n_changes(monkeypatch, 
 
     hand_off(monkeypatch, outreach, cli_stats)
     assert bridge._DirectOutreach.calls == [("import", SELECTED), ("campaign", SELECTED)]
-    assert {p.research_domain for p in outreach_db.list_prospects(outreach.conn)} == set(SELECTED)
+    assert {p.research_domain for p in outreach_db.list_prospects(outreach.conn)} == set(REACHABLE)
 
 
 def test_disqualified_and_lineage_less_scores_are_excluded_and_never_free_a_slot_unfairly(monkeypatch, conn, providers, outreach):
@@ -280,7 +280,7 @@ def test_disqualified_and_lineage_less_scores_are_excluded_and_never_free_a_slot
     stats = select(conn, RUN, 5)
     assert stats.advanced_domains == SELECTED                  # the next five eligible, in rank order
     imported, _, blocked = ingest.import_prospects_detailed(outreach.conn, outreach.cfg, RUN, tiers=["A", "B"])
-    assert [p.research_domain for p in imported] == SELECTED
+    assert [p.research_domain for p in imported] == REACHABLE
     assert {"dq.example", "nolineage.example"} <= {b["domain"] for b in blocked}
     assert {r["domain"] for r in db.get_scores(conn, RUN)} >= {"dq.example", "nolineage.example"}   # kept in the results
 
@@ -296,7 +296,7 @@ def test_a_run_with_no_selection_is_refused_until_select_top_records_it(monkeypa
     result = CliRunner().invoke(research_cli.app, ["select-top", RUN, "5"])
     assert result.exit_code == 0, result.output
     imported, _, blocked = ingest.import_prospects_detailed(outreach.conn, outreach.cfg, RUN, tiers=["A", "B"])
-    assert [p.research_domain for p in imported] == SELECTED and [b["domain"] for b in blocked] == BEYOND
+    assert [p.research_domain for p in imported] == REACHABLE and [b["domain"] for b in blocked] == BEYOND
     again = CliRunner().invoke(research_cli.app, ["select-top", RUN, "2"])
     assert "already recorded" in again.output                  # kept, not replaced
     assert api.run_advancement(RUN)["domains"] == SELECTED
@@ -312,9 +312,7 @@ def test_nothing_is_sent_and_a_person_must_approve_held_drafts(monkeypatch, conn
 
     pipeline.send_campaign(outreach.conn, outreach.cfg, campaign_id)              # a person starts a send
     assert [k["to_email"] for _, k in outreach.sent] == ["pat@a1.example"]       # held drafts are not sent
-    with pytest.raises(Exception) as err:                                          # no recipient: cannot be approved
-        outreach_api.approve_item(items["a2.example"].item_id)
-    assert getattr(err.value, "status_code", None) == 400
+    assert "a2.example" not in items                                             # no recipient: no item at all
     assert outreach_api.approve_item(items["b1.example"].item_id) == {"status": "ok"}   # a deliberate human act
     assert len(outreach.sent) == 1                                                       # ...which sends nothing by itself
 
@@ -376,4 +374,4 @@ def test_the_company_page_and_the_advancement_route_say_a_selection_could_not_be
     finally:
         cluster.sql("GRANT SELECT ON agent_jobs TO service_role;")
     imported, _, _ = ingest.import_prospects_detailed(outreach.conn, outreach.cfg, RUN, tiers=["A", "B"])
-    assert [p.research_domain for p in imported] == SELECTED
+    assert [p.research_domain for p in imported] == REACHABLE

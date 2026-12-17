@@ -12,7 +12,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
-from . import db
+from . import db, recipients
 from .channels import SendError, send as send_via_channel, sender_identity
 from .config import Config
 from .db import SupabaseConn
@@ -28,10 +28,23 @@ class SendStats:
     failed: int = 0
     skipped: int = 0
     errors: dict[str, str] = field(default_factory=dict)
+    # Items Send held back and returned to review because their recipient could not be emailed as it
+    # stood (domain -> why). Nothing was sent for them and they were not marked failed.
+    held: dict[str, str] = field(default_factory=dict)
 
     def as_dict(self) -> dict:
         return {"total": self.total, "sent": self.sent, "failed": self.failed,
-                "skipped": self.skipped, "errors": self.errors}
+                "skipped": self.skipped, "errors": self.errors, "held": self.held}
+
+
+def _hold_for_review(conn: SupabaseConn, item, prospect, block: recipients.SendBlock) -> None:
+    """Take an item Send may not email back to ``needs_review``, with the reason in its audit trail. The
+    current address (or none) is written on it so the card shows who it would go to now. Nothing is
+    deleted and no draft changes."""
+    if block.code != "approval_required":
+        db.update_item_fields(conn, item.item_id, to_email=recipients.address(prospect))
+    db.set_stage(conn, item.item_id, "needs_review", actor="system",
+                 detail={"reason": block.message, "send_blocked": block.code, "previous_recipient": item.to_email})
 
 
 def send_campaign(
@@ -60,6 +73,18 @@ def send_campaign(
             db.mark_failed(conn, item.item_id, "no cached prospect or contact email")
             stats.skipped += 1
             stats.errors[item.research_domain] = "no cached prospect or contact email"
+            continue
+
+        # The last check before an email leaves, whatever put this item in `pending` (an approval, a
+        # redraft, an import, a row from before these rules): an address that cannot be used, that is not
+        # the one the draft was prepared for, or that Hunter has not confirmed and no person approved,
+        # is never written to. The item goes back to review instead of failing.
+        block = recipients.send_block(
+            prospect, item, db.pending_moves_by_item(conn, [item.item_id]).get(item.item_id, []))
+        if block is not None:
+            _hold_for_review(conn, item, prospect, block)
+            stats.skipped += 1
+            stats.held[item.research_domain] = block.message
             continue
 
         # The message was already drafted once, at campaign-creation time

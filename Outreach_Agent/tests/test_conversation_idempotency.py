@@ -32,6 +32,7 @@ def _seed(conn, *, stage="sent", item_id="item-1", domain="acme.com", sent_days_
     db.upsert_prospect(conn, ImportedProspect(
         research_domain=domain, name=domain.split(".")[0].title(),
         contact_email=f"cto@{domain}", contact_name="Dana",
+        raw_prospect={"contacts": [{"email": f"cto@{domain}", "verification": "valid"}]},
     ))
     db.create_item(conn, OutreachItem(
         item_id=item_id, campaign_id="camp-1", research_domain=domain,

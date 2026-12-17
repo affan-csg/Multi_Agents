@@ -40,6 +40,9 @@ export const MANUAL_STAGES: Array<"waiting" | "replied" | "booked" | "not_intere
   ["waiting", "replied", "booked", "not_interested"];
 export const CONVERSATION_STAGES: Stage[] = ["sent", "waiting", "replied", "booked", "not_interested"];
 
+import { exportErrorMessage } from "../campaignExport";
+import type { HoldReason, RecipientStatus } from "../recipientHold";
+
 /** A Tier A/B company left out of an import or campaign because Hunter found
  *  no contact for it -- see Outreach_Agent's ingest.create_campaign_from_prospects
  *  and research_client.qualified_prospects. Score/tier are untouched by this;
@@ -116,6 +119,18 @@ export interface OutreachItem {
   body: string | null;
   personalized_from: string | null;
   to_email: string | null;
+  /** Unsent items only, worked out by the server on each read: who Send would
+   *  write to (null when nobody has a usable address), how sure that address is,
+   *  and every reason a held item is held. */
+  recipient?: string | null;
+  recipient_status?: RecipientStatus;
+  /** Hunter's own word for that address: valid, accept_all, unknown, invalid ... (null when none). */
+  verification?: string | null;
+  /** The address is unconfirmed and a person approved this exact address. */
+  recipient_approved?: boolean;
+  /** A pending item Send would hold back and return to review. */
+  send_blocked?: boolean;
+  hold_reasons?: HoldReason[];
   provider_message_id: string | null;
   error: string | null;
   scheduled_at: string | null;
@@ -128,6 +143,27 @@ export interface MessagePreview {
   subject: string;
   body: string;
   personalized_from: string;
+}
+
+/** What the server says about the card right after a draft changed (revise, save, re-check): where it is
+ *  now, whether this edit moved it to Pending, and why it stays when it does. */
+export interface DraftEditOutcome {
+  stage: Stage;
+  promoted: boolean;
+  /** resolved | unresolved | not_applicable (the card was not held for personalization). */
+  personalization: "resolved" | "unresolved" | "not_applicable";
+  problems: string[];
+  /** Said to a person, in the same order as `problems`. */
+  problem_messages: string[];
+  /** Other reasons it stays in review even though the message is fine. */
+  still_held_for: string[];
+  to_email?: string | null;
+  recipient?: string | null;
+  recipient_status?: RecipientStatus;
+  verification?: string | null;
+  recipient_approved?: boolean;
+  send_blocked?: boolean;
+  hold_reasons?: HoldReason[];
 }
 
 export interface OutreachAnalytics {
@@ -393,6 +429,9 @@ export interface CampaignCreateRequest {
   research_run_id?: string | null;
   limit?: number | null;
   tiers?: string[] | null;
+  /** An existing campaign of the same run: only companies not yet in any
+   *  campaign are added to it. */
+  campaign_id?: string | null;
 }
 
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
@@ -451,6 +490,19 @@ export const outreachApi = {
   deleteCampaign: (campaignId: string) =>
     req<{ status: string }>(`/campaigns/${campaignId}`, { method: "DELETE" }),
 
+  /** The campaign as an Excel workbook (read-only). Resolves with the file and the name the server suggests;
+   *  rejects with a message a person can read. */
+  exportCampaignExcel: async (campaignId: string): Promise<{ blob: Blob; disposition: string | null }> => {
+    let res: Response;
+    try {
+      res = await fetch(`${BASE}/campaigns/${encodeURIComponent(campaignId)}/export/excel`);
+    } catch (e) {
+      throw new Error(exportErrorMessage(null, "", e));
+    }
+    if (!res.ok) throw new Error(exportErrorMessage(res.status, await res.text().catch(() => "")));
+    return { blob: await res.blob(), disposition: res.headers.get("Content-Disposition") };
+  },
+
   renameCampaign: (campaignId: string, name: string) =>
     req<{ campaign_id: string; name: string }>(`/campaigns/${campaignId}/rename`, {
       method: "POST",
@@ -474,10 +526,21 @@ export const outreachApi = {
   itemPreview: (itemId: string) => req<MessagePreview>(`/items/${itemId}/preview`),
 
   reviseItem: (itemId: string, instruction: string) =>
-    req<MessagePreview>(`/items/${itemId}/revise`, {
+    req<MessagePreview & DraftEditOutcome>(`/items/${itemId}/revise`, {
       method: "POST",
       body: JSON.stringify({ instruction }),
     }),
+
+  /** Save an email the person wrote by hand, as typed. Nothing is sent. */
+  saveDraft: (itemId: string, subject: string, body: string) =>
+    req<MessagePreview & DraftEditOutcome>(`/items/${itemId}/draft`, {
+      method: "POST",
+      body: JSON.stringify({ subject, body }),
+    }),
+
+  /** Check the draft already stored (for a card fixed before the check existed). Nothing is sent. */
+  recheckItem: (itemId: string) =>
+    req<MessagePreview & DraftEditOutcome>(`/items/${itemId}/recheck`, { method: "POST" }),
 
   redraftItem: (itemId: string) => req<MessagePreview & { stage: Stage }>(`/items/${itemId}/redraft`, { method: "POST" }),
 

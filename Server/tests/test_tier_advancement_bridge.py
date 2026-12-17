@@ -40,17 +40,18 @@ TOP_N = 5
 
 def _person(domain):
     return {"email": f"pat@{domain}", "first_name": "Pat", "last_name": "Lee", "source": "hunter",
-            "position": "Head of Talent"}
+            "position": "Head of Talent", "verification": "valid"}
 
 
 # domain -> (tier, score, has stored contact, strong research / qualified)
 # Listed in rank order. Ranks 1-5 are the Top 5; b4, b5 and b6 are Tier A/B beyond the cap.
+# A selected company with no contact keeps its place in the selection but is not handed to Outreach.
 RUN_DATA = {
     "a1.example": ("A", 91.0, True, True),     # strong evidence + contact           -> pending
-    "a2.example": ("A", 84.0, False, False),   # weak evidence, no contact           -> needs_review, no address
+    "a2.example": ("A", 84.0, False, False),   # weak evidence, no contact           -> needs contact, not imported
     "b1.example": ("B", 72.0, True, False),    # weak evidence + contact             -> needs_review, address kept
-    "b2.example": ("B", 70.0, False, True),    # strong evidence, no contact yet     -> needs_review, no address
-    "b3.example": ("B", 66.0, False, False),   # weak, no contact, not qualified     -> needs_review, no address
+    "b2.example": ("B", 70.0, False, True),    # strong evidence, no contact yet     -> needs contact, not imported
+    "b3.example": ("B", 66.0, False, False),   # weak, no contact, not qualified     -> needs contact, not imported
     "b4.example": ("B", 61.0, True, False),    # beyond the cap, has a contact
     "b5.example": ("B", 55.0, True, True),     # beyond the cap, strong evidence + contact: passes every check
     "b6.example": ("B", 50.0, False, False),   # beyond the cap
@@ -59,6 +60,8 @@ RUN_DATA = {
 }
 SELECTED = ["a1.example", "a2.example", "b1.example", "b2.example", "b3.example"]
 BEYOND = ["b4.example", "b5.example", "b6.example"]
+REACHABLE = [d for d in SELECTED if RUN_DATA[d][2]]      # selected and has a contact
+WAITING = [d for d in SELECTED if not RUN_DATA[d][2]]    # selected, needs a contact
 CORE = handoff.evidence_strength.CORE_FIELDS
 
 
@@ -108,6 +111,7 @@ def research(monkeypatch):
     monkeypatch.setattr(db, "latest_research_assessment", lambda *a: None)
     monkeypatch.setattr(jobs, "get_run_checkpoint",
                         lambda conn, run_id, key: recorded.load(key) if run_id == RUN else None)
+    monkeypatch.setattr(jobs, "list_run_checkpoints", lambda conn, run_id, key: [])      # nobody was added
 
     async def qualify_run(conn, run_id, *, domains, **kwargs):
         seen["qualify"] = (run_id, list(domains))
@@ -222,10 +226,13 @@ def test_research_ranks_selects_and_records_the_top_five_and_drives_every_stage_
 def test_the_company_page_agrees_with_the_selection(research):
     _select(research)
 
-    for domain in SELECTED:
+    for domain in REACHABLE:
         detail = api.company_detail(RUN, domain)
         assert detail["handoff"]["ready"] is True and detail["handoff"]["advanced"] is True, domain
-        assert detail["handoff"]["reasons"] == [], domain          # never "Not ready" for a selected company
+        assert detail["handoff"]["reasons"] == [], domain          # nothing but a missing contact holds one
+    for domain in WAITING:
+        got = api.company_detail(RUN, domain)["handoff"]
+        assert got["ready"] is False and [r["code"] for r in got["reasons"]] == ["no_contact_email"], domain
     # beyond the cap: judged by the full rule, whatever the tier
     for domain in ("b4.example", "b6.example"):
         got = api.company_detail(RUN, domain)["handoff"]
@@ -248,25 +255,24 @@ def test_the_hand_off_imports_and_prepares_exactly_the_top_five(monkeypatch, res
     # one selection drove both calls
     assert _DirectOutreach.calls == [("import", SELECTED), ("campaign", SELECTED)]
     prospects = {p.research_domain: p for p in outreach_db.list_prospects(outreach.conn, run_id=RUN)}
-    assert set(prospects) == set(SELECTED)
+    assert set(prospects) == set(REACHABLE)
     assert not set(BEYOND) & set(prospects)                    # not even b5, which passes every check
     assert {p.research_run_id for p in prospects.values()} == {RUN}
     assert outreach.client.asked == SELECTED                   # Outreach never read a company outside the selection
 
     campaign_id = stats.outreach["campaign_id"]
     items = {i.research_domain: i for i in outreach_db.list_items(outreach.conn, campaign_id=campaign_id)}
-    assert set(items) == set(SELECTED) and stats.outreach["item_count"] == 5
-    assert stats.outreach["excluded_no_contact"] == []
-    assert {d for d in ("a2.example", "b2.example", "b3.example")} == {x["domain"] for x in stats.outreach["awaiting_contact"]}
+    assert set(items) == set(REACHABLE) and stats.outreach["item_count"] == len(REACHABLE)
+    assert [x["domain"] for x in stats.outreach["excluded_no_contact"]] == WAITING
+    assert "awaiting_contact" not in stats.outreach
 
     # strong research + contact -> the usual pending draft
     assert items["a1.example"].stage == "pending" and items["a1.example"].to_email == "pat@a1.example"
     # weak research + contact -> thin research advances (it is an advisory, never a blocker) but sets
     # review_required, so the draft is held for a person in needs_review with the address kept
     assert items["b1.example"].stage == "needs_review" and items["b1.example"].to_email == "pat@b1.example"
-    # no contact -> held with no address, whatever the evidence
-    for domain in ("a2.example", "b2.example", "b3.example"):
-        assert items[domain].stage == "needs_review" and items[domain].to_email is None, domain
+    # no contact -> no prospect and no item, whatever the tier or evidence
+    assert not set(WAITING) & (set(prospects) | set(items))
 
 
 def test_nothing_is_sent_by_advancing_and_a_contactless_item_cannot_be_released(monkeypatch, research, outreach):
@@ -281,12 +287,8 @@ def test_nothing_is_sent_by_advancing_and_a_contactless_item_cannot_be_released(
     # (review_required), so it stays in needs_review until a person approves it: never sent here.
     assert sorted(k["to_email"] for _, k in outreach.sent) == ["pat@a1.example"]
     assert items["b1.example"].stage == "needs_review"
-    # the items with no contact stay held and unsent
-    assert all(items[d].stage == "needs_review" for d in ("a2.example", "b2.example", "b3.example"))
-    # a contactless item cannot be approved at all
-    with pytest.raises(Exception) as err:
-        api_approve(outreach, items["a2.example"].item_id)
-    assert getattr(err.value, "status_code", None) == 400
+    # a company with no contact has nothing to approve or send
+    assert not set(WAITING) & set(items)
 
 
 def api_approve(outreach, item_id):
@@ -302,7 +304,7 @@ def test_a_different_n_changes_the_selection_everywhere(monkeypatch, research, o
     assert stats.advanced_domains == ["a1.example", "a2.example"]
     assert research.seen["qualify"][1] == research.seen["contacts"] == ["a1.example", "a2.example"]
     assert {p.research_domain for p in outreach_db.list_prospects(outreach.conn, run_id=RUN)} == {
-        "a1.example", "a2.example"}
+        "a1.example"}
     assert stats.not_advanced_beyond_cap == ["b1.example", "b2.example", "b3.example",
                                              "b4.example", "b5.example", "b6.example"]
 
@@ -315,21 +317,22 @@ def test_a_manual_import_of_the_run_cannot_admit_a_beyond_cap_company(monkeypatc
     _select(research)
     assert api.company_detail(RUN, "b5.example")["handoff"]["ready"] is True       # by the full rule alone
 
-    imported, _, blocked = ingest.import_prospects_detailed(outreach.conn, outreach.cfg, RUN, tiers=["A", "B"])
-    assert [p.research_domain for p in imported] == SELECTED
+    imported, excluded, blocked = ingest.import_prospects_detailed(outreach.conn, outreach.cfg, RUN, tiers=["A", "B"])
+    assert [p.research_domain for p in imported] == REACHABLE
+    assert [e["domain"] for e in excluded] == WAITING
     assert [b["domain"] for b in blocked] == BEYOND
     assert outreach.client.asked == SELECTED
 
     outreach.client.asked.clear()
     imported, _, blocked = ingest.import_prospects_detailed(
         outreach.conn, outreach.cfg, RUN, tiers=["A", "B"], domains=SELECTED[:2] + ["b5.example"])
-    assert [p.research_domain for p in imported] == SELECTED[:2]
+    assert [p.research_domain for p in imported] == ["a1.example"]     # a2 needs a contact
     assert "b5.example" in {b["domain"] for b in blocked}
     assert "b5.example" not in outreach.client.asked
 
-    assert {p.research_domain for p in outreach_db.list_prospects(outreach.conn)} == set(SELECTED)
+    assert {p.research_domain for p in outreach_db.list_prospects(outreach.conn)} == set(REACHABLE)
     campaign, _ = ingest.create_campaign_from_prospects(outreach.conn, outreach.cfg, research_run_id=RUN, tiers=["A", "B"])
-    assert {i.research_domain for i in outreach_db.list_items(outreach.conn, campaign_id=campaign.campaign_id)} == set(SELECTED)
+    assert {i.research_domain for i in outreach_db.list_items(outreach.conn, campaign_id=campaign.campaign_id)} == set(REACHABLE)
 
 
 def test_a_run_with_no_recorded_selection_cannot_be_imported_by_hand(research, outreach):
@@ -354,7 +357,7 @@ def test_a_command_line_run_records_the_same_selection_and_imports_the_same_five
     assert written == [(RUN, handoff.ADVANCEMENT_KEY)] and stats.advancement_recorded is True
     assert stats.advanced_domains == SELECTED
     imported, _, blocked = ingest.import_prospects_detailed(outreach.conn, outreach.cfg, RUN, tiers=["A", "B"])
-    assert [p.research_domain for p in imported] == SELECTED and [b["domain"] for b in blocked] == BEYOND
+    assert [p.research_domain for p in imported] == REACHABLE and [b["domain"] for b in blocked] == BEYOND
 
 
 def test_a_resumed_run_hands_over_its_original_five_even_if_n_changed(monkeypatch, research, outreach):
@@ -364,4 +367,4 @@ def test_a_resumed_run_hands_over_its_original_five_even_if_n_changed(monkeypatc
     assert stats.advanced_domains == SELECTED
     _hand_off(monkeypatch, outreach, stats)
     assert _DirectOutreach.calls == [("import", SELECTED), ("campaign", SELECTED)]
-    assert {p.research_domain for p in outreach_db.list_prospects(outreach.conn)} == set(SELECTED)
+    assert {p.research_domain for p in outreach_db.list_prospects(outreach.conn)} == set(REACHABLE)

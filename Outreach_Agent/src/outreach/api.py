@@ -19,12 +19,12 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
-from fastapi import FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Header, HTTPException, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 from .automation.routes import router as automation_router
-from . import db, ingest, personalize, pipeline
+from . import db, draft_review, export_excel, ingest, personalize, pipeline, recipients
 from .calendly import db as calendly_db
 from .calendly.routes import router as calendly_router
 from .config import load_config
@@ -239,6 +239,11 @@ class ScheduleRequest(BaseModel):
 
 class ReviseRequest(BaseModel):
     instruction: str  # free-text description of what to change, e.g. "make it shorter"
+
+
+class DraftRequest(BaseModel):
+    subject: str  # the person's own wording, saved as typed
+    body: str
 
 
 class RenameRequest(BaseModel):
@@ -825,14 +830,91 @@ def list_bookings(
         conn.close()
 
 
+_SEND_BLOCK_REASON = {"recipient_changed": "recipient_changed"}
+
+
+def _recipient_view(item: Any, prospect: Any, moves: Optional[list[Any]] = None,
+                    events: Optional[list[Any]] = None) -> dict[str, Any]:
+    """For an unsent item: who Send would write to, how sure that address is, and -- when it is
+    held -- every reason why. Worked out on each read; nothing is stored.
+
+    ``recipient_status`` is valid / unverified / missing; ``verification`` is Hunter's own word for the
+    address (valid, accept_all, unknown, invalid ...). A ``pending`` item Send would hold back (an
+    unconfirmed address nobody approved, an address that changed, none that can be used) says so with
+    ``send_blocked`` and the same reasons a ``needs_review`` item shows. ``moves`` are the item's moves
+    into ``pending`` (``db.pending_moves_by_item``), which say whether a person approved the address."""
+    if item.stage not in ("needs_review", "pending"):
+        return {}
+    state = recipients.status(prospect)
+    address = recipients.address(prospect)
+    reason = recipients.recipient_reason(prospect)
+    reasons: list[str] = []
+    blocked = False
+    if item.stage == "needs_review":
+        if reason:
+            reasons.append(reason)
+        if prospect is not None and prospect.needs_evidence_review:
+            reasons.append("weak_research")
+        if draft_review.unresolved(item, events or []):
+            reasons.append("generic_draft")
+        reasons = reasons or ["awaiting_approval"]
+    else:
+        block = recipients.send_block(prospect, item, moves or [])
+        if block is not None:
+            blocked = True
+            reasons.append(_SEND_BLOCK_REASON.get(block.code) or reason or "needs_contact")
+    approved = (state == recipients.UNVERIFIED
+                and recipients.same_address(recipients.approved_address(moves or []), address))
+    return {"recipient": address, "recipient_status": state,
+            "verification": recipients.verification_of(prospect, prospect.contact_email) if prospect else None,
+            "recipient_approved": approved, "send_blocked": blocked, "hold_reasons": reasons}
+
+
 @app.get("/campaigns/{campaign_id}/items")
 def campaign_items(campaign_id: str) -> list[dict[str, Any]]:
     """The pipeline board's data: every item in a campaign with its stage."""
     conn = db.connect()
     try:
-        return [i.model_dump(mode="json") for i in db.list_items(conn, campaign_id=campaign_id)]
+        items = db.list_items(conn, campaign_id=campaign_id)
+        prospects = db.prospects_by_domain(conn, sorted({i.research_domain for i in items}))
+        moves = db.pending_moves_by_item(conn, [i.item_id for i in items if i.stage == "pending"])
+        # Only a held draft someone has edited needs its history to say whether personalization is
+        # still what holds it; every other item is read without it.
+        edited = [i.item_id for i in items
+                  if i.stage == "needs_review" and i.personalized_from in draft_review.EDITED_SOURCES]
+        history = db.events_by_item(conn, edited) if edited else {}
+        return [{**i.model_dump(mode="json"),
+                 **_recipient_view(i, prospects.get(i.research_domain), moves.get(i.item_id), history.get(i.item_id))}
+                for i in items]
     finally:
         conn.close()
+
+
+@app.get("/campaigns/{campaign_id}/export/excel")
+def export_campaign_excel(campaign_id: str) -> Response:
+    """Download one campaign as an Excel workbook: a row per company/contact with the email, its stage and
+    verification, and dates. Read-only; reads only this campaign's own records, writes nothing, sends nothing.
+    A campaign with no items still gets a workbook with the headings only."""
+    conn = db.connect()
+    try:
+        campaign = db.get_campaign(conn, campaign_id)
+        if not campaign:
+            raise HTTPException(404, f"{campaign_id} not found")
+        try:
+            content = export_excel.to_bytes(conn, campaign_id)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.exception("campaign export failed")
+            raise HTTPException(500, f"the export could not be built ({type(exc).__name__}); nothing was changed") from exc
+    finally:
+        conn.close()
+    return Response(
+        content=content,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{export_excel.filename(campaign)}"',
+                 "Access-Control-Expose-Headers": "Content-Disposition"},
+    )
 
 
 @app.post("/campaigns/{campaign_id}/send")
@@ -949,9 +1031,106 @@ def revise_item(item_id: str, req: ReviseRequest) -> dict[str, Any]:
             )
         except Exception:
             pass  # learning write failure must never break the revise response
-        return {"subject": draft.subject, "body": draft.body, "personalized_from": draft.personalized_from}
+        settled = draft_review.settle_after_edit(
+            conn, cfg, item, prospect, subject=draft.subject, body=draft.body, source="revise")
+        return {"subject": draft.subject, "body": draft.body, "personalized_from": draft.personalized_from,
+                **_edit_result(conn, item_id, prospect, settled)}
     finally:
         conn.close()
+
+
+def _edit_result(conn: Any, item_id: str, prospect: Any, settled: draft_review.Settled) -> dict[str, Any]:
+    """What the Dashboard needs right after a draft changed: the item's stage now, whether this edit moved
+    it, why it stays when it does, and its current hold reasons -- so the card is right without a reload."""
+    item = db.get_item(conn, item_id)
+    events = db.list_events(conn, item_id) if item.personalized_from in draft_review.EDITED_SOURCES else []
+    moves = db.pending_moves_by_item(conn, [item_id]).get(item_id) if item.stage == "pending" else None
+    return {**settled.as_dict(), "to_email": item.to_email, **_recipient_view(item, prospect, moves, events)}
+
+
+@app.post("/items/{item_id}/draft")
+def save_draft(item_id: str, req: DraftRequest) -> dict[str, Any]:
+    """Save an email the person wrote or corrected by hand, exactly as typed.
+
+    The same rules as every other way of changing a draft (``draft_review.settle_after_edit``): an item held
+    in ``needs_review`` only because personalization failed moves to ``pending`` when this text is a real,
+    company-specific message; any other reason it is held keeps it where it is. Nothing is sent."""
+    subject, body = req.subject.strip(), req.body.strip()
+    if not subject or not body:
+        raise HTTPException(400, "a subject and a message are both needed")
+    conn = db.connect()
+    try:
+        item = db.get_item(conn, item_id)
+        if not item:
+            raise HTTPException(404, f"{item_id} not found")
+        if item.stage not in ("pending", "needs_review"):
+            raise HTTPException(400, "only pending or needs-review items can be edited")
+        prospect = db.get_prospect(conn, item.research_domain)
+        if not prospect:
+            raise HTTPException(404, f"no cached prospect for {item.research_domain}")
+        cfg = load_config()
+        before_subject, before_body = item.subject, item.body
+        db.update_item_fields(conn, item_id, subject=subject, body=body, personalized_from=draft_review.MANUAL)
+        try:
+            from .learning.db import record_draft_edit
+            record_draft_edit(
+                conn, item_id=item_id, campaign_id=item.campaign_id, source="manual",
+                before_subject=before_subject, before_body=before_body, after_subject=subject, after_body=body,
+                prospect=prospect.model_dump(mode="json"),
+            )
+        except Exception:
+            pass  # learning write failure must never break the save
+        settled = draft_review.settle_after_edit(conn, cfg, item, prospect, subject=subject, body=body, source="manual")
+        return {"subject": subject, "body": body, "personalized_from": draft_review.MANUAL,
+                **_edit_result(conn, item_id, prospect, settled)}
+    finally:
+        conn.close()
+
+
+@app.post("/items/{item_id}/recheck")
+def recheck_draft(item_id: str) -> dict[str, Any]:
+    """Check the draft that is already stored, without changing it: for a card whose message a person fixed
+    before this check existed. Moves it to ``pending`` only under the rules of ``draft_review``."""
+    conn = db.connect()
+    try:
+        item = db.get_item(conn, item_id)
+        if not item:
+            raise HTTPException(404, f"{item_id} not found")
+        if item.stage != "needs_review":
+            raise HTTPException(400, "only needs-review items can be checked")
+        if not item.subject or not item.body:
+            raise HTTPException(400, "this item has no draft yet to check")
+        prospect = db.get_prospect(conn, item.research_domain)
+        if not prospect:
+            raise HTTPException(404, f"no cached prospect for {item.research_domain}")
+        settled = draft_review.settle_after_edit(
+            conn, load_config(), item, prospect, subject=item.subject, body=item.body, source="recheck")
+        return {"subject": item.subject, "body": item.body, "personalized_from": item.personalized_from,
+                **_edit_result(conn, item_id, prospect, settled)}
+    finally:
+        conn.close()
+
+
+def _place_after_redraft(conn: Any, item: Any, prospect: Any, personalized_from: str) -> str:
+    """Put the current recipient on a redrafted item and settle its stage; returns the stage.
+
+    ``pending`` needs a verified address, a personalized draft and research Research stands
+    behind to be reached automatically. An item already ``pending`` falls back to
+    ``needs_review`` when its recipient disappeared or changed."""
+    recipient = recipients.address(prospect)
+    changed = bool(item.to_email) and (recipient is None or not recipients.same_address(item.to_email, recipient))
+    db.update_item_fields(conn, item.item_id, to_email=recipient)
+    if item.stage == "pending" and (recipient is None or changed):
+        db.set_stage(conn, item.item_id, "needs_review", actor="system",
+                     detail={"reason": "the recipient has no usable contact email any more" if recipient is None
+                             else "the recipient changed", "previous_recipient": item.to_email})
+        return "needs_review"
+    ready = (recipients.status(prospect) == recipients.VALID and not prospect.needs_evidence_review
+             and personalized_from != "template_only")
+    if item.stage == "needs_review" and ready:
+        db.set_stage(conn, item.item_id, "pending", actor="system", detail={"reason": "redraft now personalized"})
+        return "pending"
+    return item.stage
 
 
 @app.post("/items/{item_id}/redraft")
@@ -972,9 +1151,10 @@ def redraft_item(item_id: str) -> dict[str, Any]:
     company when nothing is cached locally, rather than settling for the
     static template immediately (see personalize.draft_message's tier 3).
 
-    If the item was sitting in needs_review and the new draft clears BOTH
-    gates campaign creation checks (see ingest.create_campaign_from_prospects:
-    a real contact email AND a genuinely personalized draft), it's
+    If the item was sitting in needs_review and the new draft clears every
+    gate campaign creation checks (see ingest.create_campaign_from_prospects:
+    a verified contact email, research Research stands behind AND a genuinely
+    personalized draft), it's
     auto-promoted to pending -- same "earn your way into Pending" rule, just
     re-checked on demand instead of only once at creation time. Also
     refreshes to_email/contact_name from the current cached prospect: a
@@ -1007,7 +1187,6 @@ def redraft_item(item_id: str) -> dict[str, Any]:
         db.update_item_fields(
             conn, item_id, subject=draft.subject, body=draft.body,
             personalized_from=draft.personalized_from,
-            to_email=prospect.contact_email,
         )
         try:
             from .learning.db import record_draft_edit
@@ -1019,14 +1198,11 @@ def redraft_item(item_id: str) -> dict[str, Any]:
             )
         except Exception:
             pass  # learning write failure must never break the redraft response
-        ready = (prospect.has_contact and not prospect.needs_evidence_review
-                 and draft.personalized_from != "template_only")
-        if item.stage == "needs_review" and ready:
-            db.set_stage(conn, item_id, "pending", actor="system", detail={"reason": "redraft now personalized"})
+        stage = _place_after_redraft(conn, item, prospect, draft.personalized_from)
         return {
             "subject": draft.subject, "body": draft.body, "personalized_from": draft.personalized_from,
-            "to_email": prospect.contact_email,
-            "stage": "pending" if item.stage == "needs_review" and ready else item.stage,
+            "to_email": recipients.address(prospect),
+            "stage": stage,
         }
     finally:
         conn.close()
@@ -1079,6 +1255,7 @@ def redraft_generic_items(campaign_id: str) -> dict[str, Any]:
                 conn, item.item_id, subject=draft.subject, body=draft.body,
                 personalized_from=draft.personalized_from,
             )
+            _place_after_redraft(conn, item, prospect, draft.personalized_from)
             try:
                 from .learning.db import record_draft_edit
                 record_draft_edit(
@@ -1093,8 +1270,6 @@ def redraft_generic_items(campaign_id: str) -> dict[str, Any]:
                 still_generic += 1
             else:
                 upgraded += 1
-                if item.stage == "needs_review" and prospect.has_contact and not prospect.needs_evidence_review:
-                    db.set_stage(conn, item.item_id, "pending", actor="system", detail={"reason": "redraft now personalized"})
         return {"checked": len(items), "upgraded": upgraded, "still_generic": still_generic}
     finally:
         conn.close()
@@ -1106,19 +1281,37 @@ def approve_item(item_id: str) -> dict[str, str]:
     for a prospect that will never get real research data (e.g. Research
     Agent qualification isn't going to run for it) but a person has read the
     generic draft and is fine sending it anyway. Requires a person's
-    deliberate action; nothing does this automatically."""
+    deliberate action; nothing does this automatically.
+
+    The approval records which address was approved and what Hunter said about it: Send writes to an
+    address Hunter has not confirmed only with that record. A ``pending`` item whose unconfirmed address
+    has no such record (approved before it was kept) is approved the same way, in place."""
     conn = db.connect()
     try:
         item = db.get_item(conn, item_id)
         if not item:
             raise HTTPException(404, f"{item_id} not found")
-        if item.stage != "needs_review":
-            raise HTTPException(400, "only needs-review items can be approved")
         prospect = db.get_prospect(conn, item.research_domain)
-        if not item.to_email and not (prospect and prospect.has_contact):
+        if item.stage == "pending":
+            block = recipients.send_block(prospect, item, db.pending_moves_by_item(conn, [item_id]).get(item_id, []))
+            if block is None or block.code != "approval_required":
+                raise HTTPException(400, "only needs-review items can be approved")
+        elif item.stage != "needs_review":
+            raise HTTPException(400, "only needs-review items can be approved")
+        recipient = recipients.address(prospect)
+        if recipient is None:
             raise HTTPException(
-                400, "this item has no contact email yet; it can be approved once a contact is found")
-        db.set_stage(conn, item_id, "pending", actor="user", detail={"reason": "manually approved from needs review"})
+                400, "this item has no contact email that can be used; it can be approved once a contact is found")
+        if item.to_email and not recipients.same_address(item.to_email, recipient):
+            # What the person looked at is not who Send would write to: show the new one first.
+            db.update_item_fields(conn, item_id, to_email=recipient)
+            raise HTTPException(
+                409, f"the recipient changed to {recipient}; check the draft, then approve again")
+        db.update_item_fields(conn, item_id, to_email=recipient)
+        db.set_stage(conn, item_id, "pending", actor="user", detail={
+            "reason": "manually approved from needs review" if item.stage == "needs_review"
+                      else "approved the unconfirmed recipient",
+            "recipient": recipient, "verification": recipients.verification_of(prospect, recipient)})
         return {"status": "ok"}
     finally:
         conn.close()

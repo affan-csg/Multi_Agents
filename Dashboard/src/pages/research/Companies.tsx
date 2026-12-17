@@ -31,6 +31,7 @@ function metric(row: ScoredCompany, key: string): unknown {
 interface TableMeta {
   savedDomains: Set<string>;
   onToggleSave: (domain: string) => void;
+  onDelete: (row: ScoredCompany) => void;
 }
 
 const columns = [
@@ -43,7 +44,7 @@ const columns = [
         <div className="cell-company">
           <Avatar name={row.name || row.domain} size="sm" />
           <div>
-            <div className="cell-company-name">{row.name || row.domain}{row.existing_match && <span className="run-badge cell-company-badge" title={`Already exists${row.matched_from_run ? ` (from ${row.matched_from_run})` : ""} — not added again`}>Already exists</span>}</div>
+            <div className="cell-company-name">{row.name || row.domain}{row.needs_contact && <span className="run-badge cell-company-badge" title="No usable contact email, so it is not sent to Outreach. Use Find contacts to search again.">Needs contact</span>}{row.existing_match && <span className="run-badge cell-company-badge" title={`Already exists${row.matched_from_run ? ` (from ${row.matched_from_run})` : ""} — not added again`}>Already exists</span>}</div>
             <div className="cell-company-domain">{row.domain}</div>
           </div>
         </div>
@@ -136,22 +137,36 @@ const columns = [
     id: "saved",
     header: "",
     cell: (info) => {
-      const { savedDomains, onToggleSave } = info.table.options.meta as TableMeta;
+      const { savedDomains, onToggleSave, onDelete } = info.table.options.meta as TableMeta;
       const domain = info.row.original.domain;
       const isSaved = savedDomains.has(domain);
       return (
-        <button
-          type="button"
-          className={`save-btn${isSaved ? " save-btn--on" : ""}`}
-          aria-label={isSaved ? "Remove from saved" : "Save company"}
-          title={isSaved ? "Remove from saved" : "Save company"}
-          onClick={(e) => {
-            e.stopPropagation();
-            onToggleSave(domain);
-          }}
-        >
-          <Icon name="bookmark" size={16} />
-        </button>
+        <div className="row-actions">
+          <button
+            type="button"
+            className={`save-btn${isSaved ? " save-btn--on" : ""}`}
+            aria-label={isSaved ? "Remove from saved" : "Save company"}
+            title={isSaved ? "Remove from saved" : "Save company"}
+            onClick={(e) => {
+              e.stopPropagation();
+              onToggleSave(domain);
+            }}
+          >
+            <Icon name="bookmark" size={16} />
+          </button>
+          <button
+            type="button"
+            className="delete-btn"
+            aria-label={`Delete ${info.row.original.name || domain}`}
+            title="Delete company"
+            onClick={(e) => {
+              e.stopPropagation();
+              onDelete(info.row.original);
+            }}
+          >
+            <Icon name="trash" size={16} />
+          </button>
+        </div>
       );
     },
   }),
@@ -167,6 +182,7 @@ interface Props {
   onFilterChange: (f: CompanyFilter) => void;
   onSelect: (domain: string) => void;
   onToggleSave: (domain: string) => void;
+  onDelete: (row: ScoredCompany) => void;
   onNewRun: () => void;
 }
 
@@ -180,6 +196,7 @@ export function Companies({
   onFilterChange,
   onSelect,
   onToggleSave,
+  onDelete,
   onNewRun,
 }: Props) {
   const [sorting, setSorting] = useState<SortingState>([{ id: "score", desc: true }]);
@@ -197,7 +214,7 @@ export function Companies({
     onSortingChange: setSorting,
     getCoreRowModel: getCoreRowModel(),
     getSortedRowModel: getSortedRowModel(),
-    meta: { savedDomains, onToggleSave } satisfies TableMeta,
+    meta: { savedDomains, onToggleSave, onDelete } satisfies TableMeta,
   });
 
   const assessmentFiltersActive = JSON.stringify(assessmentFilters) !== JSON.stringify(EMPTY_ASSESSMENT_FILTERS);

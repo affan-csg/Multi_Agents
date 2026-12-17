@@ -116,15 +116,17 @@ def _handoff(monkeypatch, world, stats):
             pass
 
         def import_prospects(self, run_id, *, tiers, idempotency_key=None, domains=None):
+            # as Outreach does: a selected company with no address is reported, not imported
             world.outreach_calls.append(("import", run_id, list(domains or [])))
-            return {"imported": len(domains or []), "excluded_no_contact": []}
+            waiting = [{"domain": d} for d in (domains or []) if d not in world.contacts]
+            return {"imported": len(domains or []) - len(waiting), "excluded_no_contact": waiting}
 
         def create_campaign(self, *, name=None, research_run_id, tiers, campaign_id=None,
                             limit=None, domains=None):
             world.outreach_calls.append(("campaign", research_run_id, list(domains or [])))
-            awaiting = [{"domain": d} for d in (domains or []) if d not in world.contacts]
-            return {"campaign": {"campaign_id": "camp-1"}, "item_count": len(domains or []),
-                    "excluded_no_contact": [], **({"awaiting_contact": awaiting} if awaiting else {})}
+            return {"campaign": {"campaign_id": "camp-1"},
+                    "item_count": len([d for d in (domains or []) if d in world.contacts]),
+                    "excluded_no_contact": []}
 
         def close(self):
             pass
@@ -137,7 +139,7 @@ def _handoff(monkeypatch, world, stats):
 
 # --- N = 1, Tier B, Hunter finds nothing --------------------------------------------------
 
-def test_n1_selects_the_one_tier_b_company_and_it_stays_advanced_with_zero_contacts(monkeypatch, world):
+def test_n1_selects_the_one_tier_b_company_which_then_needs_a_contact(monkeypatch, world):
     _hunter(monkeypatch, world, [])
 
     stats = _stage(world)
@@ -155,23 +157,24 @@ def test_n1_selects_the_one_tier_b_company_and_it_stays_advanced_with_zero_conta
     assert world.contacts == {}
     outcome = stats.contacts["outcomes"][TIER_B]
     assert outcome["status"] == "none_found" and "no contacts" in outcome["reason"].lower()
-    # the decision for this company is still "advanced and ready"; the missing contact is a note
+    # it keeps its place in the selection, and goes no further until it has an address
+    assert stats.needs_contact == [TIER_B] and stats.as_dict()["needs_contact"] == [TIER_B]
     decision = handoff.decide(None, run_id=RUN, company=Company(domain=TIER_B, name="L"),
                               score_row=_scores()[0], qualification=world.qualifications[TIER_B],
                               contacts=[], selected=True)
-    assert decision.ready and decision.advanced
-    assert {a["code"] for a in decision.advisories} >= {"no_contact_email"}
+    assert not decision.ready and not decision.advanced
+    assert [r["code"] for r in decision.reasons] == ["no_contact_email"]
 
 
-def test_the_selected_company_is_handed_to_outreach_without_a_contact(monkeypatch, world):
+def test_a_selected_company_without_a_contact_gets_no_campaign(monkeypatch, world):
     _hunter(monkeypatch, world, [])
     stats = _stage(world)
 
     _handoff(monkeypatch, world, stats)
 
-    assert world.outreach_calls == [("import", RUN, [TIER_B]), ("campaign", RUN, [TIER_B])]
-    assert stats.outreach["awaiting_contact"] == [{"domain": TIER_B}]    # held for a contact, not dropped
-    assert stats.outreach["campaign_id"] == "camp-1"
+    assert world.outreach_calls == [("import", RUN, [TIER_B])]          # no campaign is asked for
+    assert stats.outreach["excluded_no_contact"] == [{"domain": TIER_B}]  # reported, not dropped
+    assert stats.outreach["campaign_id"] is None
 
 
 def test_n1_with_contacts_found_advances_and_carries_them(monkeypatch, world):
@@ -186,7 +189,7 @@ def test_n1_with_contacts_found_advances_and_carries_them(monkeypatch, world):
     assert stats.contacts["outcomes"][TIER_B]["status"] == "found"
     assert stats.contacts["contacts_saved"] == 1
     assert world.outreach_calls == [("import", RUN, [TIER_B]), ("campaign", RUN, [TIER_B])]
-    assert "awaiting_contact" not in stats.outreach
+    assert stats.needs_contact == []
 
 
 # --- a failed lookup reverses nothing ----------------------------------------------------
@@ -214,10 +217,11 @@ def test_a_failed_hunter_lookup_does_not_reverse_selection_or_qualification(monk
     assert outcome["status"] == "failed" and outcome["reason"]
     assert stats.contacts["errors"] == 1
 
-    # and the company still goes on to the hand-off, as a company awaiting a contact
+    # the company is reported as needing a contact; no campaign is created for it
+    assert stats.needs_contact == [TIER_B]
     _handoff(monkeypatch, world, stats)
-    assert world.outreach_calls[0] == ("import", RUN, [TIER_B])
-    assert stats.outreach["awaiting_contact"] == [{"domain": TIER_B}]
+    assert world.outreach_calls == [("import", RUN, [TIER_B])]
+    assert stats.outreach["excluded_no_contact"] == [{"domain": TIER_B}]
 
 
 def test_a_failed_lookup_is_retried_never_replayed_as_success(monkeypatch, world):
@@ -253,4 +257,4 @@ def test_no_contact_means_no_recipient_is_ever_invented(monkeypatch, world):
     released = handoff.release(None, run_id=RUN, company=Company(domain=TIER_B, name="L"),
                                score_row=_scores()[0], qualification=world.qualifications[TIER_B],
                                contacts=[], selected=True)
-    assert released.decision.ready and released.contacts == []
+    assert not released.decision.ready and released.contacts == []

@@ -47,7 +47,7 @@ describe("HandoffStatus", () => {
     expect(html).not.toContain("Held for review");
     expect(html).toContain("Review notes");
     expect(html).toContain("Evidence too weak");
-    expect(html).toContain("No contact email");
+    expect(html).toContain("Needs contact");
   });
 
   it("says a weak-research company's drafts wait for approval", () => {

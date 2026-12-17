@@ -310,6 +310,17 @@ def get_run_checkpoint(conn: SupabaseConn, run_id: str, checkpoint_key: str) -> 
     return None
 
 
+def list_run_checkpoints(conn: SupabaseConn, run_id: str, checkpoint_key: str) -> list[dict[str, Any]]:
+    """Every checkpoint with this key written under the run's jobs and run records, oldest first. Read-only.
+    Unlike ``get_run_checkpoint`` (the newest one), this is for records that accumulate: each one stays."""
+    rows = conn.select(TABLE, run_id=f"eq.{run_id}", kind=_RUN_KINDS, order="created_at.desc", limit=100)
+    ids = [r["job_id"] for r in rows if r.get("job_id")]
+    if not ids:
+        return []
+    found = conn.select(CHECKPOINT_TABLE, job_id=f"in.({','.join(ids)})", checkpoint_key=f"eq.{checkpoint_key}")
+    return sorted(found, key=lambda c: str(c.get("updated_at") or ""))
+
+
 def record_run_checkpoint(
     conn: SupabaseConn, run_id: str, checkpoint_key: str, payload: dict[str, Any], *, status: str = "done",
 ) -> dict[str, Any]:

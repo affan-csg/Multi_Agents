@@ -24,7 +24,8 @@ def _cache(conn, domain, tier="A", *, stamped, contact=True, run="run-old", scor
     db.upsert_prospect(conn, ImportedProspect(
         research_domain=domain, research_run_id=run, tier=tier, score=score,
         contact_email=f"pat@{domain}" if contact else None, pain_summary="hiring urgently",
-        raw_prospect=dict(STAMPED) if stamped else {}))
+        raw_prospect={**(STAMPED if stamped else {}),
+                      **({"contacts": [{"email": f"pat@{domain}", "verification": "valid"}]} if contact else {})}))
 
 
 @pytest.fixture(autouse=True)

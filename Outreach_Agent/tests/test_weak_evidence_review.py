@@ -27,7 +27,8 @@ def _seed(conn, domain, tier="A", *, contact=True, weak=False, qualified=True, s
         research_domain=domain, research_run_id="run-78", tier=tier, score=score,
         contact_email=f"pat@{domain}" if contact else None,
         pain_summary="hiring urgently" if qualified else None,
-        raw_prospect=_handoff(weak) if handoff else {}))
+        raw_prospect={**(_handoff(weak) if handoff else {}),
+                      **({"contacts": [{"email": f"pat@{domain}", "verification": "valid"}]} if contact else {})}))
 
 
 @pytest.fixture(autouse=True)
@@ -79,17 +80,20 @@ def test_weak_evidence_never_becomes_pending_however_good_the_draft(conn, drafts
 
 
 @pytest.mark.parametrize("tier", ["A", "B"])
-def test_a_tier_ab_company_without_a_contact_is_kept_and_not_sendable(conn, drafts, tier):
+def test_a_tier_ab_company_without_a_contact_is_kept_but_gets_no_item(conn, drafts, tier):
     _seed(conn, "nocontact.example", tier, contact=False)
-    _, _, items = _stages(conn)
-    assert items["nocontact.example"].stage == "needs_review"
-    assert items["nocontact.example"].to_email is None
+    _seed(conn, "other.example", tier)
+    _, excluded, items = _stages(conn)
+    assert set(items) == {"other.example"}
+    assert [e["domain"] for e in excluded] == ["nocontact.example"]
+    assert db.get_prospect(conn, "nocontact.example").tier == tier   # research stays cached
 
 
-def test_weak_evidence_and_no_contact_is_still_prepared(conn, drafts):
+def test_weak_evidence_and_no_contact_is_not_prepared(conn, drafts):
     _seed(conn, "both.example", "A", contact=False, weak=True, qualified=False)
-    _, _, items = _stages(conn)
-    assert items["both.example"].stage == "needs_review" and items["both.example"].to_email is None
+    with pytest.raises(ValueError, match="no contactable cached prospects"):
+        _stages(conn)
+    assert db.list_items(conn) == []
 
 
 def test_missing_qualification_alone_keeps_the_existing_rule(conn, drafts):
@@ -179,9 +183,13 @@ def test_bulk_redraft_promotes_a_strong_item_but_not_a_weak_one(api_conn):
 # --- a person decides; nothing sends on its own ---------------------------------------
 
 def test_contactless_items_cannot_be_approved_or_sent(api_conn, monkeypatch):
+    """An item without an address can only be one created before the rule; it stays unsendable."""
     _seed(api_conn, "nocontact.example", "A", contact=False)
-    campaign, _, items = _stages(api_conn)
-    item = items["nocontact.example"]
+    campaign = Campaign(campaign_id="legacy", research_run_id="run-78", name="n")
+    db.create_campaign(api_conn, campaign)
+    item = OutreachItem(item_id="i-legacy", campaign_id="legacy", research_domain="nocontact.example",
+                        stage="needs_review", subject="Hi", body="body", personalized_from="pain_summary")
+    db.create_item(api_conn, item)
     sent = []
     monkeypatch.setattr(pipeline, "send_via_channel", lambda *a, **k: sent.append(a))
 
@@ -222,4 +230,4 @@ def test_nothing_sends_automatically_after_preparation(conn, drafts, monkeypatch
     _, _, items = _stages(conn)
     assert sent == []
     assert {d: i.stage for d, i in items.items()} == {
-        "strong.example": "pending", "weak.example": "needs_review", "nocontact.example": "needs_review"}
+        "strong.example": "pending", "weak.example": "needs_review"}

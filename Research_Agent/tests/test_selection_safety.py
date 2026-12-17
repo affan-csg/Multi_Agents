@@ -360,6 +360,7 @@ def _detail_db(monkeypatch, *, contact=True):
     row = {"domain": "a1.com", "run_id": "run-78", "tier": "A", "score": 91.0, "metrics": {}, "dimensions": {}, "explanation": []}
     d = t.db
     monkeypatch.setattr(d, "connect", lambda *a, **k: type("C", (), {"close": lambda self: None})())
+    monkeypatch.setattr(jobs, "list_run_checkpoints", lambda c, run_id, key: [])     # nobody was added
     monkeypatch.setattr(d, "get_company", lambda c, dom: t.Company(domain="a1.com", name="A1"))
     monkeypatch.setattr(d, "get_scores", lambda c, run_id: [dict(row)])
     monkeypatch.setattr(d, "get_validated_postings", lambda *a, **k: [])

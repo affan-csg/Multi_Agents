@@ -63,21 +63,40 @@ def _codes(rows):
 # --- the decision ---------------------------------------------------------------
 
 @pytest.mark.parametrize("tier", ["A", "B"])
-def test_tier_ab_advances_with_no_contact_email_no_qualification_and_weak_evidence(tier):
-    """The reported case: no contact email, not qualified in the run, evidence too weak."""
+def test_tier_ab_without_a_contact_email_never_advances(tier):
+    """No usable address: selection, tier and qualification do not move it on."""
     got = _decide(tier)
 
-    assert got.ready is True
-    assert got.reasons == []
-    assert {"no_contact_email", "not_qualified_in_run", "research_evidence_weak"} <= _codes(got.advisories)
-    assert got.payload()["ready"] is True and got.payload()["reasons"] == []
+    assert got.ready is False and got.advanced is False
+    assert _codes(got.reasons) == {"no_contact_email"} and got.selection == "recorded"
+    # the other findings stay visible; they are not what holds it
+    assert {"not_qualified_in_run", "research_evidence_weak"} <= _codes(got.advisories)
+    assert "no_contact_email" not in _codes(got.advisories)
 
 
 @pytest.mark.parametrize("tier", ["A", "B"])
-def test_tier_ab_advances_without_a_contact_email(tier):
+def test_a_missing_contact_is_the_one_thing_that_holds_a_selected_company(tier):
     got = _decide(tier, company=_strong_company(), qualification=QUALIFICATION, contacts=[])
-    assert got.ready and got.reasons == []
-    assert _codes(got.advisories) == {"no_contact_email"}
+    assert not got.ready and _codes(got.reasons) == {"no_contact_email"} and got.advisories == []
+    # found later: the same selection lets it through
+    assert _decide(tier, company=_strong_company(), qualification=QUALIFICATION, contacts=CONTACTS).advanced
+
+
+@pytest.mark.parametrize("contact", [
+    {}, {"email": ""}, {"email": None}, {"email": "not-an-address"},
+    {"email": "dead@acme.example", "verification": "invalid"},
+    {"email": "temp@acme.example", "verification": "disposable"},
+])
+def test_an_unusable_address_is_the_same_as_none(contact):
+    got = _decide("A", company=_strong_company(), qualification=QUALIFICATION, contacts=[contact])
+    assert not got.ready and _codes(got.reasons) == {"no_contact_email"}
+
+
+@pytest.mark.parametrize("verification", ["valid", "accept_all", "unknown", None])
+def test_an_unverified_address_still_advances_so_a_person_can_approve_it(verification):
+    got = _decide("A", company=_strong_company(), qualification=QUALIFICATION,
+                  contacts=[{"email": "p@acme.example", "verification": verification}])
+    assert got.ready
 
 
 @pytest.mark.parametrize("tier", ["A", "B"])
@@ -109,7 +128,7 @@ def test_tier_ab_advances_despite_conflicting_job_data_and_menu_text(tier):
 
 @pytest.mark.parametrize("tier", ["A", "B"])
 def test_tier_ab_advances_even_when_the_research_was_flagged_incomplete(tier):
-    got = _decide(tier, metrics={"research_incomplete": True})
+    got = _decide(tier, metrics={"research_incomplete": True}, contacts=CONTACTS)
     assert got.ready and got.reasons == []
 
 
@@ -180,7 +199,7 @@ def test_strong_research_with_a_contact_needs_no_review(tier):
 def test_a_missing_contact_or_qualification_alone_is_not_weak_research(tier):
     no_contact = _decide(tier, company=_strong_company(), qualification=QUALIFICATION, contacts=[])
     unqualified = _decide(tier, company=_strong_company(), qualification=None, contacts=CONTACTS)
-    assert no_contact.ready and unqualified.ready
+    assert not no_contact.ready and unqualified.ready
     assert no_contact.review_required is False and unqualified.review_required is False
 
 
@@ -213,7 +232,7 @@ def test_advancing_does_not_touch_the_stored_research_or_the_tier():
     got = handoff.decide(None, run_id="run-78", company=company, score_row=score,
                          qualification=None, contacts=[], selected=True)
 
-    assert got.ready
+    assert not got.ready   # no address: held, and nothing about the research is rewritten
     assert json.dumps(company.model_dump(mode="json"), sort_keys=True, default=str) == before
     assert json.dumps(score, sort_keys=True) == score_before
     # the weak fact is still reported as weak, never relabelled as verified
@@ -575,6 +594,11 @@ class _Store:
 
         class Conn:
             def select(self, table, **params):
+                if table == jobs.CHECKPOINT_TABLE:        # the refill records (jobs.list_run_checkpoints)
+                    ids = set(params["job_id"][4:-1].split(","))
+                    key = params["checkpoint_key"].split(".", 1)[1]
+                    return [dict(c, job_id=j, checkpoint_key=k) for (j, k), c in store.checkpoints.items()
+                            if j in ids and k == key]
                 assert table == jobs.TABLE
                 return [j for j in reversed(store.jobs) if j["run_id"] == params["run_id"].split(".", 1)[1]]
 
@@ -717,12 +741,14 @@ def test_the_api_route_reports_the_recorded_selection(monkeypatch):
             pass
 
     monkeypatch.setattr(csg_db, "connect", lambda *a, **k: Conn())
+    monkeypatch.setattr(handoff, "refilled_domains", lambda conn, run_id, **kw: [])      # nobody was added
     monkeypatch.setattr(handoff, "recorded_checkpoint", lambda conn, run_id, **kw: (
         {"status": "done", "payload": {"top_n": 5, "domains": TOP5, "beyond_cap": ["b4.com"]}}
         if run_id == "run-78" else None))
 
     got = api.run_advancement("run-78")
-    assert got == {"run_id": "run-78", "recorded": True, "top_n": 5, "domains": TOP5, "beyond_cap": ["b4.com"]}
+    assert got == {"run_id": "run-78", "recorded": True, "top_n": 5, "domains": TOP5, "beyond_cap": ["b4.com"],
+                   "recorded_domains": TOP5, "refilled": []}
     none = api.run_advancement("run-other")
     assert none["recorded"] is False and none["domains"] == []
 

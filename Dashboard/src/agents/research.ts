@@ -124,6 +124,8 @@ export interface RunResult {
   advanced_with_notes?: Record<string, HandoffReason[]>;
   /** The run's Top-N selection, in rank order: the only companies qualified, looked up and handed to Outreach. */
   advanced_domains?: string[] | null;
+  /** Selected companies with no usable contact email: saved, not handed over. */
+  needs_contact?: string[];
   /** Tier A/B companies ranked below the cap: kept in the results, not advanced. */
   not_advanced_beyond_cap?: string[];
   /** Scores saved without a recorded input snapshot. */
@@ -230,6 +232,9 @@ export interface ScoredCompany {
    *  here but was not re-created, re-scored, or handed to Outreach. */
   existing_match?: boolean;
   matched_from_run?: string | null;
+  /** The run selected this company but it has no usable contact email, so it is
+   *  not handed to Outreach. */
+  needs_contact?: boolean;
   name: string | null;
   employee_count: ProvenanceValue<number> | null;
   revenue: ProvenanceValue<string> | null;
@@ -762,6 +767,56 @@ export interface Contact {
   industry: string | null;
 }
 
+export interface RefillCandidate {
+  domain: string;
+  name: string | null;
+  rank: number;
+  score: number | null;
+  tier: string | null;
+  /** `has_email`: a usable address is already stored. `needs_search`: Hunter would be searched. */
+  contact: "has_email" | "needs_search";
+  max_searches: number;
+  note: string;
+}
+
+export interface RefillSkipped {
+  domain: string;
+  name: string | null;
+  rank: number;
+  reason: string;
+}
+
+export interface HunterBudget {
+  monthly_limit: number;
+  used_this_month: number | null;
+  remaining: number | null;
+}
+
+export interface RefillPlan {
+  eligible: boolean;
+  /** Why there is nothing to propose (not eligible, or nothing empty). */
+  reason: string | null;
+  run_id?: string;
+  top_n?: number;
+  open_slots: number;
+  needs_contact: string[];
+  added: string[];
+  pending: string[];
+  candidates: RefillCandidate[];
+  skipped: RefillSkipped[];
+  searches_per_company?: number;
+  max_searches?: number;
+  hunter: HunterBudget | null;
+}
+
+export interface RefillResult {
+  run_id: string;
+  added: string[];
+  max_searches: number;
+  search_domains: string[];
+  job_id: string | null;
+}
+
 export interface Analytics {
   run_id: string;
   total: number;
@@ -906,6 +961,14 @@ export const researchApi = {
 
   deleteRun: (runId: string) => req<{ status: string }>(`/runs/${runId}`, { method: "DELETE" }),
 
+  /** Permanently removes a company from research (every run). `also_claimed_by`
+   *  names other stored companies that list this domain as their own address. */
+  deleteCompany: (domain: string) =>
+    req<{ status: string; domain: string; also_claimed_by: string[] }>(
+      `/companies/${encodeURIComponent(domain)}`,
+      { method: "DELETE" },
+    ),
+
   resumeRun: (runId: string) =>
     req<{ job_id: string; run_id: string; stalled_count: number }>(`/runs/${runId}/resume`, { method: "POST" }),
 
@@ -950,10 +1013,21 @@ export const researchApi = {
       { method: "POST" },
     ),
 
-  startContacts: (runId: string, tiers: string[], force = false) =>
+  /** What a manual Top N refill would add (read-only: nothing is searched or recorded). */
+  refillPlan: (runId: string) => req<RefillPlan>(`/runs/${encodeURIComponent(runId)}/advancement/refill`),
+
+  /** Adds the chosen replacements to the run's Top N and starts the contact search for those that need one.
+   *  The server refuses unless `approvedSearches` covers the most Hunter searches they could spend. */
+  applyRefill: (runId: string, domains: string[], approvedSearches: number) =>
+    req<RefillResult>(`/runs/${encodeURIComponent(runId)}/advancement/refill`, {
+      method: "POST",
+      body: JSON.stringify({ domains, approved_searches: approvedSearches }),
+    }),
+
+  startContacts: (runId: string, tiers: string[], force = false, domains?: string[]) =>
     req<{ job_id: string | null; message?: string; companies?: number }>(`/runs/${runId}/contacts`, {
       method: "POST",
-      body: JSON.stringify({ tiers, force }),
+      body: JSON.stringify({ tiers, force, domains: domains ?? null }),
     }),
 
   analytics: (runId: string | "all") => req<Analytics>(`/runs/${runId}/analytics`),

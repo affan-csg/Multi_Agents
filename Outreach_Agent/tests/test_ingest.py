@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import pytest
 
-from outreach import db, ingest
+from outreach import db, ingest, recipients
 from outreach.config import load_config
 from outreach.models import ImportedProspect
 from outreach.personalize import DraftedMessage
@@ -23,7 +23,10 @@ def _seed(conn, domain: str, tier: str, score: float, has_contact: bool = True, 
         research_domain=domain, research_run_id="run1", tier=tier, score=score,
         contact_email=f"contact@{domain}" if has_contact else None,
         pain_summary="hiring urgently for ML roles" if qualified else None,
-        raw_prospect={"handoff": {"ready": True, "advanced": True}} if advanced else {},
+        raw_prospect={
+            **({"handoff": {"ready": True, "advanced": True}} if advanced else {}),
+            **({"contacts": [{"email": f"contact@{domain}", "verification": "valid"}]} if has_contact else {}),
+        },
     ))
 
 
@@ -54,7 +57,9 @@ def test_assessment_data_does_not_change_campaign_selection(conn):
     for domain, score in [("high.com", 95), ("mid.com", 75), ("low.com", 60)]:
         db.upsert_prospect(conn, ImportedProspect(
             research_domain=domain, research_run_id="run1", tier="A", score=score,
-            contact_email=f"contact@{domain}", raw_prospect={"research_assessment": assessment, "handoff": {"ready": True, "advanced": True}},
+            contact_email=f"contact@{domain}", raw_prospect={
+                "research_assessment": assessment, "handoff": {"ready": True, "advanced": True},
+                "contacts": [{"email": f"contact@{domain}", "verification": "valid"}]},
         ))
 
     campaign, _ = ingest.create_campaign_from_prospects(conn, cfg, limit=2, tiers=["A"])
@@ -65,12 +70,8 @@ def test_assessment_data_does_not_change_campaign_selection(conn):
 
 
 def test_limit_never_padded_with_contact_less_prospects(conn):
-    """With N=3 and 5 qualified A/B companies where only 2 have a contact,
-    the campaign sends-selects exactly those 2 contactable ones -- never pads
-    the remaining slot with a contact-less prospect just because `limit`
-    allows more. `limit` is a ceiling on the contactable pool, not a target
-    to fill regardless of contactability. The 3 contact-less selected
-    prospects are still prepared, as needs_review items with no address."""
+    """`limit` is a ceiling on the contactable pool, never a target: with N=3 and
+    only 2 of 5 companies reachable, the campaign holds exactly those 2."""
     cfg = load_config()
     _seed(conn, "top-no-contact.com", "A", 99, has_contact=False, advanced=True)
     _seed(conn, "second-no-contact.com", "A", 90, has_contact=False, advanced=True)
@@ -81,20 +82,15 @@ def test_limit_never_padded_with_contact_less_prospects(conn):
     campaign, excluded = ingest.create_campaign_from_prospects(conn, cfg, limit=3, tiers=["A", "B"])
     items = {i.research_domain: i for i in db.list_items(conn, campaign_id=campaign.campaign_id)}
 
-    assert set(items) == {
-        "third-has-contact.com", "fourth-has-contact.com",
-        "top-no-contact.com", "second-no-contact.com", "fifth-no-contact.com",
-    }
-    for domain in ("top-no-contact.com", "second-no-contact.com", "fifth-no-contact.com"):
-        assert items[domain].stage == "needs_review" and items[domain].to_email is None
-    assert all(items[d].to_email for d in ("third-has-contact.com", "fourth-has-contact.com"))
-    assert excluded == []  # nothing selected is left out for lacking a contact
+    assert set(items) == {"third-has-contact.com", "fourth-has-contact.com"}
+    assert all(i.to_email for i in items.values())
+    assert [e["domain"] for e in excluded] == [
+        "top-no-contact.com", "second-no-contact.com", "fifth-no-contact.com"]
 
 
 def test_limit_fills_all_slots_from_contactable_when_enough_exist(conn):
-    """When there are already >= N contactable prospects, a contact-less
-    prospect never takes one of the N send slots, even if it outscores them --
-    it is prepared alongside, held in needs_review with no address."""
+    """A contact-less prospect takes no slot and gets no item, even if it
+    outscores everyone."""
     cfg = load_config()
     _seed(conn, "no-contact-highest.com", "A", 99, has_contact=False, advanced=True)
     _seed(conn, "contact-a.com", "A", 80, has_contact=True)
@@ -105,11 +101,8 @@ def test_limit_fills_all_slots_from_contactable_when_enough_exist(conn):
     campaign, excluded = ingest.create_campaign_from_prospects(conn, cfg, limit=3, tiers=["A", "B"])
     items = {i.research_domain: i for i in db.list_items(conn, campaign_id=campaign.campaign_id)}
 
-    assert set(items) == {"contact-a.com", "contact-b.com", "contact-c.com", "no-contact-highest.com"}
-    assert "contact-d.com" not in items
-    assert items["no-contact-highest.com"].stage == "needs_review"
-    assert items["no-contact-highest.com"].to_email is None
-    assert excluded == []
+    assert set(items) == {"contact-a.com", "contact-b.com", "contact-c.com"}
+    assert [e["domain"] for e in excluded] == ["no-contact-highest.com"]
 
 
 def test_no_cached_prospects_for_run_raises_instead_of_creating_empty_campaign(conn):
@@ -148,10 +141,9 @@ def test_tier_filter_excludes_unwanted_tiers(conn):
     assert excluded == []
 
 
-def test_an_advanced_prospect_without_a_contact_email_is_prepared_not_excluded(conn):
-    """A prospect Research selected (Top N) with no contact email still enters the
-    campaign: an item in needs_review, no address, so it can be sent only once a
-    contact exists. Being selected, not its tier, decides that it advances."""
+def test_an_advanced_prospect_without_a_contact_email_gets_no_item(conn):
+    """A prospect Research selected (Top N) but has nobody to write to is kept in the
+    cache and reported; it gets no campaign item, whatever its tier or score."""
     cfg = load_config()
     _seed(conn, "nocontact.com", "A", 99, has_contact=False, advanced=True)
     _seed(conn, "hascontact.com", "A", 50, has_contact=True, advanced=True)
@@ -160,11 +152,10 @@ def test_an_advanced_prospect_without_a_contact_email_is_prepared_not_excluded(c
         conn, cfg, limit=10, tiers=["A"], research_run_id="run1")
     items = {i.research_domain: i for i in db.list_items(conn, campaign_id=campaign.campaign_id)}
 
-    assert set(items) == {"nocontact.com", "hascontact.com"}
-    assert items["nocontact.com"].stage == "needs_review"
-    assert items["nocontact.com"].to_email is None
+    assert set(items) == {"hascontact.com"}
     assert campaign.research_run_id == "run1"
-    assert excluded == []
+    assert [e["domain"] for e in excluded] == ["nocontact.com"]
+    assert db.get_prospect(conn, "nocontact.com") is not None   # nothing is deleted
 
 
 def test_a_tier_ab_prospect_without_a_contact_that_was_not_selected_is_excluded(conn):
@@ -228,15 +219,9 @@ def test_preparing_a_campaign_sends_nothing_and_a_contactless_item_cannot_be_sen
     cfg = load_config()
     _seed(conn, "nocontact.com", "A", 99, has_contact=False, qualified=True, advanced=True)
 
-    campaign, _ = ingest.create_campaign_from_prospects(conn, cfg, limit=10, tiers=["A"])
-    [item] = db.list_items(conn, campaign_id=campaign.campaign_id)
-    assert sent == []
-    # Even a personalized draft waits: there is no address to send it to.
-    assert item.stage == "needs_review" and item.personalized_from == "pain_summary"
-
-    stats = pipeline.send_campaign(conn, cfg, campaign.campaign_id)
-    assert sent == [] and stats.total == 0
-    assert db.get_item(conn, item.item_id).stage == "needs_review"
+    with pytest.raises(ValueError, match="no contactable cached prospects"):
+        ingest.create_campaign_from_prospects(conn, cfg, limit=10, tiers=["A"])
+    assert sent == [] and db.list_items(conn) == [] and db.list_campaigns(conn) == []
 
 
 def test_prospect_with_contact_but_no_qualification_needs_review(conn):
@@ -295,7 +280,7 @@ def test_best_contact_prefers_verified_over_higher_raw_confidence():
         {"email": "unverified@acme.com", "seniority": "senior", "confidence": 99, "verification": None},
         {"email": "verified@acme.com", "seniority": "senior", "confidence": 60, "verification": "valid"},
     ]
-    assert ingest._best_contact(contacts)["email"] == "verified@acme.com"
+    assert recipients.best_contact(contacts)["email"] == "verified@acme.com"
 
 
 def test_best_contact_prefers_executive_over_senior_at_equal_verification():
@@ -303,7 +288,7 @@ def test_best_contact_prefers_executive_over_senior_at_equal_verification():
         {"email": "senior@acme.com", "seniority": "senior", "confidence": 95, "verification": "valid"},
         {"email": "exec@acme.com", "seniority": "executive", "confidence": 70, "verification": "valid"},
     ]
-    assert ingest._best_contact(contacts)["email"] == "exec@acme.com"
+    assert recipients.best_contact(contacts)["email"] == "exec@acme.com"
 
 
 def test_best_contact_falls_back_to_confidence_when_tied():
@@ -311,11 +296,11 @@ def test_best_contact_falls_back_to_confidence_when_tied():
         {"email": "low@acme.com", "seniority": "executive", "confidence": 40, "verification": "valid"},
         {"email": "high@acme.com", "seniority": "executive", "confidence": 90, "verification": "valid"},
     ]
-    assert ingest._best_contact(contacts)["email"] == "high@acme.com"
+    assert recipients.best_contact(contacts)["email"] == "high@acme.com"
 
 
 def test_best_contact_empty_list_returns_empty_dict():
-    assert ingest._best_contact([]) == {}
+    assert recipients.best_contact([]) == {}
 
 
 def test_to_imported_prospect_uses_best_contact_not_first():
