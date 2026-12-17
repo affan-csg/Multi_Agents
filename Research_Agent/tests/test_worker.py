@@ -103,6 +103,7 @@ def test_completed_empty_contact_search_is_not_repeated(monkeypatch):
         return []
 
     monkeypatch.setattr(db, "has_contacts", lambda _conn, _domain: False)
+    monkeypatch.setattr(db, "has_acceptable_contact", lambda _conn, _domain: False)
     monkeypatch.setattr(contacts, "find_contacts", find_contacts)
     monkeypatch.setattr(db, "save_contacts", lambda *_args, **_kwargs: 0)
     monkeypatch.setattr(contacts, "refresh_company_assessment_safely", lambda *_args, **_kwargs: None)
@@ -130,6 +131,7 @@ def test_replayed_hunter_quota_checkpoint_stops_remaining_domains(monkeypatch):
         return []
 
     monkeypatch.setattr(db, "has_contacts", lambda _conn, _domain: False)
+    monkeypatch.setattr(db, "has_acceptable_contact", lambda _conn, _domain: False)
     monkeypatch.setattr(contacts, "find_contacts", find_contacts)
     monkeypatch.setattr(contacts, "refresh_company_assessment_safely", lambda *_args, **_kwargs: None)
     checkpoints = {

@@ -1771,6 +1771,7 @@ async def _auto_qualify_and_contact(
                 lambda key, status, payload: checkpoint_save(f"auto:{key}", status, payload)
             ) if checkpoint_save else None,
             ensure_owned=ensure_owned,
+            quota=contacts_mod.account_quota(),
         )
     except contacts_mod.ContactDiscoveryError as exc:
         stats.contacts = {"error": str(exc)}

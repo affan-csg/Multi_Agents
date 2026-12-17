@@ -99,18 +99,18 @@ def test_find_contacts_falls_back_to_unfiltered_when_hr_search_is_empty(monkeypa
 
     async def fake_search(domain, api_key, limit, department, seniority):
         calls.append((department, seniority))
-        if department == contacts.DEPARTMENT:
+        if department == contacts.DEPARTMENT and seniority == contacts.SENIORITY:
             return []
-        return [{"email": "ceo@peregrine.io", "seniority": "executive"}]
+        return [{"email": "ceo@peregrine.io", "seniority": "executive", "position": "Head of Talent Acquisition"}]
 
     monkeypatch.setattr(contacts, "_search", fake_search)
 
     out = asyncio.run(contacts.find_contacts("peregrine.io"))
 
-    assert out == [{"email": "ceo@peregrine.io", "seniority": "executive"}]
+    assert out == [{"email": "ceo@peregrine.io", "seniority": "executive", "position": "Head of Talent Acquisition"}]
     assert calls == [
         (contacts.DEPARTMENT, contacts.SENIORITY),
-        (None, contacts.SENIORITY),
+        (contacts.DEPARTMENT, None),
     ]
 
 
@@ -123,13 +123,13 @@ def test_find_contacts_does_not_fall_back_when_hr_search_has_hits(monkeypatch):
 
     async def fake_search(domain, api_key, limit, department, seniority):
         calls.append((department, seniority))
-        return [{"email": "hr@acme.com", "seniority": "senior"}]
+        return [{"email": "hr@acme.com", "seniority": "senior", "position": "Senior Recruiter"}]
 
     monkeypatch.setattr(contacts, "_search", fake_search)
 
     out = asyncio.run(contacts.find_contacts("acme.com"))
 
-    assert out == [{"email": "hr@acme.com", "seniority": "senior"}]
+    assert out == [{"email": "hr@acme.com", "seniority": "senior", "position": "Senior Recruiter"}]
     assert calls == [(contacts.DEPARTMENT, contacts.SENIORITY)]
 
 

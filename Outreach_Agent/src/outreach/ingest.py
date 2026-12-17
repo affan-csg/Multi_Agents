@@ -134,8 +134,14 @@ def _refresh_prospect(conn: SupabaseConn, detail: dict[str, Any], run_id: str) -
     domain = detail["company"]["domain"]
     previous = db.get_prospect(conn, domain)
     unsent = db.unsent_items_for_domain(conn, domain)
-    keep = next((i.to_email for i in unsent if i.to_email), None)
+    # A person's choice of recipient (``recipient_change``) outranks both the ranking and the address an item
+    # was drafted to: a refresh from Research never swaps the person back.
+    override = (previous.raw_prospect or {}).get("recipient_override") if previous else None
+    override = override if isinstance(override, dict) and override.get("email") else None
+    keep = (override or {}).get("email") or next((i.to_email for i in unsent if i.to_email), None)
     p = _to_imported_prospect(detail, run_id, keep=keep)
+    if override and recipients.same_address(p.contact_email, override["email"]):
+        p.raw_prospect = {**(p.raw_prospect or {}), "recipient_override": override}
     db.upsert_prospect(conn, p)
     for item in unsent:
         _follow_recipient(conn, item, previous, p)
@@ -274,6 +280,7 @@ def create_campaign_from_prospects(
         # of draft_message failed, see personalize.py), research Research does not
         # stand behind, or an address Hunter has not confirmed.
         stage = ("pending" if recipients.status(p) == recipients.VALID and not p.needs_evidence_review
+                 and not recipients.recipient_unsuitable(p)
                  and draft.personalized_from != "template_only" else "needs_review")
         item = OutreachItem(
             item_id=str(uuid.uuid4()),

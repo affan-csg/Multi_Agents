@@ -131,6 +131,14 @@ export interface OutreachItem {
   /** A pending item Send would hold back and return to review. */
   send_blocked?: boolean;
   hold_reasons?: HoldReason[];
+  /** Who the draft is addressed to, and whether their role fits a recruiting partnership. */
+  recipient_name?: string | null;
+  recipient_position?: string | null;
+  /** false = a known role with no part in recruiting (benefits, payroll ...); null = nobody / role unknown. */
+  recipient_suitable?: boolean | null;
+  recipient_why?: string | null;
+  /** A person chose this recipient with Change recipient; a refresh from Research never undoes it. */
+  recipient_chosen_by_person?: boolean;
   provider_message_id: string | null;
   error: string | null;
   scheduled_at: string | null;
@@ -138,6 +146,58 @@ export interface OutreachItem {
   sent_at: string | null;
   stage_updated_at: string | null;
 }
+
+/** One stored contact of a company, as offered by Change recipient (best fit first). */
+export interface ItemContact {
+  name: string | null;
+  first_name: string | null;
+  position: string | null;
+  email: string;
+  /** Hunter's own word for the address: valid, accept_all, unknown, invalid, disposable ... (null = none). */
+  verification: string | null;
+  linkedin_url: string | null;
+  seniority: string | null;
+  department: string | null;
+  confidence: number | null;
+  /** Where the contact came from (hunter, hunter_email_finder ...). */
+  source: string;
+  found_at: string | null;
+  /** The address can be written to at all (not invalid or disposable). */
+  usable: boolean;
+  /** Hunter confirmed the address, so it needs no person's approval to be sent. */
+  send_ready: boolean;
+  relevance: number;
+  category: string;
+  /** The role fits a recruiting partnership. */
+  suitable: boolean;
+  /** Why the person ranks where they do, and what is known about the address. */
+  why: string;
+  recommended: boolean;
+  current: boolean;
+}
+
+export interface ItemContacts {
+  item_id: string;
+  domain: string;
+  stage: Stage;
+  research_run_id: string | null;
+  current_email: string | null;
+  recommended_email: string | null;
+  can_change: boolean;
+  chosen_by_person: boolean;
+  /** At least one usable contact is suitable for recruiting. False = the company needs contact discovery. */
+  any_suitable: boolean;
+  contacts: ItemContact[];
+}
+
+/** What Change recipient answers: the item as it now stands (never sent, never pending). */
+export type RecipientChangeResult = Partial<OutreachItem> & {
+  changed: boolean;
+  item_id: string;
+  previous_recipient?: string | null;
+  greeting_updated: boolean;
+  to_email?: string | null;
+};
 
 export interface MessagePreview {
   subject: string;
@@ -545,6 +605,13 @@ export const outreachApi = {
   redraftItem: (itemId: string) => req<MessagePreview & { stage: Stage }>(`/items/${itemId}/redraft`, { method: "POST" }),
 
   approveItem: (itemId: string) => req<{ status: string }>(`/items/${itemId}/approve`, { method: "POST" }),
+
+  /** Every stored contact for this item's company, best recipient first, with why. Reads only; spends nothing. */
+  itemContacts: (itemId: string) => req<ItemContacts>(`/items/${itemId}/contacts`),
+
+  /** Make another stored contact the recipient of an unsent item. The item always returns to Needs Review. */
+  changeRecipient: (itemId: string, email: string) =>
+    req<RecipientChangeResult>(`/items/${itemId}/recipient`, { method: "POST", body: JSON.stringify({ email }) }),
 
   redraftGenericItems: (campaignId: string) =>
     req<{ checked: number; upgraded: number; still_generic: number }>(

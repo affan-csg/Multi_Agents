@@ -24,7 +24,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 from .automation.routes import router as automation_router
-from . import db, draft_review, export_excel, ingest, personalize, pipeline, recipients
+from . import db, draft_review, export_excel, ingest, personalize, pipeline, recipient_change, recipients
 from .calendly import db as calendly_db
 from .calendly.routes import router as calendly_router
 from .config import load_config
@@ -244,6 +244,10 @@ class ReviseRequest(BaseModel):
 class DraftRequest(BaseModel):
     subject: str  # the person's own wording, saved as typed
     body: str
+
+
+class RecipientRequest(BaseModel):
+    email: str  # one of the company's stored contacts
 
 
 class RenameRequest(BaseModel):
@@ -855,6 +859,8 @@ def _recipient_view(item: Any, prospect: Any, moves: Optional[list[Any]] = None,
             reasons.append(reason)
         if prospect is not None and prospect.needs_evidence_review:
             reasons.append("weak_research")
+        if recipients.recipient_unsuitable(prospect):
+            reasons.append(recipients.UNSUITABLE_RECIPIENT)
         if draft_review.unresolved(item, events or []):
             reasons.append("generic_draft")
         reasons = reasons or ["awaiting_approval"]
@@ -865,9 +871,15 @@ def _recipient_view(item: Any, prospect: Any, moves: Optional[list[Any]] = None,
             reasons.append(_SEND_BLOCK_REASON.get(block.code) or reason or "needs_contact")
     approved = (state == recipients.UNVERIFIED
                 and recipients.same_address(recipients.approved_address(moves or []), address))
+    fit = recipients.suitability(prospect)
     return {"recipient": address, "recipient_status": state,
             "verification": recipients.verification_of(prospect, prospect.contact_email) if prospect else None,
-            "recipient_approved": approved, "send_blocked": blocked, "hold_reasons": reasons}
+            "recipient_approved": approved, "send_blocked": blocked, "hold_reasons": reasons,
+            "recipient_name": prospect.contact_name if prospect else None,
+            "recipient_position": prospect.contact_position if prospect else None,
+            "recipient_suitable": fit.suitable if fit else None, "recipient_why": fit.why if fit else None,
+            "recipient_chosen_by_person": bool(
+                prospect and isinstance((prospect.raw_prospect or {}).get("recipient_override"), dict))}
 
 
 @app.get("/campaigns/{campaign_id}/items")
@@ -1271,6 +1283,55 @@ def redraft_generic_items(campaign_id: str) -> dict[str, Any]:
             else:
                 upgraded += 1
         return {"checked": len(items), "upgraded": upgraded, "still_generic": still_generic}
+    finally:
+        conn.close()
+
+
+@app.get("/items/{item_id}/contacts")
+def item_contacts(item_id: str) -> dict[str, Any]:
+    """Everyone Research stored for this item's company, best recipient first, each with why they rank where they do.
+    Read from the contacts cached with the prospect: nothing is fetched and nothing is spent."""
+    conn = db.connect()
+    try:
+        item = db.get_item(conn, item_id)
+        if not item:
+            raise HTTPException(404, f"{item_id} not found")
+        prospect = db.get_prospect(conn, item.research_domain)
+        contacts = recipient_change.cached_contacts(prospect)
+        described = recipients.describe_contacts(contacts, prospect.contact_email if prospect else None)
+        recommended = next((c for c in described if c["recommended"]), None)
+        return {
+            "item_id": item_id, "domain": item.research_domain, "stage": item.stage,
+            "research_run_id": prospect.research_run_id if prospect else None,
+            "current_email": prospect.contact_email if prospect else None,
+            "recommended_email": recommended["email"] if recommended else None,
+            "can_change": item.stage in recipient_change.UNSENT and item.sent_at is None,
+            "chosen_by_person": bool(prospect and isinstance((prospect.raw_prospect or {}).get("recipient_override"), dict)),
+            "any_suitable": any(c["suitable"] and c["usable"] for c in described),
+            "contacts": described,
+        }
+    finally:
+        conn.close()
+
+
+@app.post("/items/{item_id}/recipient")
+def change_item_recipient(item_id: str, req: RecipientRequest) -> dict[str, Any]:
+    """Make another stored contact the recipient of an unsent item. Updates the existing prospect and item in place,
+    keeps the original draft in the audit trail, drops any earlier approval and puts the item in ``needs_review``.
+    It never moves the item to ``pending`` and never sends anything."""
+    conn = db.connect()
+    try:
+        try:
+            result = recipient_change.change_recipient(conn, item_id, req.email, actor="user")
+        except recipient_change.RecipientChangeError as exc:
+            raise HTTPException(exc.status, str(exc))
+        item = db.get_item(conn, item_id)
+        prospect = db.get_prospect(conn, item.research_domain) if item else None
+        events = db.list_events(conn, item_id) if item else []
+        return {**result, "to_email": item.to_email if item else None,
+                "subject": item.subject if item else None, "body": item.body if item else None,
+                "stage": item.stage if item else result.get("stage"),
+                **(_recipient_view(item, prospect, None, events) if item else {})}
     finally:
         conn.close()
 

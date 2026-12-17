@@ -499,6 +499,9 @@ def test_cached_contacts_allow_assessment_retry_after_transient_failure(monkeypa
     db.save_contacts(conn, "example.com", [{
         "email": "jordan@example.com", "first_name": "Jordan", "last_name": "Example",
         "position": "Chief Technology Officer", "verification": "valid",
+    }, {
+        "email": "talent@example.com", "first_name": "Taylor", "last_name": "Talent",
+        "position": "Head of Talent Acquisition", "verification": "valid",
     }], source="hunter")
     original = research_assessment_generation.generate_company_assessment
     attempts = 0

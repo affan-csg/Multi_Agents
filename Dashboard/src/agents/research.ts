@@ -563,6 +563,24 @@ export interface JobSourceStatus {
   } | null;
 }
 
+/** A Hunter call that succeeds is not a contact found: this says what the stored contacts actually amount to. */
+export type ContactDiscoveryStatus =
+  | "verified_suitable" | "suitable_unverified" | "roles_unknown" | "unsuitable_only" | "none_found";
+
+export interface ContactDiscovery {
+  discovery_status: ContactDiscoveryStatus;
+  suitable: boolean;
+  suitable_count: number;
+  verified_count: number;
+  contact_count: number;
+  best?: { name: string | null; position: string | null; verification: string | null };
+  searches_90d: number;
+  last_searched_at: string | null;
+  full_lookup_at: string | null;
+  /** What to do next, in words. */
+  next_action: string;
+}
+
 export interface CompanyDetail {
   /** Absent from an older Research. */
   job_source_status?: JobSourceStatus;
@@ -705,7 +723,13 @@ export interface CompanyDetail {
     confidence: number | null;
     verification: string | null;
     linkedin_url: string | null;
+    /** How close the person is to the recruiting decision (0-100), whether that is enough, and why. */
+    relevance?: number;
+    suitable?: boolean;
+    why?: string;
   }>;
+  /** Where contact discovery stands for this company, worked out from the stored contacts and Hunter history. */
+  contact_discovery?: ContactDiscovery;
   outreach_ready?: boolean;
   has_linkedin_contact?: boolean;
   /** Why the company is or is not ready for Outreach in this run. A Tier A/B company is always ready;

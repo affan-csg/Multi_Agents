@@ -1456,34 +1456,26 @@ def get_contacts(conn: SupabaseConn, domain: str) -> list[dict[str, Any]]:
     return sorted(rows, key=_contact_priority, reverse=True)
 
 
-def _contact_priority(contact: dict[str, Any]) -> tuple[int, int, float]:
-    """Prioritize plausible staffing buyers; never discard lower-ranked results."""
-    title = str(contact.get("position") or "").lower()
-    department = str(contact.get("department") or "").lower()
-    relevant_role = any(term in title for term in (
-        "talent", "recruit", "people", "human resources", "hr", "procurement",
-        "sourcing", "staffing", "workforce", "chief executive", "ceo", "founder",
-        "chief operating", "coo", "chief human resources", "chro",
-    ))
-    relevant_department = any(term in department for term in ("hr", "human resources", "people", "talent", "procurement"))
-    seniority = str(contact.get("seniority") or "").lower()
-    seniority_rank = 2 if seniority == "executive" else 1 if seniority == "senior" else 0
-    verification_rank = {"valid": 3, "accept_all": 2, "unverified": 1}.get(
-        str(contact.get("verification") or "").lower(), 0,
-    )
-    confidence = contact.get("confidence")
-    confidence_rank = float(confidence) if isinstance(confidence, (int, float)) else 0.0
-    return (
-        int(relevant_role) * 2 + int(relevant_department),
-        seniority_rank * 4 + verification_rank,
-        confidence_rank,
-    )
+def _contact_priority(contact: dict[str, Any]) -> tuple:
+    """Most suitable first for a recruiting email (the same order Outreach uses to pick the recipient); never
+    discards lower-ranked results. See ``contact_relevance``."""
+    from . import contact_relevance
+    return contact_relevance.sort_key(contact)
 
 
 def has_contacts(conn: SupabaseConn, domain: str) -> bool:
     """Whether a contact that can actually be written to is stored (``recipients.usable``). A
     company holding only unusable addresses is looked up again by the next contact search."""
     return recipients.has_usable(conn.select("contacts", domain=f"eq.{domain}", select="email,verification"))
+
+
+def has_acceptable_contact(conn: SupabaseConn, domain: str) -> bool:
+    """Whether a contact is stored that can be written to and is not known to be unsuitable for a recruiting
+    email (``contact_relevance.has_acceptable``). A company holding only a Benefits Manager is looked up again; one
+    whose contact has no title on record is not (that is no evidence against the person)."""
+    from . import contact_relevance
+    return contact_relevance.has_acceptable(conn.select(
+        "contacts", domain=f"eq.{domain}", select="email,verification,position,department,seniority"))
 
 
 def contacts_by_domain(conn: SupabaseConn, domains: list[str]) -> dict[str, list[dict[str, Any]]]:
@@ -1685,6 +1677,20 @@ def hunter_searches_since(conn: SupabaseConn, domain: str, since_iso: str) -> li
     return found
 
 
+def hunter_search_steps_since(conn: SupabaseConn, domain: str, since_iso: str) -> dict[str, int]:
+    """Which step of the search ladder each recorded Hunter search was, by its timestamp, for searches that recorded
+    one (``contacts._search`` puts it in ``error_details.lookup_step``). Older rows carry none and are absent."""
+    rows = conn.select("api_usage", provider="eq.hunter", call_kind="eq.domain_search", domain=f"eq.{domain}",
+                       select="created_at,success,error_details", order="created_at.desc", limit=50)
+    out: dict[str, int] = {}
+    for row in rows:
+        details = row.get("error_details")
+        step = details.get("lookup_step") if isinstance(details, dict) else None
+        if row.get("success") and isinstance(step, int):
+            out[str(row["created_at"])] = step
+    return out
+
+
 def hunter_search_count_since(conn: SupabaseConn, since_iso: str) -> int:
     """How many Hunter searches ``api_usage`` has on record since ``since_iso`` (one row per request,
     written best-effort, so it can undercount a search that was never recorded but never invents one).
@@ -1692,9 +1698,12 @@ def hunter_search_count_since(conn: SupabaseConn, since_iso: str) -> int:
     Read a page at a time (``select_all``, keyed on the unique ``id``) until an empty page, so a month with
     more rows than one response may carry -- a server cap such as Supabase's default 1,000 -- is counted in
     full. A single capped read would report the cap as the month's usage and make the quota look unspent."""
-    rows = select_all(conn, "api_usage", key="id", select="id", provider="eq.hunter", call_kind="eq.domain_search",
-                      created_at=f"gte.{since_iso}")
-    return len(rows)
+    # A domain search and a name-based lookup each cost a credit, so both count (two exact reads, each paged).
+    total = 0
+    for kind in ("domain_search", "email_finder"):
+        total += len(select_all(conn, "api_usage", key="id", select="id", provider="eq.hunter",
+                                call_kind=f"eq.{kind}", created_at=f"gte.{since_iso}"))
+    return total
 
 
 def api_usage_all(conn: SupabaseConn) -> list[dict[str, Any]]:

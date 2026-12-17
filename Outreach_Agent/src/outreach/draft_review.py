@@ -244,6 +244,8 @@ def other_holds(item: Any, prospect: Optional[ImportedProspect]) -> list[str]:
         holds.append("recipient_changed")
     if prospect is not None and prospect.needs_evidence_review:
         holds.append("weak_research")
+    if recipients.recipient_unsuitable(prospect):
+        holds.append(recipients.UNSUITABLE_RECIPIENT)
     return holds
 
 

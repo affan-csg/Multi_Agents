@@ -1,4 +1,4 @@
-import { researchApi, sizeText, type CompanyDetail as Detail, type ProvenanceValue } from "../../agents/research";
+import { researchApi, sizeText, type CompanyDetail as Detail, type ContactDiscoveryStatus, type ProvenanceValue } from "../../agents/research";
 import { useCachedFetch } from "../../hooks/useCachedFetch";
 import { AtsBadge, Avatar, CompanyDetailSkeleton, EmptyState, Icon, relativeTime, type IconName } from "../../components/ui";
 import { ResearchAssessmentPanel } from "../../components/ResearchAssessment";
@@ -80,6 +80,14 @@ interface Props {
   onSuppress: (domain: string) => void;
 }
 
+const DISCOVERY_LABEL: Record<ContactDiscoveryStatus, string> = {
+  verified_suitable: "Suitable contact with a confirmed email",
+  suitable_unverified: "Suitable contact found, email needs manual verification",
+  roles_unknown: "Contacts found, but their roles are unknown",
+  unsuitable_only: "No suitable contact found (people found, none in recruiting)",
+  none_found: "No contact found",
+};
+
 export function CompanyDetail({ runId, domain, busy, onBack, onQualify, onContacts, onSuppress }: Props) {
   const { data: detail, error: fetchError } = useCachedFetch<Detail>(
     `company-detail:${runId}:${domain}`,
@@ -90,6 +98,7 @@ export function CompanyDetail({ runId, domain, busy, onBack, onQualify, onContac
   if (!detail) return <CompanyDetailSkeleton />;
 
   const { company, score, qualification, qualification_attempt: qualAttempt, contacts, postings } = detail;
+  const discovery = detail.contact_discovery;
   // The API lists only postings confirmed current; the ledger says how discovery concluded and what else it kept.
   const jobInput: JobDiscoveryInput = {
     hiring_signal: company.hiring_signal,
@@ -371,6 +380,16 @@ export function CompanyDetail({ runId, domain, busy, onBack, onQualify, onContac
             )}
           </h3>
           <p className="card-sub">Senior HR & talent contacts discovered for this domain.</p>
+          {discovery && (
+            <div className="drawer-panel" data-testid="contact-discovery">
+              <p>
+                <strong>{DISCOVERY_LABEL[discovery.discovery_status]}</strong>
+                {discovery.contact_count > 0 &&
+                  ` · ${discovery.suitable_count} of ${discovery.contact_count} suitable for recruiting, ${discovery.verified_count} with a confirmed address`}
+              </p>
+              <p className="hint">{discovery.next_action}</p>
+            </div>
+          )}
 
           {withheld ? (
             <HeldContacts runId={runId} domain={domain} message={withheld} />
@@ -399,6 +418,13 @@ export function CompanyDetail({ runId, domain, busy, onBack, onQualify, onContac
                     <div className="contact-role">{c.position || c.seniority || "—"}</div>
                   </div>
                 </div>
+                {c.why && (
+                  <div className="contact-line">
+                    <Icon name="check" size={14} />
+                    {c.suitable === false ? "Not a recruiting role: " : ""}
+                    {c.why}
+                  </div>
+                )}
                 <div className="contact-line">
                   <Icon name="mail" size={14} />
                   <a href={`mailto:${c.email}`}>{c.email}</a>

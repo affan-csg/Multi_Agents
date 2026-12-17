@@ -79,6 +79,7 @@ def world(monkeypatch):
 
     # the real contact stage, with only the Hunter search and the stores replaced
     monkeypatch.setattr(db, "has_contacts", lambda c, d: d in w.contacts)
+    monkeypatch.setattr(db, "has_acceptable_contact", lambda c, d: d in w.contacts)
 
     def save_contacts(conn, domain, found, source="hunter"):
         if found:

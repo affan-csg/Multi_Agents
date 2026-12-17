@@ -20,7 +20,7 @@ D = "acme.example"
 
 
 def person(email, verification="valid", seniority="executive"):
-    return {"email": email, "seniority": seniority, "verification": verification, "position": "Staff"}
+    return {"email": email, "seniority": seniority, "verification": verification, "position": "Head of Talent Acquisition"}
 
 
 @pytest.fixture

@@ -25,7 +25,7 @@ from fastapi import FastAPI, Header, HTTPException, Response, WebSocket, WebSock
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, model_validator
 
-from . import contacts as contacts_mod, db, dedupe as dedupe_mod, discover as discover_mod, qualify as qualify_mod, handoff
+from . import contact_relevance, contacts as contacts_mod, db, dedupe as dedupe_mod, discover as discover_mod, qualify as qualify_mod, handoff
 from . import job_display, recipients, source_access
 from . import refill as refill_mod
 from . import rescore as rescore_mod
@@ -328,7 +328,7 @@ class RescoreRequest(BaseModel):
 
 class ContactsRequest(BaseModel):
     tiers: list[str] = ["A", "B"]
-    limit_per_domain: int = 5
+    limit_per_domain: int = 10
     force: bool = False
     # Only these companies of the run (the company page's "Find contacts"); None means
     # every company in the tiers. Each lookup spends Hunter quota.
@@ -567,7 +567,7 @@ def _run_contacts_job(job: Job, run_id: str, req: ContactsRequest) -> None:
         job.publish(worker_id, status="running")
 
         domains = _contact_targets(conn, run_id, req)
-        pending = domains if req.force else [d for d in domains if not db.has_contacts(conn, d)]
+        pending = domains if req.force else [d for d in domains if not db.has_acceptable_contact(conn, d)]
         job.publish(worker_id, total=len(pending))
 
         def progress(done: int, total: int, domain: str) -> None:
@@ -582,6 +582,7 @@ def _run_contacts_job(job: Job, run_id: str, req: ContactsRequest) -> None:
         stats = asyncio.run(contacts_mod.discover_run(
             conn, pending, limit_per_domain=req.limit_per_domain, force=req.force, on_progress=progress,
             checkpoint_load=load_checkpoint, checkpoint_save=save_checkpoint,
+            quota=contacts_mod.account_quota(),
         ))
         job.publish(worker_id, status="done", result=stats)
     except contacts_mod.ContactDiscoveryError as exc:
@@ -1399,7 +1400,7 @@ def company_detail(run_id: str, domain: str) -> dict[str, Any]:
             lineage_row=(db.latest_score_for_domain(conn, domain)
                          if stored_contacts and not scores else None),
             selected=state.includes(domain), selection_status=state.status)
-        people = released.contacts
+        people = contact_relevance.annotate(released.contacts)
         flags = Prospect.compute_outreach_flags(people)
         research_assessment = db.latest_research_assessment(conn, domain)
         company_payload = company.model_dump()
@@ -1428,6 +1429,9 @@ def company_detail(run_id: str, domain: str) -> dict[str, Any]:
             # tried and hit a real error.
             "qualification_attempt": qual_attempt,
             "contacts": people,
+            # Where contact discovery stands (found / suitable / confirmed / what to do next), worked out from the
+            # stored contacts and Hunter history each time it is shown; it carries no addresses.
+            "contact_discovery": contacts_mod.discovery_summary(conn, domain, stored_contacts),
             "research_assessment": research_assessment.model_dump(mode="json") if research_assessment else None,
             # Single source of truth with the JSONL export (see
             # export.to_jsonl / Prospect.compute_outreach_flags): email is
@@ -2115,7 +2119,7 @@ def start_contacts(run_id: str, req: ContactsRequest, idempotency_key: Optional[
     conn = db.connect()
     try:
         domains = _contact_targets(conn, run_id, req)
-        pending = domains if req.force else [d for d in domains if not db.has_contacts(conn, d)]
+        pending = domains if req.force else [d for d in domains if not db.has_acceptable_contact(conn, d)]
         if not pending:
             return {"job_id": None, "message": "nothing to look up"}
     finally:

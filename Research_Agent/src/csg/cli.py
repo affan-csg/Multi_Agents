@@ -728,7 +728,7 @@ def contacts(
     tiers = list(tier.upper())
     rows = [r for r in db.get_scores(conn, rid) if r["tier"] in tiers]
     domains = [r["domain"] for r in rows]
-    pending = domains if force else [d for d in domains if not db.has_contacts(conn, d)]
+    pending = domains if force else [d for d in domains if not db.has_acceptable_contact(conn, d)]
 
     if not pending:
         console.print(f"[yellow]nothing to look up[/yellow] for run {rid} tiers={''.join(tiers)} "

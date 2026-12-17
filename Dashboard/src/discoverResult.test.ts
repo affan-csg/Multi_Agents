@@ -217,3 +217,22 @@ describe("run job-discovery statistics", () => {
     expect(message).toContain("4 of 4 companies had no confirmed job signal; this is not a confirmed zero");
   });
 });
+
+describe("contact discovery in the run summary", () => {
+  it("says what discovery achieved, not just that Hunter answered", () => {
+    const result = describeDiscoverResult({
+      discovered: 3, scored: 3,
+      contacts: { found: 3, contacts_saved: 12, verified: 1, manual_verification: 1, no_suitable: 1 },
+    });
+    expect(result.message).toContain("12 contact(s) found");
+    expect(result.message).toContain("1 with a suitable contact and a confirmed email");
+    expect(result.message).toContain("1 with a suitable contact whose email needs manual verification");
+    expect(result.message).toContain("1 with no suitable contact");
+  });
+
+  it("copes with an older server that does not send the breakdown", () => {
+    const result = describeDiscoverResult({ discovered: 1, scored: 1, contacts: { found: 1, contacts_saved: 2 } });
+    expect(result.message).toContain("2 contact(s) found");
+    expect(result.message).not.toContain("Contact discovery:");
+  });
+});

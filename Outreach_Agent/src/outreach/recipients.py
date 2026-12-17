@@ -22,6 +22,8 @@ VALID, UNVERIFIED, MISSING = "valid", "unverified", "missing"
 UNUSABLE_VERIFICATIONS = frozenset({"invalid", "disposable"})
 # Why a recipient holds a draft back, told apart so a person sees what is actually wrong.
 NEEDS_CONTACT, INVALID_RECIPIENT = "needs_contact", "invalid_recipient"
+# A usable address whose owner has no part in hiring (benefits, payroll, an engineer ...): a person must look.
+UNSUITABLE_RECIPIENT = "unsuitable_recipient"
 ACCEPT_ALL_RECIPIENT, UNKNOWN_RECIPIENT = "accept_all_recipient", "unknown_recipient"
 # The synthetic test campaign (``ingest.create_test_campaign``) writes only to the owner's own mailboxes,
 # on domains that can never be a real company's.
@@ -64,16 +66,144 @@ def relevance(contact: dict[str, Any]) -> int:
     return 0
 
 
-def rank_key(contact: dict[str, Any]) -> tuple[int, int, int, int, float]:
-    """Senior decision-makers first; then the most relevant function; then a confirmed address,
-    the higher seniority and Hunter's confidence."""
-    seniority = _SENIOR.get(_norm(contact.get("seniority")), 0)
+# --- who is worth writing to for a recruiting partnership -----------------------------------------------------
+#
+# CSG sells staffing, so the person who matters is whoever owns recruiting, not whoever is senior. A title is
+# scored 0-100 (higher = closer to the recruiting decision); a score of SUITABLE_MIN or more is "suitable".
+# Benefits, compensation, payroll and the like are HR but have no part in hiring partnerships, so they score
+# near zero whatever their seniority. The same rules live in Research_Agent/src/csg/contact_relevance.py (it
+# stops a Hunter search once a suitable person is found); Server/tests/test_contact_rules_parity.py keeps the two
+# identical. Outreach is the source of truth for who actually receives an email.
+
+SUITABLE_MIN = 50
+
+_TA = re.compile(r"\b(talent acquisition|talent partner|talent sourc\w*|recruit\w*|sourcer|head of talent|"
+                 r"chief talent|ta lead|ta partner|ta manager)\b")
+_TALENT_PEOPLE = re.compile(r"\b(talent and culture|culture and talent|people and culture|talent and people)\b")
+_COORD = re.compile(r"\b(coordinator|assistant|associate|intern|administrator|scheduler|trainee|apprentice)\b")
+_HEAD = re.compile(r"\b(chief|head)\b")
+_VP_DIR = re.compile(r"\b(vp|svp|evp|avp|vice president|director|president)\b")
+_MANAGER = re.compile(r"\b(manager|mgr)\b")
+_LEAD = re.compile(r"\b(lead|principal|staff|senior|sr)\b")
+_OPS = re.compile(r"\b(operations|ops|systems|analytics|enablement|technology|tools|brand|marketing|programs?)\b")
+_NOT_HIRING_HR = re.compile(
+    r"\b(benefits?|compensation|payroll|total rewards|rewards|hris|people analytics|learning|training|"
+    r"diversity|inclusion|dei|belonging|employee relations|employee experience|employee engagement|"
+    r"immigration|mobility|wellness|well being|culture|talent management|talent development)\b")
+_HR = re.compile(r"\b(human resources|hr|people|hrbp|workforce)\b")
+_HR_TOP = re.compile(r"\b(chief people|chief human|chro)\b")
+_HR_PARTNER = re.compile(r"\b(hr business partner|hrbp|people partner|people business partner)\b")
+_HR_STAFF = re.compile(r"\b(specialist|generalist|analyst|partner|programs?)\b")
+_ENG = re.compile(r"\b(engineering|engineer|technology|software|it|information technology|devops|platform|"
+                  r"infrastructure|data|technical|cto|cio)\b")
+_TECH_CHIEF = re.compile(r"\b(cto|cio|chief technology|chief technical|chief information)\b")
+_LEADER = re.compile(r"\b(chief|vp|svp|evp|vice president|head|director|cto|cio)\b")
+_COMPANY_HEAD = re.compile(r"(\bceo\b|chief executive|\bfounder\b|co founder|cofounder|\bowner\b|managing director|"
+                           r"\bcoo\b|chief operating|(?<!vice )\bpresident\b)")
+_PROCUREMENT = re.compile(r"\b(procurement|vendor management|strategic sourcing|supplier)\b")
+
+
+@dataclass(frozen=True)
+class Relevance:
+    score: int           # 0-100
+    category: str
+    suitable: bool
+    why: str
+
+
+def _clean_title(value: Any) -> str:
+    text = str(value or "").lower().replace("&", " and ")
+    text = re.sub(r"[^a-z0-9 ]+", " ", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def classify(contact: dict[str, Any]) -> Relevance:
+    """How close this person is to deciding on a recruiting partner, from their title (department is the
+    fallback when there is no title). Never looks at the address: relevance and deliverability are separate."""
+    raw = str(contact.get("position") or "").strip()
+    title = _clean_title(raw)
+    shown = f" ({raw})" if raw else ""
+
+    def done(score: int, category: str, why: str) -> Relevance:
+        return Relevance(score, category, score >= SUITABLE_MIN, why + shown)
+
+    if not title:
+        department = str(contact.get("department") or "").strip().lower()
+        if department == "hr":
+            return done(30, "hr_staff", "HR, but no job title on record")
+        return done(10, "unknown", "No job title on record, so the role is unconfirmed")
+
+    if _TA.search(title):
+        if _COORD.search(title):
+            return done(28, "recruiting_support", "Recruiting support role (coordination), not the hiring owner")
+        if _HEAD.search(title):
+            score, category, why = 100, "talent_leader", "Leads talent acquisition"
+        elif _VP_DIR.search(title):
+            score, category, why = 90, "talent_director", "Runs recruiting at director level or above"
+        elif _MANAGER.search(title):
+            score, category, why = 80, "recruiting_manager", "Manages recruiting"
+        elif re.search(r"\blead\b", title):
+            score, category, why = 72, "recruiting_lead", "Leads a recruiting team"
+        elif _LEAD.search(title):
+            score, category, why = 70, "senior_recruiter", "Senior recruiter: hands-on owner of hiring"
+        else:
+            score, category, why = 58, "recruiter", "Recruiter"
+        if _OPS.search(title) and score >= 58:
+            return done(min(score, 55), "recruiting_ops", "Runs recruiting operations or tooling, not the hiring itself")
+        return done(score, category, why)
+
+    if _TALENT_PEOPLE.search(title) and not _COORD.search(title):
+        if _HEAD.search(title) or _VP_DIR.search(title):
+            return done(85, "talent_people_leader", "Senior talent and people leader (recruiting usually reports here)")
+        if _MANAGER.search(title):
+            return done(62, "hr_leader", "Manages talent and people work")
+    if _NOT_HIRING_HR.search(title):
+        return done(5, "hr_specialty", "HR specialty with no part in recruiting partnerships (benefits, pay, learning, ...)")
+    if _HR_TOP.search(title) or (_HR.search(title) and _HEAD.search(title)) \
+            or (_HR.search(title) and re.search(r"\b(vp|svp|evp|vice president)\b", title)):
+        if _OPS.search(title):
+            return done(45, "hr_ops", "HR operations, not hiring")
+        return done(62, "hr_leader", "Senior HR leader who oversees hiring")
+    if _HR.search(title) and re.search(r"\bdirector\b", title):
+        if _OPS.search(title):
+            return done(45, "hr_ops", "HR operations, not hiring")
+        return done(58, "hr_director", "HR director involved in hiring")
+    if _HR_PARTNER.search(title):
+        return done(54 if _LEAD.search(title) else 52, "hr_partner", "HR business partner to the hiring managers")
+    if _HR.search(title) and _MANAGER.search(title):
+        return done(52, "hr_manager", "HR manager involved in hiring")
+    if _HR.search(title):
+        return done(30, "hr_staff", "HR generalist or specialist, rarely owns vendor decisions")
+    if _TECH_CHIEF.search(title) or (_ENG.search(title) and _LEADER.search(title)):
+        return done(42, "hiring_manager", "Engineering/technology leader who hires, but not the recruiting owner")
+    if _PROCUREMENT.search(title):
+        return done(42, "procurement", "Buys outside services, but not the recruiting owner")
+    if _ENG.search(title) and _MANAGER.search(title):
+        return done(35, "hiring_manager", "Engineering manager who hires, but not the recruiting owner")
+    if _COMPANY_HEAD.search(title):
+        return done(38, "executive", "Runs the company, but not the recruiting owner")
+    if _ENG.search(title):
+        return done(20, "other", "Engineering role without hiring responsibility")
+    return done(15, "other", "Role is not connected to hiring")
+
+
+def authority(contact: dict[str, Any]) -> int:
+    """Decision-making weight Hunter reports (executive 2, senior 1)."""
+    return _SENIOR.get(_norm(contact.get("seniority")), 0)
+
+
+def rank_key(contact: dict[str, Any]) -> tuple[int, int, int, int, int, float]:
+    """Best recipient first: someone suitable for recruiting, then the closest to the recruiting decision
+    (in bands of ten points, so a Director of Talent Acquisition beats a Chief People Officer), then a
+    confirmed address within the band, then the exact title score, Hunter's authority and its confidence."""
+    r = classify(contact)
     confidence = contact.get("confidence")
     return (
-        int(seniority > 0),
-        relevance(contact),
+        int(r.suitable),
+        r.score // 10,
         int(_norm(contact.get("verification")) == VALID),
-        seniority,
+        r.score,
+        authority(contact),
         float(confidence) if isinstance(confidence, (int, float)) else 0.0,
     )
 
@@ -83,6 +213,81 @@ def best_contact(contacts: Iterable[dict[str, Any]]) -> dict[str, Any]:
     than one email. Empty when nobody has a usable address."""
     candidates = usable_contacts(contacts)
     return max(candidates, key=rank_key) if candidates else {}
+
+
+def prospect_contact(prospect: Optional[ImportedProspect]) -> dict[str, Any]:
+    """The cached contact the prospect is written to: the one with its address when Research sent it with the
+    prospect (it carries department and seniority), else what the prospect itself records."""
+    if prospect is None:
+        return {}
+    for contact in (prospect.raw_prospect or {}).get("contacts") or []:
+        if isinstance(contact, dict) and same_address(contact.get("email"), prospect.contact_email):
+            return contact
+    return {"email": prospect.contact_email, "position": prospect.contact_position}
+
+
+def suitability(prospect: Optional[ImportedProspect]) -> Optional[Relevance]:
+    """How suitable the current recipient is for a recruiting email; None when there is no recipient."""
+    contact = prospect_contact(prospect)
+    return classify(contact) if contact.get("email") else None
+
+
+def recipient_unsuitable(prospect: Optional[ImportedProspect]) -> bool:
+    """True only when the recipient's role is known and has no part in recruiting. A person with no title on
+    record is unconfirmed, not unsuitable: that never holds an item by itself."""
+    relevance_ = suitability(prospect)
+    return relevance_ is not None and not relevance_.suitable and relevance_.category != "unknown"
+
+
+def _verification_note(verification: Any, usable_: bool) -> str:
+    state = _norm(verification).replace("-", "_")
+    if not usable_:
+        return "address cannot be used (" + (state or "invalid") + ")"
+    if state == VALID:
+        return "Hunter confirmed this address"
+    if state == "accept_all":
+        return "accept-all address: a person must approve it before it is sent"
+    return "address not confirmed: a person must approve it before it is sent"
+
+
+def describe_contacts(contacts: Iterable[dict[str, Any]], current_email: Optional[str] = None) -> list[dict[str, Any]]:
+    """Every contact of a company, best recipient first, each with why it ranks where it does.
+
+    ``recommended`` marks the person the ranking would pick on its own; ``current`` the one now on the item.
+    Addresses are only ever the ones Research stored; nothing is built or guessed."""
+    items = [c for c in contacts if isinstance(c, dict) and c.get("email")]
+    ordered = sorted(items, key=rank_key, reverse=True)
+    top = best_contact(items)
+    # Only a person who is actually suitable is *recommended*; when nobody is, the ranking still orders the list
+    # (so a person can see the closest fits) but recommends no one, and the company needs contact discovery.
+    best = top.get("email") if top and (classify(top).suitable or classify(top).category == "unknown") else None
+    out: list[dict[str, Any]] = []
+    for contact in ordered:
+        r = classify(contact)
+        ok = usable(contact.get("email"), contact.get("verification"))
+        name = " ".join(x for x in (contact.get("first_name"), contact.get("last_name")) if x) or None
+        out.append({
+            "name": name,
+            "first_name": contact.get("first_name"),
+            "position": contact.get("position"),
+            "email": contact.get("email"),
+            "verification": contact.get("verification"),
+            "linkedin_url": contact.get("linkedin_url"),
+            "seniority": contact.get("seniority"),
+            "department": contact.get("department"),
+            "confidence": contact.get("confidence"),
+            "source": contact.get("source") or "hunter",
+            "found_at": contact.get("found_at"),
+            "usable": ok,
+            "send_ready": ok and _norm(contact.get("verification")) == VALID,
+            "relevance": r.score,
+            "category": r.category,
+            "suitable": r.suitable,
+            "why": r.why + "; " + _verification_note(contact.get("verification"), ok),
+            "recommended": bool(best) and same_address(contact.get("email"), best),
+            "current": same_address(contact.get("email"), current_email),
+        })
+    return out
 
 
 def same_address(a: Optional[str], b: Optional[str]) -> bool:

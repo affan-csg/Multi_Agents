@@ -12,6 +12,7 @@ import {
   type JobSnapshot,
   type MessagePreview,
   type OutreachItem,
+  type RecipientChangeResult,
   type ReplyIntent,
   type Stage,
   type TickResult,
@@ -23,6 +24,8 @@ import {
   HOLD_EXPLANATION, HOLD_LABEL, describeSendResult, holdSummary, pendingNote, sendBlockSummary,
 } from "../../recipientHold";
 import { ConfirmModal } from "../../components/ConfirmModal";
+import { ChangeRecipientModal } from "../../components/ChangeRecipientModal";
+import { verificationLabel } from "../../components/RecipientContacts";
 import { cardPatch, editOutcomeText, isError as editNeedsWork } from "../../draftEdit";
 import { routeToPath } from "../../router";
 import { UNCONFIRMED_JOBS_HINT } from "../../jobDiscovery";
@@ -173,6 +176,7 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
   const [bulkRedraftResult, setBulkRedraftResult] = useState<string | null>(null);
   const [sendNote, setSendNote] = useState<string | null>(null);
   const [approving, setApproving] = useState(false);
+  const [changingRecipient, setChangingRecipient] = useState(false);
   const [adding, setAdding] = useState(false);
 
   const [campaignScheduleOpen, setCampaignScheduleOpen] = useState(false);
@@ -689,6 +693,22 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
     } finally {
       setRedrafting(false);
     }
+  }
+
+  // A person picked another contact. The server already changed the prospect and the item (greeting, address,
+  // audit trail) and put the item back in Needs Review; mirror that on screen without a reload.
+  function handleRecipientChanged(result: RecipientChangeResult) {
+    const { changed: _changed, greeting_updated: _greeting, previous_recipient: _previous, ...fields } = result;
+    if (!selected) return;
+    setSelected((cur) => (cur ? { ...cur, ...fields } : cur));
+    if (result.subject != null && result.body != null) {
+      setPreview({ subject: result.subject, body: result.body, personalized_from: result.personalized_from ?? "pain_summary" });
+    }
+    patch<OutreachItem[]>(`campaign-items:${campaignId}`, (cur) =>
+      (cur ?? []).map((i) => (i.item_id === selected.item_id ? { ...i, ...fields } : i)),
+    );
+    invalidate(`campaign-items:${campaignId}`);
+    invalidate("outreach-analytics");
   }
 
   async function handleApprove() {
@@ -1536,6 +1556,43 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
                   collapsed by default -- see originalMessageBlock below. */}
               {!isConversationStage && originalMessageBlock}
 
+              {(selected.stage === "needs_review" || selected.stage === "pending") && (
+                <>
+                  <h3 className="drawer-section-title">Recipient</h3>
+                  <div className="drawer-panel" data-testid="recipient-panel">
+                    {selected.recipient ? (
+                      <>
+                        <p>
+                          <strong>{selected.recipient_name ?? "(no name on record)"}</strong>
+                          {" · "}
+                          {selected.recipient_position ?? "no job title on record"}
+                        </p>
+                        <p className="hint">
+                          {selected.recipient}{" "}
+                          <span className={`recipient-status recipient-status--${verificationLabel(selected.verification).tone}`}>
+                            {verificationLabel(selected.verification).label}
+                          </span>
+                          {selected.recipient_chosen_by_person && <span className="recipient-tag">Chosen manually</span>}
+                        </p>
+                        {selected.recipient_why && <p className="hint">{selected.recipient_why}</p>}
+                        {selected.recipient_suitable === false && (
+                          <p className="hint recipient-warning">
+                            This person's role is not part of recruiting. Consider changing the recipient.
+                          </p>
+                        )}
+                      </>
+                    ) : (
+                      <p className="hint">No contact on file. This company needs contact discovery.</p>
+                    )}
+                    <div className="action-row">
+                      <button type="button" onClick={() => setChangingRecipient(true)}>
+                        <Icon name="users" size={14} /> Change recipient
+                      </button>
+                    </div>
+                  </div>
+                </>
+              )}
+
               {selected.stage === "needs_review" && (
                 <>
                   <h3 className="drawer-section-title">Approval needed</h3>
@@ -1916,6 +1973,15 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
           </div>
         );
       })()}
+
+      {changingRecipient && selected && (
+        <ChangeRecipientModal
+          item={selected}
+          researchRunId={campaign?.research_run_id ?? null}
+          onClose={() => setChangingRecipient(false)}
+          onChanged={handleRecipientChanged}
+        />
+      )}
 
       {confirmDeleteItem && selected && (
         <ConfirmModal

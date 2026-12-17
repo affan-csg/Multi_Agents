@@ -6,6 +6,7 @@ export type HoldReason =
   | "invalid_recipient"
   | "accept_all_recipient"
   | "unknown_recipient"
+  | "unsuitable_recipient"
   | "recipient_changed"
   | "weak_research"
   | "generic_draft"
@@ -18,6 +19,7 @@ export const HOLD_LABEL: Record<HoldReason, string> = {
   invalid_recipient: "Invalid email",
   accept_all_recipient: "Accept-all email",
   unknown_recipient: "Unverified email",
+  unsuitable_recipient: "Not a recruiting contact",
   recipient_changed: "Recipient changed",
   weak_research: "Weak research",
   generic_draft: "Generic draft",
@@ -33,6 +35,8 @@ export const HOLD_EXPLANATION: Record<HoldReason, string> = {
     "This company's mail server accepts every address, so Hunter cannot confirm this one exists. It is sent only after you approve this exact address.",
   unknown_recipient:
     "Hunter could not verify this address. It is sent only after you approve this exact address.",
+  unsuitable_recipient:
+    "This person's role has no part in recruiting partnerships (benefits, payroll, engineering ...). Change the recipient to a recruiting contact, or approve this person anyway if you know they are right.",
   recipient_changed:
     "The contact for this company changed after the draft was written. Check the draft is right for the new recipient, then approve it again.",
   weak_research: "The research behind this draft is thin or weakly sourced. Read it before approving.",
@@ -43,7 +47,7 @@ export const HOLD_EXPLANATION: Record<HoldReason, string> = {
 
 /** Reasons that mean the recipient itself is the problem (not the research or the draft). */
 export const RECIPIENT_REASONS: HoldReason[] = [
-  "needs_contact", "invalid_recipient", "accept_all_recipient", "unknown_recipient", "recipient_changed",
+  "needs_contact", "invalid_recipient", "accept_all_recipient", "unknown_recipient", "unsuitable_recipient", "recipient_changed",
 ];
 
 type Held = {

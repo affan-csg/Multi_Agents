@@ -12,10 +12,10 @@ import pytest
 from csg import api, contacts, db, handoff, recipients
 from pg_fake import FakeConn
 
-STEPS = [(contacts.DEPARTMENT, contacts.SENIORITY), (None, contacts.SENIORITY), (None, None)]
+STEPS = [(contacts.DEPARTMENT, contacts.SENIORITY), (contacts.DEPARTMENT, None), (None, None)]
 
 
-def person(email, seniority=None, verification="valid", position="Staff"):
+def person(email, seniority=None, verification="valid", position="Head of Talent Acquisition"):
     return {"email": email, "seniority": seniority, "verification": verification, "position": position}
 
 

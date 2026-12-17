@@ -46,7 +46,9 @@ def test_a_busy_month_never_reads_as_the_cap():
     conn = CappedUsage(usage(2350), 1000)
 
     assert db.hunter_search_count_since(conn, MONTH) == 2350 > 1000
-    assert conn.requests == 4          # three full pages, then the empty page that ends the scan
+    # three full pages, then the empty page that ends the scan of domain searches; plus one empty read for
+    # name-based lookups (each also costs a credit, so they are counted too)
+    assert conn.requests == 5
 
 
 def test_the_refill_budget_reports_the_true_remaining_quota_for_a_busy_month(monkeypatch):

@@ -31,9 +31,10 @@ def pick(*people):
 
 # --- choosing the one recipient ------------------------------------------------
 
-def test_a_senior_decision_maker_comes_before_a_junior_specialist():
+def test_recruiting_relevance_comes_before_generic_seniority():
+    """A recruiter is the right person for a recruiting partnership; a VP of Sales is merely senior."""
     assert pick(person("recruiter@a.co", position="Recruiter"),
-                person("vp@a.co", seniority="executive", position="VP Sales")) == "vp@a.co"
+                person("vp@a.co", seniority="executive", position="VP Sales")) == "recruiter@a.co"
 
 
 def test_among_seniors_hiring_then_engineering_then_leadership_then_others():

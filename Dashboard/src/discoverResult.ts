@@ -228,7 +228,11 @@ export function describeDiscoverResult(
   if (jobOutcomes) parts.push(jobOutcomes);
 
   const qualify = run.qualify as { qualified: number; errors: number; error?: string } | undefined;
-  const contacts = run.contacts as { found: number; contacts_saved: number; error?: string } | undefined;
+  const contacts = run.contacts as {
+    found: number; contacts_saved: number; error?: string;
+    /** Companies by what discovery actually achieved (a Hunter call that succeeds is not a contact found). */
+    verified?: number; manual_verification?: number; no_suitable?: number;
+  } | undefined;
   if (qualify && "error" in qualify && qualify.error) {
     problems.push(`Qualify step failed: ${qualify.error}`);
   } else if (qualify?.qualified) {
@@ -239,6 +243,14 @@ export function describeDiscoverResult(
     problems.push(`Contacts step failed: ${contacts.error}`);
   } else if (contacts?.contacts_saved) {
     parts.push(`${contacts.contacts_saved} contact(s) found`);
+  }
+  if (contacts && !("error" in contacts && contacts.error) && contacts.verified !== undefined) {
+    const bits = [
+      `${contacts.verified} with a suitable contact and a confirmed email`,
+      `${contacts.manual_verification ?? 0} with a suitable contact whose email needs manual verification`,
+      `${contacts.no_suitable ?? 0} with no suitable contact`,
+    ];
+    parts.push(`Contact discovery: ${bits.join(", ")}`);
   }
 
   const waiting = (run.needs_contact as string[] | undefined) ?? [];
