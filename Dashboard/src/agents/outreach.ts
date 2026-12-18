@@ -11,10 +11,9 @@ const BASE = agentBaseUrl("outreach");
 export type Stage =
   | "needs_review" | "pending" | "sent" | "waiting" | "replied" | "booked" | "not_interested" | "failed";
 
-// needs_review sits before pending: an item lands there instead of pending
-// when it was drafted from the generic template_only fallback (no
-// meaningful research to personalize from) -- see Outreach_Agent's
-// ingest.create_campaign_from_prospects and api.approve_item.
+// needs_review sits before pending: every new item lands there, and only a person's
+// approval (Outreach_Agent's api.approve_item) moves it to pending. Editing an approved
+// (pending) email sends it back to needs_review to be approved again.
 //
 // 'not_interested' (labeled "Failed" in this UI) is the Conversation Agent's
 // terminal rejection outcome, placed after 'booked'. It is a DIFFERENT
@@ -25,7 +24,8 @@ export type Stage =
 export const STAGE_ORDER: Stage[] = ["needs_review", "pending", "sent", "waiting", "replied", "booked", "not_interested"];
 
 // Stages the Outreach Agent sets on its own (pending -> sent, or -> failed on
-// a send error; needs_review -> pending happens on a successful re-draft too).
+// a send error; pending -> needs_review when an approved email is edited). Never
+// needs_review -> pending: that is a person's approval.
 export const AGENT_OWNED_STAGES: Stage[] = ["needs_review", "pending", "sent", "failed"];
 
 // Stages after Sent. Owned by the Conversation Agent when it is switched on
@@ -173,14 +173,40 @@ export interface ItemContact {
   /** Why the person ranks where they do, and what is known about the address. */
   why: string;
   recommended: boolean;
+  /** Who this campaign's email is written to (only when asked for with an item). */
   current: boolean;
+  /** A person typed this contact in (never verified), as opposed to one Research found. */
+  manual?: boolean;
+  /** Where the person says the contact came from, and their notes. */
+  source_detail?: string | null;
+  notes?: string | null;
+  added_at?: string | null;
+  added_by?: string | null;
+  /** The company's default contact (what the Prospects page shows). */
+  default?: boolean;
 }
 
+/** One change of the company's contacts or of who was chosen, kept for good (newest first). */
+export interface ContactHistoryEntry {
+  at: string;
+  by: string;
+  /** contact_added | default_changed | recipient_changed | recipient_chosen */
+  kind: string;
+  email?: string;
+  previous_email?: string;
+  item_id?: string;
+  campaign_id?: string;
+}
+
+/** The company's contact manager: everyone it holds, the company default, and (with an item) who that campaign's
+ *  email is written to. */
 export interface ItemContacts {
-  item_id: string;
+  item_id: string | null;
   domain: string;
-  stage: Stage;
+  name?: string | null;
+  stage: Stage | null;
   research_run_id: string | null;
+  default_email?: string | null;
   current_email: string | null;
   recommended_email: string | null;
   can_change: boolean;
@@ -188,6 +214,7 @@ export interface ItemContacts {
   /** At least one usable contact is suitable for recruiting. False = the company needs contact discovery. */
   any_suitable: boolean;
   contacts: ItemContact[];
+  history?: ContactHistoryEntry[];
 }
 
 /** What Change recipient answers: the item as it now stands (never sent, never pending). */
@@ -199,6 +226,59 @@ export type RecipientChangeResult = Partial<OutreachItem> & {
   to_email?: string | null;
 };
 
+/** A contact a person typed in for a company, and optionally the email written by hand. */
+export interface ManualContactInput {
+  name?: string;
+  position?: string;
+  email?: string;
+  linkedin_url?: string;
+  /** Where the contact came from, and notes, both said by the person. */
+  source_detail?: string;
+  notes?: string;
+  subject?: string;
+  body?: string;
+  /** Omitted: the contact becomes the recipient only when the item has none yet. */
+  select?: boolean;
+}
+
+/** A contact added to the company itself, with no campaign involved. */
+export interface CompanyContactInput {
+  name: string;
+  position: string;
+  email: string;
+  linkedin_url?: string;
+  source_detail?: string;
+  notes?: string;
+  /** Also make it the company's default contact. */
+  make_default?: boolean;
+}
+
+export interface CompanyContactResult {
+  domain: string;
+  added: boolean;
+  /** "research" or "manual": the address was already held, so nothing new was added. */
+  duplicate_of: string | null;
+  /** Another contact with the same LinkedIn profile (allowed, but worth a look). */
+  similar_to: string | null;
+  email: string;
+  unverified: boolean;
+  default: boolean;
+  domain_match: boolean;
+}
+
+/** What "Add contact & write email" answers: the card as it now stands. The contact is always unverified; the
+ *  card is never pending and nothing is sent. */
+export type ManualContactResult = Partial<OutreachItem> & Partial<DraftEditOutcome> & {
+  item_id: string;
+  added?: boolean;
+  duplicate_of?: string | null;
+  similar_to?: string | null;
+  selected?: boolean;
+  unverified?: boolean;
+  /** false when the address is on another domain than the company's (worth a second look; not an error). */
+  domain_match?: boolean;
+};
+
 export interface MessagePreview {
   subject: string;
   body: string;
@@ -206,10 +286,13 @@ export interface MessagePreview {
 }
 
 /** What the server says about the card right after a draft changed (revise, save, re-check): where it is
- *  now, whether this edit moved it to Pending, and why it stays when it does. */
+ *  now, whether the message is personalized, and what else still holds it. An edit never moves a card:
+ *  `promoted` is always false (a person's approval is the only way to Pending). */
 export interface DraftEditOutcome {
   stage: Stage;
   promoted: boolean;
+  /** An approved (Pending) email was edited, so it went back to Needs review and must be approved again. */
+  returned_to_review?: boolean;
   /** resolved | unresolved | not_applicable (the card was not held for personalization). */
   personalization: "resolved" | "unresolved" | "not_applicable";
   problems: string[];
@@ -655,6 +738,23 @@ export const outreachApi = {
   /** Make another stored contact the recipient of an unsent item. The item always returns to Needs Review. */
   changeRecipient: (itemId: string, email: string) =>
     req<RecipientChangeResult>(`/items/${itemId}/recipient`, { method: "POST", body: JSON.stringify({ email }) }),
+
+  /** The company's contact manager: every contact it holds (Research's and typed in), the default, the history. */
+  prospectContacts: (domain: string, itemId?: string) =>
+    req<ItemContacts>(`/prospects/${encodeURIComponent(domain)}/contacts${itemId ? `?item_id=${encodeURIComponent(itemId)}` : ""}`),
+
+  /** Add a contact to the company itself (unverified; a duplicate address adds nothing). Never approves or sends. */
+  addProspectContact: (domain: string, input: CompanyContactInput) =>
+    req<CompanyContactResult>(`/prospects/${encodeURIComponent(domain)}/contacts`, { method: "POST", body: JSON.stringify(input) }),
+
+  /** Make one of the company's contacts its default (what the Prospects page shows). Campaigns keep their own. */
+  setDefaultContact: (domain: string, email: string) =>
+    req<{ domain: string; default: string; changed: boolean }>(
+      `/prospects/${encodeURIComponent(domain)}/default-contact`, { method: "POST", body: JSON.stringify({ email }) }),
+
+  /** Add a contact by hand (unverified) and/or save the email as typed. Never approves, never sends. */
+  addManualContact: (itemId: string, input: ManualContactInput) =>
+    req<ManualContactResult>(`/items/${itemId}/contact`, { method: "POST", body: JSON.stringify(input) }),
 
   redraftGenericItems: (campaignId: string) =>
     req<{ checked: number; upgraded: number; still_generic: number }>(

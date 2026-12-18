@@ -13,7 +13,7 @@ describe("hold reasons", () => {
         { stage: "needs_review", hold_reasons: ["accept_all_recipient"] },
         { stage: "pending", hold_reasons: [] },
       ]),
-    ).toBe("3 prospects need review: 1 needs contact, 1 accept-all email, 2 weak research");
+    ).toBe("3 prospects need review: 1 contact needed, 1 accept-all email, 2 weak research");
   });
 
   it("tells every kind of recipient problem apart", () => {
@@ -33,7 +33,7 @@ describe("hold reasons", () => {
 
   it("names and explains every reason", () => {
     expect(Object.keys(HOLD_EXPLANATION).sort()).toEqual(Object.keys(HOLD_LABEL).sort());
-    expect(HOLD_LABEL.needs_contact).toBe("Needs contact");
+    expect(HOLD_LABEL.needs_contact).toBe("Contact needed");
     expect(HOLD_EXPLANATION.needs_contact).toContain("cannot be approved or sent");
   });
 });
@@ -50,7 +50,7 @@ describe("pending items Send would hold", () => {
       "2 pending prospects will be held at Send: 1 accept-all email, 1 recipient changed",
     );
     expect(sendBlockSummary([{ stage: "pending" }])).toBeNull();
-    expect(holdSummary(items)).toBe("1 prospect needs review: 1 needs contact");
+    expect(holdSummary(items)).toBe("1 prospect needs review: 1 contact needed");
   });
 
   it("shows how a ready recipient was cleared", () => {
@@ -74,7 +74,7 @@ describe("pending items Send would hold", () => {
 describe("run result", () => {
   it("reports how many selected companies are waiting for a contact", () => {
     const { message } = describeDiscoverResult({ needs_contact: ["id.me", "callrail.com"] });
-    expect(message).toContain("2 selected companies need a contact and were not sent to Outreach: id.me, callrail.com");
-    expect(describeDiscoverResult({ needs_contact: [] }).message).not.toContain("need a contact");
+    expect(message).toContain("2 selected companies have no contact yet and wait in Outreach's Manual Review as \"Contact needed\": id.me, callrail.com");
+    expect(describeDiscoverResult({ needs_contact: [] }).message).not.toContain("no contact yet");
   });
 });

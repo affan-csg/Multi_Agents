@@ -256,7 +256,7 @@ export function describeDiscoverResult(
   const waiting = (run.needs_contact as string[] | undefined) ?? [];
   if (waiting.length) {
     const named = waiting.slice(0, 5).join(", ") + (waiting.length > 5 ? ", …" : "");
-    parts.push(`${waiting.length} selected compan${waiting.length === 1 ? "y needs" : "ies need"} a contact and ${waiting.length === 1 ? "was" : "were"} not sent to Outreach: ${named}`);
+    parts.push(`${waiting.length} selected compan${waiting.length === 1 ? "y has" : "ies have"} no contact yet and wait${waiting.length === 1 ? "s" : ""} in Outreach's Manual Review as "Contact needed": ${named}`);
   }
 
   const held = Object.keys((run.held_for_review as Record<string, unknown> | undefined) ?? {});

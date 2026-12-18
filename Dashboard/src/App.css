@@ -6514,3 +6514,38 @@ button.ghost:hover:not(:disabled) {
   font-size: 13px;
   color: var(--text-dim);
 }
+
+/* "Add Contact & Write Email" on a Manual Review card that has nobody to write to */
+.kanban-card-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 8px;
+  padding: 4px 9px;
+  font-size: 12px;
+  font-weight: 650;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  color: var(--text);
+  cursor: pointer;
+}
+.kanban-card-action:hover,
+.kanban-card-action:focus-visible {
+  border-color: var(--accent, currentColor);
+  outline: none;
+}
+.recipient-modal .field-group input { width: 100%; }
+
+.data-table .contacts-btn {
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  padding: 6px;
+  color: var(--text-faint);
+  border-radius: var(--radius-sm);
+}
+.data-table .contacts-btn:hover,
+.data-table .contacts-btn:focus-visible {
+  background: var(--surface-hover);
+  color: var(--text);
+}

@@ -395,7 +395,7 @@ export function CompanyDetail({ runId, domain, busy, onBack, onQualify, onContac
             <HeldContacts runId={runId} domain={domain} message={withheld} />
           ) : contacts.length === 0 ? (
             <>
-              <EmptyState icon="users" message="Needs contact: none found yet. It stays here and is not sent to Outreach until one is." />
+              <EmptyState icon="users" message="Contact needed: none found yet. The company still goes to Outreach and waits in Manual Review; a contact can be added there by hand." />
               <button
                 type="button"
                 style={{ width: "100%", justifyContent: "center" }}

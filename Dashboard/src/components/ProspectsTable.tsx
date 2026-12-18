@@ -13,7 +13,10 @@ import { AssessmentSummary } from "./ResearchAssessment";
 
 const columnHelper = createColumnHelper<ImportedProspect>();
 
-export function makeColumns(runLabels: Map<string, string>, onDelete: (row: ImportedProspect) => void) {
+export function makeColumns(
+  runLabels: Map<string, string>, onDelete: (row: ImportedProspect) => void,
+  onContacts?: (row: ImportedProspect) => void,
+) {
   return [
   columnHelper.accessor((r) => r.name || r.research_domain, {
     id: "company",
@@ -75,7 +78,7 @@ export function makeColumns(runLabels: Map<string, string>, onDelete: (row: Impo
           <div className="prospect-contact-email">{row.contact_email}</div>
         </div>
       ) : (
-        <span className="cell-muted">Needs contact</span>
+        <span className="cell-muted">Contact needed</span>
       );
     },
   }),
@@ -111,6 +114,17 @@ export function makeColumns(runLabels: Map<string, string>, onDelete: (row: Impo
       const row = info.row.original;
       return (
         <div className="row-actions">
+          {onContacts && (
+            <button
+              type="button"
+              className="contacts-btn"
+              aria-label={`Contacts for ${row.name || row.research_domain}`}
+              title="Manage this company's contacts"
+              onClick={() => onContacts(row)}
+            >
+              <Icon name="users" size={16} />
+            </button>
+          )}
           <button
             type="button"
             className="delete-btn"
@@ -135,12 +149,14 @@ interface Props {
   sorting: SortingState;
   onSortingChange: (next: SortingState | ((prev: SortingState) => SortingState)) => void;
   onDelete: (row: ImportedProspect) => void;
+  /** Open the company's contact manager (found and typed-in contacts, the default). */
+  onContacts?: (row: ImportedProspect) => void;
 }
 
 /** The Prospects table. Every column has a width of its own and wraps inside it (see `.data-table--prospects`),
  *  so the targeting pills never sit on top of the contact; each row ends with its Delete action. */
-export function ProspectsTable({ prospects, loading, runLabels, sorting, onSortingChange, onDelete }: Props) {
-  const columns = useMemo(() => makeColumns(runLabels, onDelete), [runLabels, onDelete]);
+export function ProspectsTable({ prospects, loading, runLabels, sorting, onSortingChange, onDelete, onContacts }: Props) {
+  const columns = useMemo(() => makeColumns(runLabels, onDelete, onContacts), [runLabels, onDelete, onContacts]);
   const table = useReactTable({
     data: prospects,
     columns,

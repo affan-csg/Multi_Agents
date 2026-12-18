@@ -44,7 +44,7 @@ const columns = [
         <div className="cell-company">
           <Avatar name={row.name || row.domain} size="sm" />
           <div>
-            <div className="cell-company-name">{row.name || row.domain}{row.needs_contact && <span className="run-badge cell-company-badge" title="No usable contact email, so it is not sent to Outreach. Use Find contacts to search again.">Needs contact</span>}{row.existing_match && <span className="run-badge cell-company-badge" title={`Already exists${row.matched_from_run ? ` (from ${row.matched_from_run})` : ""} — not added again`}>Already exists</span>}</div>
+            <div className="cell-company-name">{row.name || row.domain}{row.needs_contact && <span className="run-badge cell-company-badge" title="No usable contact email yet. It still goes to Outreach and waits in Manual Review for a contact (found with Find contacts, or added by hand).">Contact needed</span>}{row.existing_match && <span className="run-badge cell-company-badge" title={`Already exists${row.matched_from_run ? ` (from ${row.matched_from_run})` : ""} — not added again`}>Already exists</span>}</div>
             <div className="cell-company-domain">{row.domain}</div>
           </div>
         </div>

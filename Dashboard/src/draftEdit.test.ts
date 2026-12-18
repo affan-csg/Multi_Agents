@@ -8,9 +8,17 @@ const base: DraftEditOutcome = {
 };
 
 describe("editOutcomeText", () => {
-  it("says a promoted card moved to Pending and that nothing was sent", () => {
-    const text = editOutcomeText({ ...base, stage: "pending", promoted: true, personalization: "resolved" });
-    expect(text).toMatch(/moved to Pending/);
+  it("says a personalized card still waits for a person to approve it, and that nothing was sent", () => {
+    const text = editOutcomeText({ ...base, personalization: "resolved" });
+    expect(text).toMatch(/stays in Needs review until you approve it/);
+    expect(text).toMatch(/Nothing was sent/);
+    expect(text).not.toMatch(/moved to Pending/);
+  });
+
+  it("says an edited approved email went back to Needs review and needs approving again", () => {
+    const text = editOutcomeText({ ...base, returned_to_review: true, stage: "needs_review" });
+    expect(text).toMatch(/went back to Needs review/);
+    expect(text).toMatch(/Approve it again/);
     expect(text).toMatch(/Nothing was sent/);
   });
 
@@ -37,11 +45,12 @@ describe("editOutcomeText", () => {
 describe("cardPatch", () => {
   it("takes the stage and hold reasons from the server, not from the browser", () => {
     const patch = cardPatch(
-      { ...base, stage: "pending", promoted: true, personalization: "resolved", hold_reasons: [], send_blocked: false,
-        to_email: "a@b.com" },
+      { ...base, stage: "needs_review", personalization: "resolved", hold_reasons: ["awaiting_approval"],
+        send_blocked: false, to_email: "a@b.com" },
       { subject: "S", body: "B", personalized_from: "manual_edit" },
     );
-    expect(patch).toMatchObject({ stage: "pending", hold_reasons: [], send_blocked: false, to_email: "a@b.com",
+    expect(patch).toMatchObject({ stage: "needs_review", hold_reasons: ["awaiting_approval"], send_blocked: false,
+      to_email: "a@b.com",
       subject: "S", body: "B", personalized_from: "manual_edit" });
   });
 });

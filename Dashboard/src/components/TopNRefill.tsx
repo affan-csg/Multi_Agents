@@ -14,7 +14,7 @@ interface Props {
   onDone: (message: string) => void;
 }
 
-/** Offers the next-ranked companies for the Top N places that "Needs contact" companies left empty.
+/** Offers, only when a person chooses it, the next-ranked companies beside the "Contact needed" ones (which stay in the selection and go on to Outreach).
  *  Nothing is added and nothing is searched until the person confirms in the dialog, which shows every
  *  replacement and what each could cost in Hunter searches first. Renders nothing when no place is empty. */
 export function TopNRefill({ runId, onSearchStarted, onDone }: Props) {
@@ -91,9 +91,10 @@ function RefillDialog({ runId, plan, onClose, onSearchStarted, onDone }: Props &
       <div className="confirm-modal topn-refill-modal" onClick={(e) => e.stopPropagation()}>
         <h3>Fill the empty Top N places</h3>
         <p>
-          {plan.needs_contact.length === 1 ? "This company has" : "These companies have"} no usable email and keep their
-          place: {plan.needs_contact.join(", ")}. The original selection is not changed; the companies below are added
-          beside it.
+          {plan.needs_contact.length === 1 ? "This company has" : "These companies have"} no usable email yet
+          (they stay in the selection and wait in Outreach's Manual Review for a contact): {plan.needs_contact.join(", ")}.
+          If you would rather also work further down the ranking, the companies below can be added beside the selection,
+          which is not changed.
         </p>
         <table className="topn-refill-table">
           <thead>

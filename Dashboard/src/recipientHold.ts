@@ -15,7 +15,7 @@ export type HoldReason =
 export type RecipientStatus = "valid" | "unverified" | "missing";
 
 export const HOLD_LABEL: Record<HoldReason, string> = {
-  needs_contact: "Needs contact",
+  needs_contact: "Contact needed",
   invalid_recipient: "Invalid email",
   accept_all_recipient: "Accept-all email",
   unknown_recipient: "Unverified email",
@@ -28,7 +28,7 @@ export const HOLD_LABEL: Record<HoldReason, string> = {
 
 export const HOLD_EXPLANATION: Record<HoldReason, string> = {
   needs_contact:
-    "There is no contact email for this company, so it cannot be approved or sent. Run contact discovery in Research, then import the run again.",
+    "There is no contact for this company yet. Use Add contact & write email to add who you will write to (and write the email yourself); until then it cannot be approved or sent.",
   invalid_recipient:
     "The stored email address is invalid, so it cannot be approved or sent. Find another contact in Research, then import the run again.",
   accept_all_recipient:

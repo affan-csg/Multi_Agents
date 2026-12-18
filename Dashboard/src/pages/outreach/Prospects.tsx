@@ -8,6 +8,7 @@ import { ProspectsTable } from "../../components/ProspectsTable";
 import { RunOverlay } from "../../components/RunOverlay";
 import { ConfirmModal } from "../../components/ConfirmModal";
 import { DeleteConfirmModal } from "../../components/DeleteConfirmModal";
+import { ContactManagerModal } from "../../components/ContactManagerModal";
 import { deleteErrorMessage, prospectDeleteSummary, prospectDeletedText } from "../../deleteCompany";
 import { invalidate } from "../../hooks/useCachedFetch";
 import {
@@ -32,6 +33,8 @@ export function Prospects() {
   const runs = runsData ?? [];
   const runLabels = useMemo(() => new Map(runs.map((r) => [r.run_id, r.label || r.run_id])), [runs]);
   const [deleteTarget, setDeleteTarget] = useState<ImportedProspect | null>(null);
+  // The company whose contact manager is open: the default shown in the table follows what is chosen there.
+  const [contactsFor, setContactsFor] = useState<ImportedProspect | null>(null);
   const [deletePlan, setDeletePlan] = useState<{ domain: string; plan: ProspectDeletePlan | null; error: string | null }>(
     { domain: "", plan: null, error: null });
   const [deletingProspect, setDeletingProspect] = useState(false);
@@ -147,14 +150,14 @@ export function Prospects() {
                 `${blocked.length > 5 ? ", …" : ""}).`
               : "";
             const excludedNote = blockedNote + (excluded.length
-              ? ` ${excluded.length} not added, needs contact or not ready: ${excluded.map((e) => e.name).join(", ")}.`
+              ? ` ${excluded.length} not added (Research did not hand them over): ${excluded.map((e) => e.name).join(", ")}.`
               : "");
             if (imported === 0) {
               setImportResult({
                 tone: "warning",
                 message: `No prospects imported from "${runLabel}" for tier(s) ${selectedTiers.join(", ") || "(none)"}. `
-                  + "Either no companies in this run scored in those tiers, or none of the matching companies have a contact email yet "
-                  + "(contact discovery is a separate step from scoring)."
+                  + "Either no companies in this run scored in those tiers, or none of the matching companies were selected "
+                  + "for Outreach by the run's Top N (a missing contact email does not matter)."
                   + excludedNote,
               });
             } else {
@@ -389,11 +392,21 @@ export function Prospects() {
             sorting={sorting}
             onSortingChange={setSorting}
             onDelete={openDelete}
+            onContacts={setContactsFor}
           />
         )}
       </div>
 
       {activeJob && busy && <RunOverlay job={activeJob} />}
+
+      {contactsFor && (
+        <ContactManagerModal
+          domain={contactsFor.research_domain}
+          companyName={contactsFor.name || contactsFor.research_domain}
+          onClose={() => setContactsFor(null)}
+          onContactsChanged={() => { invalidate("prospects"); invalidate("campaign-items"); }}
+        />
+      )}
 
       {deleteTarget && (
         <DeleteConfirmModal

@@ -174,7 +174,7 @@ describe("prospects table", () => {
   });
 
   it("still says when there is no contact", () => {
-    expect(table([prospect({ contact_email: null, contact_name: null })])).toContain("Needs contact");
+    expect(table([prospect({ contact_email: null, contact_name: null })])).toContain("Contact needed");
   });
 
   it("marks every column so each can keep its own width, and the actions column is last", () => {
@@ -195,9 +195,13 @@ describe("prospects table", () => {
       const cols = makeColumns(new Map(), (row) => calls.push(row.research_domain));
       const actions = cols.find((c) => c.id === "actions")!;
       expect(actions).toBeTruthy();
-      const cell = (actions as unknown as { cell: (i: { row: { original: ImportedProspect } }) => { props: { children: { props: { onClick: () => void } } } } })
+      type Button = { props: { onClick: () => void; "aria-label"?: string } };
+      const cell = (actions as unknown as { cell: (i: { row: { original: ImportedProspect } }) => { props: { children: unknown } } })
         .cell({ row: { original: rows[1] } });
-      cell.props.children.props.onClick();
+      const buttons = ([cell.props.children].flat().filter(Boolean) as Button[]);
+      const del = buttons.find((b) => String(b.props["aria-label"]).startsWith("Delete"))!;
+      expect(del).toBeTruthy();
+      del.props.onClick();
       expect(calls).toEqual(["beta.com"]);
     });
   });

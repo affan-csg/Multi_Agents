@@ -30,8 +30,8 @@ function labels(reasons: string[]): string {
 
 /** One sentence for the outcome, or null when the edit changed nothing about where the card stands. */
 export function editOutcomeText(outcome: DraftEditOutcome): string | null {
-  if (outcome.promoted) {
-    return "Personalization is resolved, so this moved to Pending. Nothing was sent: sending still needs “Send pending”.";
+  if (outcome.returned_to_review) {
+    return "You changed an approved email, so it went back to Needs review. Approve it again before it can be sent. Nothing was sent.";
   }
   if (outcome.personalization === "unresolved") {
     const why = outcome.problem_messages.length ? outcome.problem_messages.join("; ") : "it is not personalized yet";
@@ -39,6 +39,9 @@ export function editOutcomeText(outcome: DraftEditOutcome): string | null {
   }
   if (outcome.personalization === "resolved" && outcome.still_held_for.length) {
     return `The message is personalized, but it stays in Needs review for another reason: ${labels(outcome.still_held_for)}.`;
+  }
+  if (outcome.personalization === "resolved") {
+    return "Saved. The message is personalized, but it stays in Needs review until you approve it. Nothing was sent.";
   }
   return null;
 }

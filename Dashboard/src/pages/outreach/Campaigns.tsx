@@ -212,12 +212,12 @@ export function Campaigns({ onOpenCampaign }: Props) {
           <h3 className="card-title">"{excludedNotice.campaignName}" created</h3>
           <p className="warning-text" style={{ marginTop: 4 }}>
             {excludedNotice.excluded.length} Tier A/B compan{excludedNotice.excluded.length === 1 ? "y was" : "ies were"} left
-            out because {excludedNotice.excluded.length === 1 ? "it needs" : "they need"} a contact:
+            out because Research did not hand {excludedNotice.excluded.length === 1 ? "it" : "them"} over:
           </p>
           <ul style={{ marginTop: 8, marginBottom: 12, paddingLeft: 20 }}>
             {excludedNotice.excluded.map((e) => (
               <li key={e.domain} className="warning-text">
-                {e.name}: needs contact, so it was not added to the campaign.
+                {e.name}: not ready, so it was not added to the campaign.
               </li>
             ))}
           </ul>

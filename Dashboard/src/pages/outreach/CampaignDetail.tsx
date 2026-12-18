@@ -12,6 +12,7 @@ import {
   type JobSnapshot,
   type MessagePreview,
   type OutreachItem,
+  type ManualContactResult,
   type RecipientChangeResult,
   type ReplyIntent,
   type Stage,
@@ -25,6 +26,9 @@ import {
 } from "../../recipientHold";
 import { ConfirmModal } from "../../components/ConfirmModal";
 import { ChangeRecipientModal } from "../../components/ChangeRecipientModal";
+import { AddContactModal } from "../../components/AddContactModal";
+import { ContactManagerModal } from "../../components/ContactManagerModal";
+import { needsContact } from "../../manualContact";
 import { verificationLabel } from "../../components/RecipientContacts";
 import { cardPatch, editOutcomeText, isError as editNeedsWork } from "../../draftEdit";
 import { routeToPath } from "../../router";
@@ -177,6 +181,10 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
   const [sendNote, setSendNote] = useState<string | null>(null);
   const [approving, setApproving] = useState(false);
   const [changingRecipient, setChangingRecipient] = useState(false);
+  // "Add contact & write email" for a card with nobody to write to (opened from the card or from its drawer).
+  const [addingContactFor, setAddingContactFor] = useState<OutreachItem | null>(null);
+  // The company's contact manager, opened for one campaign email (choose its recipient, add contacts, set the default).
+  const [managingContactsFor, setManagingContactsFor] = useState<OutreachItem | null>(null);
   const [adding, setAdding] = useState(false);
 
   const [campaignScheduleOpen, setCampaignScheduleOpen] = useState(false);
@@ -711,6 +719,27 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
     invalidate("outreach-analytics");
   }
 
+  // A person typed a contact and/or wrote the email by hand. The server already saved it on the existing prospect
+  // and item (unverified, still Manual Review, nothing approved or sent); mirror what it says without a reload.
+  function handleManualContactSaved(result: ManualContactResult) {
+    const keys: (keyof OutreachItem)[] = [
+      "stage", "to_email", "subject", "body", "personalized_from", "recipient", "recipient_status", "verification",
+      "recipient_approved", "send_blocked", "hold_reasons", "recipient_name", "recipient_position",
+      "recipient_suitable", "recipient_why", "recipient_chosen_by_person",
+    ];
+    const fields = Object.fromEntries(keys.filter((k) => k in result).map((k) => [k, result[k]])) as Partial<OutreachItem>;
+    setSelected((cur) => (cur && cur.item_id === result.item_id ? { ...cur, ...fields } : cur));
+    if (selected?.item_id === result.item_id && result.subject != null && result.body != null) {
+      setPreview({ subject: result.subject, body: result.body, personalized_from: result.personalized_from ?? "manual_edit" });
+    }
+    patch<OutreachItem[]>(`campaign-items:${campaignId}`, (cur) =>
+      (cur ?? []).map((i) => (i.item_id === result.item_id ? { ...i, ...fields } : i)),
+    );
+    invalidate(`campaign-items:${campaignId}`);
+    invalidate("prospects");
+    invalidate("outreach-analytics");
+  }
+
   async function handleApprove() {
     if (!selected) return;
     setApproving(true);
@@ -735,8 +764,8 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
     }
   }
 
-  // A contact found after the campaign was made: import the run again, then this
-  // drafts items for the newly contactable companies. It sends nothing.
+  // Companies imported (or re-imported) after the campaign was made: this drafts an item for each one that has none
+  // yet, with or without a contact (one without waits in Manual Review as "Contact needed"). It sends nothing.
   async function handleAddProspects() {
     if (!campaign?.research_run_id) return;
     setAdding(true);
@@ -751,7 +780,7 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
       setBulkRedraftResult(
         added
           ? `Added ${added} prospect${added === 1 ? "" : "s"}. Nothing was sent.`
-          : "Nothing to add: every imported company with a usable email is already in a campaign. To pick up new contacts, import the run again from Prospects first.",
+          : "Nothing to add: every imported company of this run already has an item in a campaign. To bring in more companies or newly found contacts, import the run again from Prospects first.",
       );
       invalidate(`campaign-items:${campaignId}`);
       invalidate("prospects");
@@ -1235,12 +1264,12 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
                           <Avatar name={prospect?.name || item.research_domain} size="sm" />
                           <div className="kanban-card-headtext">
                             <div className="cell-company-name">{prospect?.name || item.research_domain}</div>
-                            <div className="cell-company-domain">{item.to_email || "Needs contact"}</div>
+                            <div className="cell-company-domain">{item.to_email || "Contact needed"}</div>
                           </div>
                         </div>
                         <div className="kanban-card-row2">
-                          {prospect?.contact_name && (
-                            <span className="kanban-card-contact">{prospect.contact_name}</span>
+                          {(item.recipient_name ?? prospect?.contact_name) && (
+                            <span className="kanban-card-contact">{item.recipient_name ?? prospect?.contact_name}</span>
                           )}
                           <span className="kanban-source-chip">Research Agent</span>
                         </div>
@@ -1278,6 +1307,20 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
                         })()}
                         {item.subject && <div className="kanban-card-subject">{item.subject}</div>}
                         {item.error && <div className="kanban-card-error">{item.error}</div>}
+                        {needsContact(item) && (
+                          // a span, not a button: the card itself is one
+                          <span
+                            role="button"
+                            tabIndex={0}
+                            className="kanban-card-action"
+                            onClick={(e) => { e.stopPropagation(); setAddingContactFor(item); }}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" || e.key === " ") { e.preventDefault(); e.stopPropagation(); setAddingContactFor(item); }
+                            }}
+                          >
+                            <Icon name="users" size={12} /> Add Contact &amp; Write Email
+                          </span>
+                        )}
                       </button>
                     );
                   })}
@@ -1349,9 +1392,9 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
               <p className="hint">
                 This is a generic template — every attempt to personalize it failed, including a live web
                 search for more information. Click "Re-draft" to try again (useful if the prospect has since
-                been qualified or re-imported with fresh research), or write it yourself with "Edit". When the
-                message is genuinely about this company and nothing else holds the card, it moves to Pending
-                by itself; it is never sent until you click "Send pending".
+                been qualified or re-imported with fresh research), or write it yourself with "Edit". A better
+                message never moves the card by itself: you approve it, and it is never sent until you click
+                "Send pending".
               </p>
             )}
             {isLiveDraft && selected.stage === "needs_review" && selected.personalized_from === "revision" &&
@@ -1361,7 +1404,7 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
                 <button type="button" className="link-button" onClick={handleRecheck} disabled={rechecking}>
                   {rechecking ? "Checking…" : "Check it again"}
                 </button>{" "}
-                — it moves to Pending only if the message is personalized and nothing else holds the card.
+                — it only reports whether the message is personalized and what else holds the card; you still approve it.
               </p>
             )}
             {editNote && editNote.itemId === selected.item_id && (
@@ -1401,8 +1444,8 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
                 {editMode === "text" ? (
                   <>
                     <p className="hint">
-                      Saved exactly as typed. A card held only because personalization failed moves to Pending when
-                      this is a real message about the company; any other reason keeps it in Needs review.
+                      Saved exactly as typed. Saving never approves it: the card stays in Needs review until you
+                      approve it.
                     </p>
                     <input
                       type="text"
@@ -1582,11 +1625,22 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
                         )}
                       </>
                     ) : (
-                      <p className="hint">No contact on file. This company needs contact discovery.</p>
+                      <p className="hint">
+                        Contact needed. No contact is on file for this company: add one and write the email yourself,
+                        or run contact discovery in Research and import the run again.
+                      </p>
                     )}
                     <div className="action-row">
+                      {needsContact(selected) && (
+                        <button type="button" className="mint" onClick={() => setAddingContactFor(selected)}>
+                          <Icon name="users" size={14} /> Add Contact &amp; Write Email
+                        </button>
+                      )}
                       <button type="button" onClick={() => setChangingRecipient(true)}>
                         <Icon name="users" size={14} /> Change recipient
+                      </button>
+                      <button type="button" onClick={() => setManagingContactsFor(selected)}>
+                        <Icon name="users" size={14} /> Manage contacts
                       </button>
                     </div>
                   </div>
@@ -1973,6 +2027,31 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
           </div>
         );
       })()}
+
+      {addingContactFor && (
+        <AddContactModal
+          item={addingContactFor}
+          companyName={prospectByDomain.get(addingContactFor.research_domain)?.name || addingContactFor.research_domain}
+          onClose={() => setAddingContactFor(null)}
+          onSaved={handleManualContactSaved}
+        />
+      )}
+
+      {managingContactsFor && (
+        <ContactManagerModal
+          domain={managingContactsFor.research_domain}
+          companyName={prospectByDomain.get(managingContactsFor.research_domain)?.name || managingContactsFor.research_domain}
+          item={managingContactsFor}
+          onClose={() => setManagingContactsFor(null)}
+          onRecipientChanged={(result) => {
+            if ("changed" in result) handleRecipientChanged(result);
+            else handleManualContactSaved(result);
+            // the dialog keeps working on the card as it now stands
+            setManagingContactsFor((cur) => (cur ? { ...cur, to_email: result.to_email ?? cur.to_email } : cur));
+          }}
+          onContactsChanged={() => { invalidate("prospects"); invalidate(`campaign-items:${campaignId}`); }}
+        />
+      )}
 
       {changingRecipient && selected && (
         <ChangeRecipientModal
