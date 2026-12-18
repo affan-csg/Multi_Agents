@@ -12,7 +12,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
-from . import db, recipients
+from . import db, draft_review, recipients
 from .channels import SendError, send as send_via_channel, sender_identity
 from .config import Config
 from .db import SupabaseConn
@@ -104,6 +104,8 @@ def send_campaign(
                 subject=draft.subject, body=draft.body,
                 personalized_from=draft.personalized_from, to_email=prospect.contact_email,
             )
+            if getattr(draft, "failure", None):
+                draft_review.record_draft_failure(conn, item.item_id, draft.failure, source="send_time")
 
         # Resolve once and use the same value for the send and the stored
         # sender, so analytics attribute the email to the mailbox that

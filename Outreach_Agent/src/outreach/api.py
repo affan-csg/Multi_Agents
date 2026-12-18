@@ -24,7 +24,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 from .automation.routes import router as automation_router
-from . import (db, draft_review, export_excel, ingest, manual_contact, personalize, pipeline, prospect_delete,
+from . import (db, draft_quality, draft_review, export_excel, ingest, llm, manual_contact, personalize, pipeline, prospect_delete,
                recipient_change, recipients)
 from .calendly import db as calendly_db
 from .calendly.routes import router as calendly_router
@@ -959,9 +959,20 @@ def campaign_items(campaign_id: str) -> list[dict[str, Any]]:
         # still what holds it; every other item is read without it.
         edited = [i.item_id for i in items
                   if i.stage == "needs_review" and i.personalized_from in draft_review.EDITED_SOURCES]
-        history = db.events_by_item(conn, edited) if edited else {}
+        # An unsent item still on the generic template also reads its history: the recorded reason the
+        # model could not personalize it (``draft_failure``: no key, quota, auth, outage, no research ...).
+        generic = [i.item_id for i in items
+                   if i.stage in ("needs_review", "pending") and i.personalized_from == "template_only"]
+        history = db.events_by_item(conn, edited + generic) if (edited or generic) else {}
+        # The recorded automatic quality check of every unsent draft (one batched read of only those events):
+        # warnings shown beside the draft. Information only -- it holds, approves and sends nothing.
+        quality = draft_quality.quality_by_item(
+            conn, [i.item_id for i in items if i.stage in ("needs_review", "pending")])
         return [{**i.model_dump(mode="json"),
-                 **_recipient_view(i, prospects.get(i.research_domain), moves.get(i.item_id), history.get(i.item_id))}
+                 **_recipient_view(i, prospects.get(i.research_domain), moves.get(i.item_id), history.get(i.item_id)),
+                 **({"draft_failure": draft_review.latest_draft_failure(history.get(i.item_id, []))}
+                    if i.item_id in generic else {}),
+                 **({"draft_quality": quality[i.item_id]} if quality.get(i.item_id) else {})}
                 for i in items]
     finally:
         conn.close()
@@ -1045,7 +1056,8 @@ def item_preview(item_id: str) -> dict[str, Any]:
         # A draft a person started by hand (a subject without a body, or the reverse) is shown as it is, never
         # replaced by a generated one.
         if (item.subject and item.body) or item.personalized_from == draft_review.MANUAL:
-            return {"subject": item.subject or "", "body": item.body or "", "personalized_from": item.personalized_from}
+            return {"subject": item.subject or "", "body": item.body or "", "personalized_from": item.personalized_from,
+                    "draft_quality": draft_quality.quality_by_item(conn, [item_id]).get(item_id)}
         prospect = db.get_prospect(conn, item.research_domain)
         if not prospect:
             raise HTTPException(404, f"no cached prospect for {item.research_domain}")
@@ -1055,7 +1067,10 @@ def item_preview(item_id: str) -> dict[str, Any]:
             conn, item_id, subject=draft.subject, body=draft.body,
             personalized_from=draft.personalized_from,
         )
-        return {"subject": draft.subject, "body": draft.body, "personalized_from": draft.personalized_from}
+        if _failure_of(draft):
+            draft_review.record_draft_failure(conn, item_id, draft.failure, source="draft")
+        return {"subject": draft.subject, "body": draft.body, "personalized_from": draft.personalized_from,
+                "draft_failure": _failure_detail(draft)}
     finally:
         conn.close()
 
@@ -1092,9 +1107,20 @@ def revise_item(item_id: str, req: ReviseRequest) -> dict[str, Any]:
             draft = personalize.revise_message(
                 cfg, prospect, current_subject=item.subject, current_body=item.body,
                 instruction=req.instruction, learning_context=combined_ctx,
+                siblings=draft_quality.siblings_for(conn, item.campaign_id, exclude_item_id=item_id),
             )
         except RuntimeError as exc:
+            # The revision failed: the draft is untouched. Keep the reason on the item's trail.
+            failure = llm.last_failure()
+            if failure:
+                draft_review.record_draft_failure(conn, item_id, failure, source="revise", kept_existing_draft=True)
             raise HTTPException(502, str(exc))
+        if not getattr(draft, "applied", True):
+            # The requested change would have added a claim the research or the approved CSG positioning does not
+            # support: nothing was changed, and the reviewer is told why. Not an error, not an edit.
+            return {"subject": item.subject, "body": item.body, "personalized_from": item.personalized_from,
+                    "applied": False, "note": draft.note, "stage": item.stage,
+                    "draft_quality": draft_quality.quality_by_item(conn, [item_id]).get(item_id)}
         before_subject, before_body = item.subject, item.body
         db.update_item_fields(
             conn, item_id, subject=draft.subject, body=draft.body,
@@ -1112,7 +1138,9 @@ def revise_item(item_id: str, req: ReviseRequest) -> dict[str, Any]:
             pass  # learning write failure must never break the revise response
         settled = draft_review.settle_after_edit(
             conn, cfg, item, prospect, subject=draft.subject, body=draft.body, source="revise")
+        _record_quality(conn, cfg, item_id, prospect, draft, source="revise")
         return {"subject": draft.subject, "body": draft.body, "personalized_from": draft.personalized_from,
+                "applied": True, "note": getattr(draft, "note", "") or "",
                 **_edit_result(conn, item_id, prospect, settled)}
     finally:
         conn.close()
@@ -1122,9 +1150,39 @@ def _edit_result(conn: Any, item_id: str, prospect: Any, settled: draft_review.S
     """What the Dashboard needs right after a draft changed: the item's stage now, whether this edit moved
     it, why it stays when it does, and its current hold reasons -- so the card is right without a reload."""
     item = db.get_item(conn, item_id)
-    events = db.list_events(conn, item_id) if item.personalized_from in draft_review.EDITED_SOURCES else []
+    all_events = db.list_events(conn, item_id)
+    events = all_events if item.personalized_from in draft_review.EDITED_SOURCES else []
     moves = db.pending_moves_by_item(conn, [item_id]).get(item_id) if item.stage == "pending" else None
-    return {**settled.as_dict(), "to_email": item.to_email, **_recipient_view(item, prospect, moves, events)}
+    return {**settled.as_dict(), "to_email": item.to_email, "draft_quality": draft_quality.latest(all_events),
+            **_recipient_view(item, prospect, moves, events)}
+
+
+def _record_quality(conn: Any, cfg: Any, item_id: str, prospect: Any, draft: Any, *, source: str) -> None:
+    """Keep the automatic quality check of the draft now stored on the item. Uses the check the drafter already made
+    (it saw the campaign's other drafts), or makes one for text that did not come from the drafter. Information only;
+    a failure here never fails the edit."""
+    try:
+        item = db.get_item(conn, item_id)
+        report = getattr(draft, "quality", None)
+        styles = getattr(draft, "styles", None)
+        if report is None or getattr(draft, "personalized_from", None) == "revision":
+            draft_quality.check_and_record(conn, cfg, item, prospect, item.subject, item.body, source=source)
+        else:
+            draft_quality.record(conn, item_id, report, source=source, repaired=bool(getattr(draft, "repaired", False)),
+                                 **({"opening_style": styles[0], "cta_style": styles[1]} if styles else {}))
+    except Exception:  # pragma: no cover - bookkeeping must never fail an edit
+        logger.exception("could not record the draft quality check for %s", item_id)
+
+
+def _redraft_context(conn: Any, item: Any) -> tuple[Any, Any]:
+    """(styles to avoid, previous draft) for a redraft: the opening/ask styles recorded for the draft being replaced
+    and its text, so the new one reads differently. (None, None) when nothing was recorded or there is no real draft."""
+    last = draft_quality.latest(db.events_by_item(conn, [item.item_id], event_type=draft_quality.QUALITY_EVENT)
+                                .get(item.item_id, []))
+    avoid = (last.get("opening_style"), last.get("cta_style")) if last and last.get("opening_style") else None
+    previous = ((item.subject, item.body) if (item.subject or "").strip() and (item.body or "").strip()
+                and item.personalized_from != "template_only" else None)
+    return avoid, previous
 
 
 @app.post("/items/{item_id}/draft")
@@ -1170,7 +1228,12 @@ def _store_typed_draft(conn: Any, item: Any, prospect: Any, subject: str, body: 
         )
     except Exception:
         pass  # learning write failure must never break the save
-    return draft_review.settle_after_edit(conn, cfg, item, prospect, subject=subject, body=body, source="manual")
+    settled = draft_review.settle_after_edit(conn, cfg, item, prospect, subject=subject, body=body, source="manual")
+    try:
+        draft_quality.check_and_record(conn, cfg, db.get_item(conn, item.item_id), prospect, subject, body, source="manual")
+    except Exception:  # pragma: no cover - bookkeeping must never fail a save
+        logger.exception("could not record the draft quality check for %s", item.item_id)
+    return settled
 
 
 @app.post("/items/{item_id}/contact")
@@ -1237,8 +1300,14 @@ def recheck_draft(item_id: str) -> dict[str, Any]:
         prospect = db.get_prospect(conn, item.research_domain)
         if not prospect:
             raise HTTPException(404, f"no cached prospect for {item.research_domain}")
+        cfg = load_config()
         settled = draft_review.settle_after_edit(
-            conn, load_config(), item, prospect, subject=item.subject, body=item.body, source="recheck")
+            conn, cfg, item, prospect, subject=item.subject, body=item.body, source="recheck")
+        try:
+            draft_quality.check_and_record(conn, cfg, item, recipients.for_item(prospect, item), item.subject, item.body,
+                                           source="recheck")
+        except Exception:  # pragma: no cover - bookkeeping must never fail a re-check
+            logger.exception("could not record the draft quality check for %s", item_id)
         return {"subject": item.subject, "body": item.body, "personalized_from": item.personalized_from,
                 **_edit_result(conn, item_id, prospect, settled)}
     finally:
@@ -1246,16 +1315,22 @@ def recheck_draft(item_id: str) -> dict[str, Any]:
 
 
 def _place_after_redraft(conn: Any, item: Any, prospect: Any, personalized_from: str,
-                         subject: Optional[str] = None, body: Optional[str] = None) -> str:
+                         subject: Optional[str] = None, body: Optional[str] = None, *,
+                         keep_recipient: bool = False) -> str:
     """Put the current recipient on a redrafted item and keep its stage safe; returns the stage.
 
     A redraft never moves an item to ``pending``, whatever the new text or the recipient: only a person's
     approval does (``POST /items/{id}/approve``). An item already ``pending`` falls back to ``needs_review``
     when its recipient disappeared or changed, or when the new draft is not the text that was approved; any
-    other item stays where it is."""
+    other item stays where it is.
+
+    ``keep_recipient``: a failed redraft left the previous draft untouched, and that draft is addressed to the
+    previous recipient -- so ``to_email`` is not rewritten either (the board keeps showing "recipient changed"
+    until a person re-drafts or changes the recipient). The safety fall-back to ``needs_review`` still applies."""
     recipient = recipients.address(prospect)
     changed = bool(item.to_email) and (recipient is None or not recipients.same_address(item.to_email, recipient))
-    db.update_item_fields(conn, item.item_id, to_email=recipient)
+    if not keep_recipient:
+        db.update_item_fields(conn, item.item_id, to_email=recipient)
     if item.stage == "pending" and (recipient is None or changed):
         db.set_stage(conn, item.item_id, "needs_review", actor="system",
                      detail={"reason": "the recipient has no usable contact email any more" if recipient is None
@@ -1264,6 +1339,27 @@ def _place_after_redraft(conn: Any, item: Any, prospect: Any, personalized_from:
     if draft_review.send_back_if_edited(conn, item, subject=subject, body=body, source="redraft"):
         return "needs_review"
     return item.stage
+
+
+def _failure_of(draft: Any) -> Any:
+    """The ``llm.LlmFailure`` explaining a template draft, or None (also for a draft object without one)."""
+    return getattr(draft, "failure", None)
+
+
+def _failure_detail(draft: Any) -> Optional[dict[str, Any]]:
+    failure = _failure_of(draft)
+    return failure.as_detail() if failure else None
+
+
+def _keeps_existing_draft(item: Any, draft: Any) -> bool:
+    """True when a redraft FAILED (the model could not answer: no key, rejected key, quota, rate limit, outage,
+    empty or unparseable answer) and the item already has a subject and body. The previous text is then kept
+    exactly as it is -- a temporary provider failure must never replace a useful draft with the generic
+    template. An item with no draft yet (a first draft), or a prospect with no research to write from
+    (``no_research_data``, which is not a provider failure), still gets the template as before."""
+    failure = _failure_of(draft)
+    return bool(failure and failure.code != "no_research_data"
+                and (item.subject or "").strip() and (item.body or "").strip())
 
 
 @app.post("/items/{item_id}/redraft")
@@ -1278,11 +1374,12 @@ def redraft_item(item_id: str) -> dict[str, Any]:
     up a freshly-enriched description/open_reqs -- re-running the draft now
     can produce a personalized one.
 
-    Passes use_web_search=True: unlike campaign creation, a manual redraft is
-    a single, deliberate, user-initiated action, so it's worth spending a
-    live web-search call to have the LLM go find more information about the
-    company when nothing is cached locally, rather than settling for the
-    static template immediately (see personalize.draft_message's tier 3).
+    It works only from what Research cached for the company (there is no
+    web-search tier: nothing is looked up that Research did not record). When
+    the model cannot answer (no key, exhausted quota, an outage ...) the item's
+    existing subject and body are KEPT exactly as they were (``kept_existing_draft``
+    is true) and the response says why in ``draft_failure``; a temporary provider
+    failure never replaces a useful draft with the generic template.
 
     A redraft never approves the item and never moves it to pending, however
     good the new draft is: an item in needs_review stays there until a person
@@ -1314,11 +1411,27 @@ def redraft_item(item_id: str) -> dict[str, Any]:
         optimization_ctx = fetch_optimization_context_safely(conn)
         combined_ctx = "\n\n".join(c for c in (learning_ctx, optimization_ctx) if c) or None
         before_subject, before_body = item.subject, item.body
-        draft = personalize.draft_message(cfg, prospect, use_web_search=True, learning_context=combined_ctx)
+        avoid, previous = _redraft_context(conn, item)
+        draft = personalize.draft_message(
+            cfg, prospect, learning_context=combined_ctx, avoid=avoid, previous=previous,
+            siblings=draft_quality.siblings_for(conn, item.campaign_id, exclude_item_id=item_id))
+        if _keeps_existing_draft(item, draft):
+            # Failed redraft: the previous subject, body and source stay exactly as they were; only the reason
+            # is recorded (event) and returned. Stage safeguards are unchanged (nothing is approved or promoted).
+            draft_review.record_draft_failure(conn, item_id, draft.failure, source="redraft", kept_existing_draft=True)
+            stage = _place_after_redraft(conn, item, prospect, item.personalized_from or "",
+                                         item.subject, item.body, keep_recipient=True)
+            return {
+                "subject": item.subject, "body": item.body, "personalized_from": item.personalized_from,
+                "to_email": item.to_email, "stage": stage,
+                "draft_failure": _failure_detail(draft), "kept_existing_draft": True,
+            }
         db.update_item_fields(
             conn, item_id, subject=draft.subject, body=draft.body,
             personalized_from=draft.personalized_from,
         )
+        if _failure_of(draft):
+            draft_review.record_draft_failure(conn, item_id, draft.failure, source="redraft")
         try:
             from .learning.db import record_draft_edit
             record_draft_edit(
@@ -1330,10 +1443,14 @@ def redraft_item(item_id: str) -> dict[str, Any]:
         except Exception:
             pass  # learning write failure must never break the redraft response
         stage = _place_after_redraft(conn, item, prospect, draft.personalized_from, draft.subject, draft.body)
+        _record_quality(conn, cfg, item_id, prospect, draft, source="redraft")
         return {
             "subject": draft.subject, "body": draft.body, "personalized_from": draft.personalized_from,
             "to_email": recipients.address(prospect),
             "stage": stage,
+            "draft_failure": _failure_detail(draft),
+            "kept_existing_draft": False,
+            "draft_quality": draft_quality.quality_by_item(conn, [item_id]).get(item_id),
         }
     finally:
         conn.close()
@@ -1343,16 +1460,19 @@ def redraft_item(item_id: str) -> dict[str, Any]:
 def redraft_generic_items(campaign_id: str) -> dict[str, Any]:
     """Bulk version of /items/{item_id}/redraft: re-drafts every pending or
     needs-review item in the campaign that's still on a 'template_only'
-    generic draft, using each item's current cached prospect data (and, same
-    as the single-item redraft, a live web-search-augmented LLM call when
-    nothing cached is enough -- see personalize.draft_message's tier 3).
-    Items that are already personalized (or already sent) are left
-    untouched, so a search call is only ever spent on items that are still
-    stuck on the static template -- not the whole campaign. No item is ever
-    moved to pending by a redraft, however good its new draft is: a person
-    approves each one (see /items/{item_id}/redraft's docstring).
-    Returns how many were upgraded vs. still generic (every tier, including
-    web search, still failed to produce a usable draft)."""
+    generic draft, using each item's current cached prospect data (the same
+    single-model drafting as the single-item redraft; nothing is looked up
+    that Research did not record). Items that are already personalized (or
+    already sent) are left untouched, so a model call is only ever spent on
+    items that are still stuck on the static template -- not the whole
+    campaign. No item is ever moved to pending by a redraft, however good its
+    new draft is: a person approves each one (see /items/{item_id}/redraft's
+    docstring). A failed redraft leaves that item's existing text untouched
+    (counted in ``kept_existing``). Returns how many were upgraded vs. still generic, and
+    ``failures``: why the still-generic ones stayed generic, as a count per
+    failure code (no_key, quota_daily, auth, rate_limited, unavailable,
+    unparseable, no_research_data ...) with one readable ``failure_message``
+    per code."""
     conn = db.connect()
     try:
         if not db.get_campaign(conn, campaign_id):
@@ -1373,17 +1493,37 @@ def redraft_generic_items(campaign_id: str) -> dict[str, Any]:
         combined_ctx = "\n\n".join(c for c in (learning_ctx, optimization_ctx) if c) or None
         upgraded = 0
         still_generic = 0
+        failures: dict[str, int] = {}
+        failure_message: dict[str, str] = {}
+        kept_existing = 0
         for item in items:
             prospect = recipients.for_item(db.get_prospect(conn, item.research_domain), item)
             if not prospect:
                 continue
             before_subject, before_body = item.subject, item.body
-            draft = personalize.draft_message(cfg, prospect, use_web_search=True, learning_context=combined_ctx)
+            avoid, previous = _redraft_context(conn, item)
+            draft = personalize.draft_message(
+                cfg, prospect, learning_context=combined_ctx, avoid=avoid, previous=previous,
+                siblings=draft_quality.siblings_for(conn, item.campaign_id, exclude_item_id=item.item_id))
+            if _keeps_existing_draft(item, draft):
+                # Failed redraft: leave this item's text exactly as it was; record why.
+                draft_review.record_draft_failure(conn, item.item_id, draft.failure, source="redraft_generic",
+                                                  kept_existing_draft=True)
+                _place_after_redraft(conn, item, prospect, item.personalized_from or "",
+                                     item.subject, item.body, keep_recipient=True)
+                kept_existing += 1
+                still_generic += 1
+                failures[draft.failure.code] = failures.get(draft.failure.code, 0) + 1
+                failure_message.setdefault(draft.failure.code, draft.failure.message)
+                continue
             db.update_item_fields(
                 conn, item.item_id, subject=draft.subject, body=draft.body,
                 personalized_from=draft.personalized_from,
             )
+            if _failure_of(draft):
+                draft_review.record_draft_failure(conn, item.item_id, draft.failure, source="redraft_generic")
             _place_after_redraft(conn, item, prospect, draft.personalized_from, draft.subject, draft.body)
+            _record_quality(conn, cfg, item.item_id, prospect, draft, source="redraft_generic")
             try:
                 from .learning.db import record_draft_edit
                 record_draft_edit(
@@ -1396,9 +1536,13 @@ def redraft_generic_items(campaign_id: str) -> dict[str, Any]:
                 pass  # one item's learning-write failure must never stop the rest of the batch
             if draft.personalized_from == "template_only":
                 still_generic += 1
+                if _failure_of(draft):
+                    failures[draft.failure.code] = failures.get(draft.failure.code, 0) + 1
+                    failure_message.setdefault(draft.failure.code, draft.failure.message)
             else:
                 upgraded += 1
-        return {"checked": len(items), "upgraded": upgraded, "still_generic": still_generic}
+        return {"checked": len(items), "upgraded": upgraded, "still_generic": still_generic,
+                "failures": failures, "failure_message": failure_message, "kept_existing": kept_existing}
     finally:
         conn.close()
 

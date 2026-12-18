@@ -21,6 +21,8 @@ export function cardPatch(
     recipient_approved: outcome.recipient_approved,
     send_blocked: outcome.send_blocked,
     hold_reasons: outcome.hold_reasons,
+    // The automatic check of the text just saved (information only); kept as it is when the server sent none.
+    ...(outcome.draft_quality === undefined ? {} : { draft_quality: outcome.draft_quality }),
   };
 }
 

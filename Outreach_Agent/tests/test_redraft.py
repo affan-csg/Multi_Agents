@@ -54,23 +54,19 @@ def test_redraft_never_promotes_even_when_every_gate_clears(conn, monkeypatch):
     assert db.get_item(conn, item_id).stage == "pending"
 
 
-def test_redraft_item_requests_web_search():
-    """/items/{id}/redraft is a single, deliberate user action -- it must ask
-    draft_message to try a live web search as a last resort before settling
-    for the static template (see personalize.draft_message's use_web_search
-    tier), unlike campaign creation which never does."""
+def test_redraft_item_does_not_use_web_search():
+    """/items/{id}/redraft used to ask draft_message for a live web-search tier. That tier is gone: a redraft works
+    only from what Research cached, so it can never state anything Research did not record."""
     import inspect
     source = inspect.getsource(api.redraft_item)
-    assert "use_web_search=True" in source
+    assert "use_web_search" not in source
 
 
-def test_redraft_generic_items_requests_web_search():
-    """Same guarantee for the bulk redraft endpoint -- each item it touches
-    is already known to be stuck on the static template, so it's worth a
-    search call per item, same as the single-item redraft."""
+def test_redraft_generic_items_does_not_use_web_search():
+    """Same for the bulk redraft endpoint."""
     import inspect
     source = inspect.getsource(api.redraft_generic_items)
-    assert "use_web_search=True" in source
+    assert "use_web_search" not in source
 
 
 def test_redraft_refreshes_to_email_from_current_prospect(conn, monkeypatch):

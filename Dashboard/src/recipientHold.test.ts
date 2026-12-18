@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
-  HOLD_EXPLANATION, HOLD_LABEL, RECIPIENT_REASONS, describeSendResult, holdSummary, pendingNote, sendBlockSummary,
+  HOLD_EXPLANATION, HOLD_LABEL, RECIPIENT_REASONS, bulkRedraftSummary, describeSendResult, holdExplanation, holdSummary,
+  keptDraftNotice, pendingNote, sendBlockSummary,
 } from "./recipientHold";
 import { describeDiscoverResult } from "./discoverResult";
 
@@ -76,5 +77,42 @@ describe("run result", () => {
     const { message } = describeDiscoverResult({ needs_contact: ["id.me", "callrail.com"] });
     expect(message).toContain("2 selected companies have no contact yet and wait in Outreach's Manual Review as \"Contact needed\": id.me, callrail.com");
     expect(describeDiscoverResult({ needs_contact: [] }).message).not.toContain("no contact yet");
+  });
+});
+
+describe("why a draft is generic (model failure visibility)", () => {
+  const quota = { code: "quota_daily", message: "Gemini's daily quota is exhausted; it resets within a day" };
+
+  it("adds the recorded reason to the generic-draft explanation, and only to it", () => {
+    const text = holdExplanation("generic_draft", { draft_failure: quota });
+    expect(text.startsWith(HOLD_EXPLANATION.generic_draft)).toBe(true);
+    expect(text).toContain("Why: Gemini's daily quota is exhausted");
+    expect(holdExplanation("weak_research", { draft_failure: quota })).toBe(HOLD_EXPLANATION.weak_research);
+  });
+
+  it("is unchanged for an item with no recorded reason (an older server)", () => {
+    expect(holdExplanation("generic_draft")).toBe(HOLD_EXPLANATION.generic_draft);
+    expect(holdExplanation("generic_draft", { draft_failure: null })).toBe(HOLD_EXPLANATION.generic_draft);
+  });
+
+  it("names the reason in the bulk re-draft result and no longer mentions a web search", () => {
+    const text = bulkRedraftSummary({
+      checked: 3, upgraded: 1, still_generic: 2,
+      failure_message: { no_key: "GEMINI_API_KEY is not set, so no model call was made" },
+    });
+    expect(text).toBe(
+      "Checked 3 — 1 now personalized, 2 still generic (personalization failed: GEMINI_API_KEY is not set, so no model call was made).",
+    );
+    expect(text).not.toContain("web search");
+    expect(bulkRedraftSummary({ checked: 0, upgraded: 0, still_generic: 0 })).toBe("No generic drafts to re-draft.");
+    expect(bulkRedraftSummary({ checked: 2, upgraded: 2, still_generic: 0 })).toBe("Checked 2 — 2 now personalized.");
+  });
+
+  it("says existing drafts were kept when a failed re-draft left them alone", () => {
+    expect(bulkRedraftSummary({ checked: 1, upgraded: 0, still_generic: 1, kept_existing: 1,
+      failure_message: { auth: "Gemini rejected the API key" } })).toContain("Existing drafts were left unchanged.");
+    expect(keptDraftNotice({ code: "unavailable", message: "Gemini was temporarily unavailable" })).toBe(
+      "The re-draft failed, so your existing email was kept unchanged: Gemini was temporarily unavailable.");
+    expect(keptDraftNotice(null)).toBe("The re-draft failed, so your existing email was kept unchanged.");
   });
 });

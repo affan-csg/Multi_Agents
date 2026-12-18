@@ -45,6 +45,47 @@ export const HOLD_EXPLANATION: Record<HoldReason, string> = {
   awaiting_approval: "This draft is waiting for a person to approve it.",
 };
 
+/** Why a draft is the generic template, as the Outreach Agent records it (`draft_failure` on
+ *  GET /campaigns/{id}/items and in the redraft response). `code` is one of: no_key, auth, quota_daily,
+ *  rate_limited, unavailable, empty_response, bad_request, error, unparseable, no_research_data. `message` is
+ *  a fixed, human-readable sentence: it never carries a key, a prompt or raw provider text. Informational
+ *  only -- it changes no stage and approves nothing. */
+export interface DraftFailure {
+  code: string;
+  message: string;
+  http_status?: number;
+  attempts?: number;
+  purpose?: string;
+  source?: string;
+}
+
+/** The sentence for a hold reason. The generic-draft reason also says WHY the draft is generic when the server
+ *  recorded it (a missing key, an exhausted quota, an outage ...). */
+export function holdExplanation(reason: HoldReason, item?: { draft_failure?: DraftFailure | null }): string {
+  const base = HOLD_EXPLANATION[reason];
+  const why = reason === "generic_draft" ? item?.draft_failure?.message : undefined;
+  return why ? `${base} Why: ${why}.` : base;
+}
+
+/** What the bulk "re-draft generic" call reports: how many are now personalized and, for the rest, why not. */
+export function bulkRedraftSummary(res: {
+  checked: number; upgraded: number; still_generic: number; failure_message?: Record<string, string>;
+  kept_existing?: number;
+}): string {
+  if (res.checked === 0) return "No generic drafts to re-draft.";
+  const reasons = Object.values(res.failure_message ?? {});
+  const why = reasons.length ? `: ${reasons.join("; ")}` : "";
+  const kept = res.kept_existing ? " Existing drafts were left unchanged." : "";
+  return `Checked ${res.checked} — ${res.upgraded} now personalized${
+    res.still_generic ? `, ${res.still_generic} still generic (personalization failed${why})` : ""
+  }.${kept}`;
+}
+
+/** What a failed single re-draft says: the previous email was kept, and why the new one could not be written. */
+export function keptDraftNotice(failure?: DraftFailure | null): string {
+  return `The re-draft failed, so your existing email was kept unchanged${failure?.message ? `: ${failure.message}` : ""}.`;
+}
+
 /** Reasons that mean the recipient itself is the problem (not the research or the draft). */
 export const RECIPIENT_REASONS: HoldReason[] = [
   "needs_contact", "invalid_recipient", "accept_all_recipient", "unknown_recipient", "unsuitable_recipient", "recipient_changed",

@@ -312,7 +312,8 @@ def test_saving_the_same_text_leaves_an_approved_item_pending(conn, monkeypatch)
     result = _save(item_id)                                      # identical subject and body
 
     assert result["stage"] == "pending" and result["returned_to_review"] is False
-    assert [e.event_type for e in db.list_events(conn, item_id)] == [draft_review.EDIT_EVENT]
+    # The edit is recorded, and so is the automatic quality check of the text (information only: no stage event).
+    assert [e.event_type for e in db.list_events(conn, item_id)] == [draft_review.EDIT_EVENT, "draft_checked"]
 
 
 # --- a first failed edit, then a good one ------------------------------------------------------------

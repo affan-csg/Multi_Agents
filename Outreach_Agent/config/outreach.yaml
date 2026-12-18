@@ -54,9 +54,27 @@ sending:
 # the imported prospect snapshot. Falls back to a generic template when the
 # Research Agent has not run `csg qualify` for a domain yet.
 personalization:
+  # Drafting pipeline. v2 (default): numbered fact sheet from the cached research, only CONFIRMED CSG claims
+  # (config/csg_positioning.yaml), a code-chosen opening/ask style, structured output with the greeting and
+  # signature added by code, an automatic quality check with one repair attempt, and campaign repetition
+  # detection. v1: the earlier prompts below, unchanged -- set it to roll back with no other change.
+  pipeline: v2
+  # Used by pipeline v1 only (v2 reads prompts/outreach_email_v2.md and prompts/outreach_email_revise_v2.md).
   prompt_template: prompts/outreach_email.md
   revise_prompt_template: prompts/outreach_email_revise.md
   max_open_reqs_cited: 3
+  # Automatic quality check (draft_quality.py). Warnings are shown beside the draft; they never approve, hold
+  # or send anything. Every key is optional (built-in defaults).
+  quality:
+    repair: true              # one extra model call to fix errors/repetition found in a first draft
+    max_subject_chars: 60
+    min_body_words: 40
+    max_body_words: 150
+    body_overlap: 0.30        # share of an email's 5-word runs another draft of the campaign also has
+    opening_similarity: 0.75
+    subject_similarity: 0.90
+    subject_repeat_min: 2     # other drafts that must share the subject before it is reported
+    cta_repeat_min: 3         # ... and the closing ask
   sender_name: "Affan Jan"   # who's sending -- also the first line of the signature
   # Full sign-off block every drafted/revised email ends with -- {{sender_name}}
   # in the prompts is filled with this whole block, not just the name.

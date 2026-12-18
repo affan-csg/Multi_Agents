@@ -10,12 +10,15 @@ Two layers, deliberately in this order:
      like a prospect who answered. They are also perfectly detectable without
      a model, so no model is asked.
 
-  2. An LLM for everything that is a real human reply, using the same backend
-     convention as personalize.py and the Research Agent's qualify step:
-     Gemini first if GEMINI_API_KEY is set, else Anthropic.
+  2. An LLM for everything that is a real human reply: Gemini, through the
+     Outreach Agent's single access point (llm.py, the one GEMINI_API_KEY --
+     no other provider, no fallback).
 
-With no LLM key configured, or on any API failure, classification degrades to
-`unclear` rather than raising. `unclear` is a real human reply that could not
+With no key configured, or on any API failure, classification degrades to
+`unclear` rather than raising -- and the reason (no key, quota, auth, outage,
+an unparseable answer) is left in ``llm.last_failure()`` for the engine to
+report, so a model outage is visible instead of reading as a run of
+genuinely unclear replies. `unclear` is a real human reply that could not
 be categorized -- it still moves the card to Replied so a person sees it, it
 just never triggers an automatic action. Losing the ability to classify must
 never mean losing the reply.
@@ -25,12 +28,11 @@ Nothing here writes to the database or moves a card; engine.py owns that.
 
 from __future__ import annotations
 
-import os
 import re
 from typing import Optional
 
+from .. import llm
 from ..config import Config, asset_path
-from ..gemini_keys import GEMINI_MODEL, make_gemini_client
 from ..models import ReplyIntent
 from .inbox import InboundEmail
 from .quoting import strip_quoted
@@ -140,24 +142,9 @@ def _render_prompt(email_in: InboundEmail, reply_text: str) -> str:
 
 
 def _call_llm(prompt: str) -> Optional[str]:
-    """Same backend order as personalize._call_llm: Gemini if its key is set,
-    else Anthropic, and None on any failure so the caller can degrade."""
-    try:
-        if os.environ.get("GEMINI_API_KEY"):
-            client = make_gemini_client(os.environ["GEMINI_API_KEY"])
-            resp = client.models.generate_content(model=GEMINI_MODEL, contents=prompt)
-            return resp.text
-        if os.environ.get("ANTHROPIC_API_KEY"):
-            import anthropic
-            client = anthropic.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"])
-            resp = client.messages.create(
-                model="claude-opus-5", max_tokens=200,
-                messages=[{"role": "user", "content": prompt}],
-            )
-            return "".join(block.text for block in resp.content if hasattr(block, "text"))
-    except Exception:
-        return None
-    return None
+    """The model's text, or None on any failure (see ``llm.last_failure`` for
+    why). Same one-argument compatibility seam as personalize._call_llm."""
+    return llm.generate(prompt).text
 
 
 def _parse_intent(text: str) -> Optional[ReplyIntent]:
@@ -192,7 +179,10 @@ def classify(
     Bounces, auto-responders, and scheduling-tool booking confirmations are
     all decided deterministically and never reach the LLM. Everything else
     is a real human reply, and degrades to `unclear` -- not to silence -- if
-    no model is available."""
+    no model is available. ``llm.last_failure()`` is cleared on entry and set
+    only when the model could not give a usable answer, so the caller can tell
+    an `unclear` caused by an outage from one the model genuinely returned."""
+    llm.reset_failure()
     # Checked first, and separately from the other two: a Calendly
     # notification is automated mail (it would otherwise partially match
     # `_looks_like_auto_reply`'s shape), but it is the single clearest
@@ -211,8 +201,12 @@ def classify(
     if not reply_text.strip():
         return "unclear"
 
-    text = _call_llm(_render_prompt(email_in, reply_text))
-    if not text:
-        return "unclear"
+    with llm.purpose("classification"):
+        text = _call_llm(_render_prompt(email_in, reply_text))
+        if not text:
+            return "unclear"  # llm.last_failure() says why (no key, quota, auth, outage ...)
 
-    return _parse_intent(text) or "unclear"
+        intent = _parse_intent(text)
+        if intent is None:
+            llm.record_failure("unparseable")
+        return intent or "unclear"

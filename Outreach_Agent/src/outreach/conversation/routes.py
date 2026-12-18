@@ -17,7 +17,7 @@ from typing import Any, Optional
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
-from .. import db, recipients
+from .. import db, llm, recipients
 from ..channels import SendError
 from ..config import load_config
 from ..db import utcnow
@@ -253,8 +253,7 @@ def draft_reply(item_id: str) -> dict[str, Any]:
         if composed is None:
             raise HTTPException(
                 502,
-                "could not draft a reply (no LLM available, or the call failed/returned "
-                "an unparseable response) -- try again in a moment",
+                f"could not draft a reply: {llm.describe_failure('no usable response from the model')}",
             )
         subject, body = composed
 
@@ -403,8 +402,7 @@ def redraft_draft(message_id: str) -> dict[str, Any]:
         if composed is None:
             raise HTTPException(
                 502,
-                "could not draft a reply (no LLM available, or the call failed/returned "
-                "an unparseable response) -- try again in a moment",
+                f"could not draft a reply: {llm.describe_failure('no usable response from the model')}",
             )
         subject, body = composed
         db.update_conversation_message(conn, message_id, subject=subject, body=body)

@@ -41,7 +41,8 @@ export const MANUAL_STAGES: Array<"waiting" | "replied" | "booked" | "not_intere
 export const CONVERSATION_STAGES: Stage[] = ["sent", "waiting", "replied", "booked", "not_interested"];
 
 import { exportErrorMessage } from "../campaignExport";
-import type { HoldReason, RecipientStatus } from "../recipientHold";
+import type { DraftFailure, HoldReason, RecipientStatus } from "../recipientHold";
+import type { DraftQuality } from "../draftQuality";
 
 /** A Tier A/B company left out of an import or campaign because Hunter found
  *  no contact for it -- see Outreach_Agent's ingest.create_campaign_from_prospects
@@ -131,6 +132,11 @@ export interface OutreachItem {
   /** A pending item Send would hold back and return to review. */
   send_blocked?: boolean;
   hold_reasons?: HoldReason[];
+  /** Why this draft is the generic template (no key, quota, auth, outage, no research ...); only on an unsent
+   *  item still on the template. Informational: it changes no stage and approves nothing. */
+  draft_failure?: DraftFailure | null;
+  /** The automatic quality check of this draft (unsent items). Information only: it holds, approves and sends nothing. */
+  draft_quality?: DraftQuality | null;
   /** Who the draft is addressed to, and whether their role fits a recruiting partnership. */
   recipient_name?: string | null;
   recipient_position?: string | null;
@@ -283,6 +289,17 @@ export interface MessagePreview {
   subject: string;
   body: string;
   personalized_from: string;
+  /** Present on a redraft/preview: why the draft is the template, or null when the model wrote it. */
+  draft_failure?: DraftFailure | null;
+  /** A failed redraft left the previous subject and body exactly as they were (only the reason is new). */
+  kept_existing_draft?: boolean;
+  /** The automatic quality check of the text shown. */
+  draft_quality?: DraftQuality | null;
+  /** Revise only: false when the change was NOT applied (it would have added a claim the research or the approved
+   *  CSG positioning does not support); the text is then unchanged and `note` says why. */
+  applied?: boolean;
+  /** Revise only: what could not be done as asked, in the reviewer's words. */
+  note?: string;
 }
 
 /** What the server says about the card right after a draft changed (revise, save, re-check): where it is
@@ -307,6 +324,7 @@ export interface DraftEditOutcome {
   recipient_approved?: boolean;
   send_blocked?: boolean;
   hold_reasons?: HoldReason[];
+  draft_quality?: DraftQuality | null;
 }
 
 export interface OutreachAnalytics {
@@ -757,7 +775,13 @@ export const outreachApi = {
     req<ManualContactResult>(`/items/${itemId}/contact`, { method: "POST", body: JSON.stringify(input) }),
 
   redraftGenericItems: (campaignId: string) =>
-    req<{ checked: number; upgraded: number; still_generic: number }>(
+    req<{
+      checked: number; upgraded: number; still_generic: number;
+      /** Why the still-generic ones stayed generic: a count per failure code, and one sentence per code. */
+      failures?: Record<string, number>; failure_message?: Record<string, string>;
+      /** How many failed redrafts left the item's existing text untouched. */
+      kept_existing?: number;
+    }>(
       `/campaigns/${campaignId}/redraft-generic`,
       { method: "POST" },
     ),

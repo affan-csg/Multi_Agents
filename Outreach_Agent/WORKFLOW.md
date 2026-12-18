@@ -232,16 +232,28 @@ prospects/campaign" — never just a smaller number with no explanation.
 
 ## 3. Drafting — [personalize.py](src/outreach/personalize.py)
 
-Same LLM-backend convention as the Research Agent's `qualify.py`: Gemini
-first if `GEMINI_API_KEY` is set, else Anthropic. Any LLM or network
-failure — auth, rate limit, malformed output — is swallowed and falls
-through to the next tier (ultimately the template fallback) rather than
-raising, **except** for `revise_message()` (below), where there's no
-sensible fallback for an arbitrary free-text edit.
+One model, one key: every call goes through [llm.py](src/outreach/llm.py) —
+Gemini, using the single `GEMINI_API_KEY`. There is no Anthropic/Groq/Tavily
+fallback, no key rotation and no web-search drafting. A model failure (no
+key, rejected key, exhausted daily quota, rate limit, outage, empty or
+unparseable answer) never raises out of drafting: it falls through to the
+template fallback **and is recorded** (`DraftedMessage.failure`, a
+`draft_failed` event, `draft_failure` on the board item), **except** for
+`revise_message()` (below), where there's no sensible fallback for an
+arbitrary free-text edit and the specific reason is raised instead.
+
+> **Pipeline v2 is the default** (`personalization.pipeline: v2`). `draft_message()` then builds a numbered fact sheet from
+> the cached research ([context.py](src/outreach/context.py)), offers only *confirmed* CSG claims
+> ([positioning.py](src/outreach/positioning.py), [config/csg_positioning.yaml](config/csg_positioning.yaml)), plans the
+> opening and closing-ask style in code, asks for structured output, adds the greeting and exact signature in code, runs the
+> automatic quality check ([draft_quality.py](src/outreach/draft_quality.py)) with one repair attempt, and records the result
+> (`draft_checked` event). The check is information only -- it never approves, holds, blocks or sends; see the README section
+> "Draft quality, research context and CSG positioning". The two-tier description below is **pipeline v1**, kept unchanged
+> for rollback; v2 uses one prompt ([outreach_email_v2.md](prompts/outreach_email_v2.md)) that covers both.
 
 - **`draft_message()`** is the core entrypoint, called once per item at
-  campaign-creation time (`use_web_search=False`), and again on demand from
-  Redraft (`use_web_search=True`). Both the drawer preview and the actual
+  campaign-creation time, and again on demand from Redraft. Both the
+  drawer preview and the actual
   send reuse the stored draft rather than calling this again — what a
   person reviews is guaranteed to be what gets sent, unless they explicitly
   revise or redraft. It tries, in order, stopping at the first success:
@@ -258,21 +270,8 @@ sensible fallback for an arbitrary free-text edit.
      original bug where a real, well-researched Tier A/B company landed in
      `needs_review` just because `csg qualify` hadn't gotten to it yet.
      Tagged `personalized_from="research_data"`.
-  3. **Live web search (redraft only, `use_web_search=True`)** — if neither
-     of the above produced anything, render
-     [prompts/outreach_email_web_search.md](prompts/outreach_email_web_search.md)
-     and try three independent search-capable backends in order, each
-     skipped (not treated as a failure) if its key(s) aren't configured:
-     Gemini + its built-in `google_search` grounding tool, then Groq +
-     Tavily (Tavily runs the actual search, Groq turns the snippets into a
-     draft — same split as the Research Agent's
-     `discovery/groq_tavily.py`), then Anthropic + its server-side
-     `web_search` tool. An explicit `BODY_UNAVAILABLE` response (nothing
-     usable found) is treated as a failed attempt, not a garbage draft.
-     Tagged `personalized_from="web_search"`. Never attempted at campaign
-     creation — only a deliberate redraft pays for a live search.
-  4. **Static template** — last resort, when every tier above was either
-     inapplicable or failed outright. Tagged `personalized_from=
+  3. **Static template** — last resort, when every tier above was either
+     inapplicable or failed outright, with the reason in `failure`. Tagged `personalized_from=
      "template_only"` — the *only* value campaign creation's `needs_review`
      gate checks for.
 - **Template fallback** is still tailored with what's free — company name,
@@ -280,17 +279,20 @@ sensible fallback for an arbitrary free-text edit.
 - **`revise_message()`** (`/items/{id}/revise`) takes a free-text instruction
   and asks the LLM for the smallest edit that satisfies it, preserving
   everything else — tagged `personalized_from="revision"`. Raises rather than
-  silently falling back if no LLM key is configured or the call fails, since
+  silently falling back if no key is configured or the call fails (the 502
+  names why: missing key, quota, rejected key, rate limit, outage), since
   there's no template that could honor an arbitrary instruction.
 - **`redraft_item`** (`/items/{id}/redraft`) fully regenerates from the
-  prospect's *current* cached data, with `use_web_search=True` — meant for a
-  `needs_review` item stuck on the template, giving it every tier above
-  (including a live search) one more chance to personalize. If the new draft
-  is no longer `template_only`, the item is auto-promoted
-  `needs_review → pending` — the same "earn your way into Pending" rule as
-  campaign creation, just re-checked on demand.
-  `POST /campaigns/{id}/redraft-generic` does this in bulk across every
-  `template_only` item in a campaign.
+  prospect's *current* cached data (nothing is looked up that Research did not
+  record) — meant for a `needs_review` item stuck on the template. A redraft
+  never approves or promotes: the item stays in `needs_review` until a person
+  approves it, and a `pending` item whose text changed goes back to
+  `needs_review`. If the model cannot answer, an item that already has a
+  draft **keeps it unchanged** (`kept_existing_draft: true`, the reason in
+  `draft_failure` and a `draft_failed` event); only an item with no draft yet
+  gets the template. `POST /campaigns/{id}/redraft-generic` does this in bulk
+  across every `template_only` item in a campaign and reports `failures` by
+  code.
 
 ## 4. Review — needs_review, approve, revise
 

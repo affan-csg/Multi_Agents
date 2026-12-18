@@ -1,0 +1,195 @@
+# =============================================================================
+# CSG POSITIONING GUIDE
+# =============================================================================
+# What an outreach email may say about CSG. Read by outreach/positioning.py.
+#
+# THE RULE: an email may state only a claim whose status is `confirmed`. Anything
+# marked `needs_confirmation` (or `disabled`) is never shown to the model and is
+# reported as an error by the quality check if a draft mentions it anyway.
+#
+# Nothing here was invented. Every entry below is copied from wording that already
+# exists in this repository, and says where (`source`). Only the first entry is
+# confirmed: it is the one-line description the production email prompt and the
+# sender signature have always used. Everything else describes CSG's services,
+# engagement models and delivery pools as they appear in Research's qualification
+# prompt (an internal analyst brief, not approved outward wording) or in the old
+# outreach prompt (no source found), so each one waits for a person to confirm it.
+#
+# To switch a claim on: set `status: confirmed` and keep `source` honest. For a
+# `proof_point` (a client, a result, a number) `source` must say where a person can
+# verify it; with no source it fails validation and nothing is loaded. No proof
+# point is listed today, so no email may cite a client, a result, a time-to-fill,
+# a placement count or a number of years in business.
+#
+# `use_when` (optional, services only) tells `select_angle` when a confirmed claim
+# is relevant: `practice_areas` match a role's practice area, `keywords` match a
+# role title, `delivery_fit` matches a role's delivery fit. A confirmed claim with
+# no `use_when` is never picked by itself.
+# `mentions` are the words that, when they appear in a draft, mean the draft is
+# talking about this claim -- so an unconfirmed claim cannot slip in unnoticed.
+# =============================================================================
+
+version: 1
+
+claims:
+  # --- identity: the only confirmed claim ----------------------------------
+  - id: csg_identity
+    kind: identity
+    status: confirmed
+    text: "CSG (Career Source Group) is a US talent delivery firm specialised in technology and AI hiring"
+    source: "outreach_email.md and personalization.sender_signature (the wording production emails already use)"
+
+  # --- practice areas (Research prompts/qualify.md): not yet confirmed ------
+  - id: practice_ai_ml
+    kind: practice_area
+    status: needs_confirmation
+    text: "CSG recruits for AI and machine learning roles"
+    source: "Research_Agent/prompts/qualify.md (internal analyst brief)"
+    use_when: {practice_areas: ["AI/ML"], keywords: ["machine learning", "ml engineer", "data scientist", "ai engineer"]}
+    mentions: ["machine learning", "ai/ml", "ml engineer"]
+  - id: practice_mlops
+    kind: practice_area
+    status: needs_confirmation
+    text: "CSG recruits for MLOps roles"
+    source: "Research_Agent/prompts/qualify.md (internal analyst brief)"
+    use_when: {practice_areas: ["MLOps"], keywords: ["mlops"]}
+    mentions: ["mlops"]
+  - id: practice_data_engineering
+    kind: practice_area
+    status: needs_confirmation
+    text: "CSG recruits for data engineering roles"
+    source: "Research_Agent/prompts/qualify.md (internal analyst brief)"
+    use_when: {practice_areas: ["Data Engineering"], keywords: ["data engineer", "analytics engineer"]}
+    mentions: ["data engineering"]
+  - id: practice_devops
+    kind: practice_area
+    status: needs_confirmation
+    text: "CSG recruits for DevOps roles"
+    source: "Research_Agent/prompts/qualify.md (internal analyst brief)"
+    use_when: {practice_areas: ["DevOps"], keywords: ["devops", "site reliability", "sre"]}
+    mentions: ["devops"]
+  - id: practice_platform_devsecops
+    kind: practice_area
+    status: needs_confirmation
+    text: "CSG recruits for DevSecOps and platform engineering roles"
+    source: "Research_Agent/prompts/qualify.md (internal analyst brief)"
+    use_when: {practice_areas: ["DevSecOps/Platform"], keywords: ["devsecops", "platform engineer"]}
+    mentions: ["devsecops", "platform engineering"]
+  - id: practice_cloud
+    kind: practice_area
+    status: needs_confirmation
+    text: "CSG recruits for cloud engineering roles"
+    source: "Research_Agent/prompts/qualify.md (internal analyst brief)"
+    use_when: {practice_areas: ["Cloud"], keywords: ["cloud engineer", "cloud architect"]}
+    mentions: ["cloud engineering"]
+  - id: practice_software
+    kind: practice_area
+    status: needs_confirmation
+    text: "CSG recruits for software development roles"
+    source: "Research_Agent/prompts/qualify.md (internal analyst brief)"
+    use_when: {practice_areas: ["Software Development"], keywords: ["software engineer", "developer", "full stack", "backend", "frontend"]}
+    mentions: ["software development"]
+  - id: practice_product_qa
+    kind: practice_area
+    status: needs_confirmation
+    text: "CSG recruits for product, project, business analysis and QA roles"
+    source: "Research_Agent/prompts/qualify.md (internal analyst brief)"
+    use_when: {practice_areas: ["Product/PM/BA/QA"], keywords: ["product manager", "project manager", "business analyst", "qa engineer", "quality assurance"]}
+    mentions: ["business analyst", "quality assurance"]
+  - id: practice_security_grc
+    kind: practice_area
+    status: needs_confirmation
+    text: "CSG recruits for cybersecurity and GRC roles"
+    source: "Research_Agent/prompts/qualify.md (internal analyst brief)"
+    use_when: {practice_areas: ["Cybersecurity/GRC"], keywords: ["security engineer", "cybersecurity", "grc", "compliance analyst"]}
+    mentions: ["cybersecurity", "grc"]
+
+  # --- engagement models (Research prompts/qualify.md): not yet confirmed ---
+  - id: model_contract
+    kind: engagement_model
+    status: needs_confirmation
+    text: "CSG places contract talent"
+    source: "Research_Agent/prompts/qualify.md (internal analyst brief)"
+    use_when: {keywords: ["contract", "contractor", "temporary"]}
+    mentions: ["contract staffing", "contract talent", "contract role"]
+  - id: model_contract_to_hire
+    kind: engagement_model
+    status: needs_confirmation
+    text: "CSG places contract-to-hire talent"
+    source: "Research_Agent/prompts/qualify.md (internal analyst brief)"
+    use_when: {keywords: ["contract to hire", "contract-to-hire"]}
+    mentions: ["contract-to-hire", "contract to hire"]
+  - id: model_direct_hire
+    kind: engagement_model
+    status: needs_confirmation
+    text: "CSG places direct-hire (permanent) talent"
+    source: "Research_Agent/prompts/qualify.md (internal analyst brief)"
+    use_when: {keywords: ["full-time", "full time", "permanent"]}
+    mentions: ["direct hire", "direct-hire", "permanent placement"]
+
+  # --- delivery pools (Research prompts/qualify.md): not yet confirmed ------
+  - id: delivery_us_onshore
+    kind: delivery
+    status: needs_confirmation
+    text: "CSG delivers talent from the US"
+    source: "Research_Agent/prompts/qualify.md (internal analyst brief)"
+    use_when: {delivery_fit: ["us_onshore", "onshore"]}
+    mentions: ["onshore"]
+  - id: delivery_latam_nearshore
+    kind: delivery
+    status: needs_confirmation
+    text: "CSG delivers talent from Latin America (nearshore)"
+    source: "Research_Agent/prompts/qualify.md (internal analyst brief)"
+    use_when: {delivery_fit: ["latam_nearshore", "nearshore"]}
+    mentions: ["nearshore", "latam", "latin america"]
+  - id: delivery_pakistan_offshore
+    kind: delivery
+    status: needs_confirmation
+    text: "CSG delivers talent from Pakistan (offshore)"
+    source: "Research_Agent/prompts/qualify.md (internal analyst brief)"
+    use_when: {delivery_fit: ["pakistan_offshore", "offshore"]}
+    mentions: ["offshore", "pakistan"]
+
+  # --- wording the old outreach prompt used, with no source found -----------
+  - id: legacy_embedded_team
+    kind: engagement_model
+    status: needs_confirmation
+    text: "CSG provides embedded delivery teams"
+    source: "legacy outreach_email.md only; no supporting source found in the repository"
+    mentions: ["embedded team", "embedded delivery", "embedded engineers"]
+  - id: legacy_recruiting_as_a_service
+    kind: engagement_model
+    status: needs_confirmation
+    text: "CSG offers recruiting-as-a-service"
+    source: "legacy outreach_email.md only; no supporting source found in the repository"
+    mentions: ["recruiting-as-a-service", "recruiting as a service", "recruitment process outsourcing", "rpo"]
+  - id: legacy_executive_search
+    kind: engagement_model
+    status: needs_confirmation
+    text: "CSG runs executive search"
+    source: "legacy outreach_email.md only; no supporting source found in the repository"
+    mentions: ["executive search"]
+
+# No proof point is confirmed. A proof point is a client, a result or a number
+# (e.g. "filled N roles for <client> in N days"); each needs `kind: proof_point`,
+# `status: confirmed` and a `source` a person can verify.
+# claims entries of kind proof_point go in `claims` above.
+
+# Things an email must never say, whatever the research says. Each match is an
+# error in the quality check. `pattern` is a case-insensitive regular expression.
+never_claim:
+  - {id: guarantee, pattern: "\\bguarantee[sd]?\\b", reason: "CSG does not promise outcomes"}
+  - {id: past_results, pattern: "\\bwe(?:'ve| have)\\s+(?:helped|placed|delivered|filled|built|worked with|supported)\\b|\\bwe\\s+(?:helped|placed|filled)\\b", reason: "no confirmed track record to cite"}
+  - {id: placement_counts, pattern: "\\b(?:placed|placements?)\\b", reason: "no confirmed placement figures"}
+  - {id: client_names, pattern: "\\b(?:trusted by|our clients(?: include)?|clients (?:such as|like|include)|companies like yours (?:we|that we))\\b", reason: "no confirmed client references"}
+  - {id: years_in_business, pattern: "\\b(?:over |more than |nearly )?\\d+\\+?\\s+years\\b|\\bdecades? of\\b", reason: "no confirmed years in business or experience"}
+  - {id: speed_claim, pattern: "\\b(?:fastest|time[- ]to[- ](?:hire|fill)|in (?:just |only )?(?:\\d+|a few|two|three|five|ten) (?:days|weeks|hours)|within (?:\\d+|a few) (?:days|weeks|hours))\\b", reason: "no confirmed speed or time-to-fill figures"}
+  - {id: vetting_claim, pattern: "\\b(?:pre-?vetted|rigorously vetted|thoroughly vetted|hand-?picked)\\b", reason: "no confirmed screening process to describe"}
+  - {id: cost_claim, pattern: "\\b(?:save|saves|saving|reduce|reduces|cut)\\s+(?:you\\s+)?(?:up to\\s+)?(?:\\$?\\d|costs?\\b)", reason: "no confirmed cost savings"}
+
+# Writing style the drafting prompt and the quality check share.
+style:
+  max_subject_chars: 60
+  min_body_words: 40
+  max_body_words: 150
+  target_body_words: "70 to 120"

@@ -1,0 +1,365 @@
+"""The fact sheet: everything a draft may say about one company, numbered, and nothing else.
+
+Built ONLY from what Outreach already holds for the company (``ImportedProspect`` and the Research payload
+cached in ``raw_prospect``): no Research call, no Research change, no model call, no web lookup. A fact that
+Research stored without a source link, or flagged as estimated, is left out rather than guessed at.
+
+The sheet has three parts, each item carrying an id the draft can cite (``facts_used``) and the quality
+check can verify:
+
+* **Company facts ``F1..Fn``**: the stored description and industry, region, and the few profile fields
+  (business category, headquarters, headcount band) that Research recorded with a source link and a
+  non-estimated method; plus what the company's current postings state (how many roles, technologies).
+  A company whose research Research does not stand behind (``needs_evidence_review``) contributes only
+  its description, industry and open roles, never the profile fields.
+* **Roles ``R1..R3``**: up to three current openings, best first (the opening's own page, a practice area,
+  a description), near-duplicate titles merged, each with location, employment type, how long it has been
+  open and a short cleaned excerpt of its job description (equal-opportunity text, benefits and "about us"
+  boilerplate removed).
+* **Analyst notes**: Research's ``pain_summary`` / ``recommended_angle``. They are interpretation, not fact:
+  the prompt shows them as "do not quote" and the quality check does not treat them as support for a claim.
+
+``FactSheet.support_text()`` is the text the quality check measures a draft against (numbers, technologies,
+role titles); it holds facts and roles only.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import html
+import re
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Any, Optional
+
+from . import recipients
+from .models import ImportedProspect
+
+MAX_ROLES = 3
+EXCERPT_CHARS = 280
+MAX_DESCRIPTION_CHARS = 360
+
+# Closed vocabulary of technologies the sheet and the quality check recognise by name. A draft that names one
+# the research never mentioned is reported (``unsupported_technology``).
+TECH_TERMS: tuple[str, ...] = (
+    "Python", "Java", "JavaScript", "TypeScript", "Golang", "Rust", "C++", "C#", ".NET", "Ruby", "PHP", "Scala",
+    "Kotlin", "Swift", "React", "Angular", "Vue", "Node.js", "Django", "Flask", "Spring", "AWS", "Azure", "GCP",
+    "Google Cloud", "Kubernetes", "Docker", "Terraform", "Ansible", "Jenkins", "Kafka", "Spark", "Snowflake",
+    "Databricks", "Airflow", "dbt", "PostgreSQL", "MySQL", "MongoDB", "Redis", "Elasticsearch", "Salesforce",
+    "SAP", "TensorFlow", "PyTorch", "LLM", "GenAI", "OpenAI", "SQL", "GraphQL", "Linux", "Splunk", "Tableau",
+    "Power BI", "ServiceNow", "Workday",
+)
+# Names that are also ordinary words are matched with their capital letter only.
+_CASE_SENSITIVE = frozenset({"Spring", "Swift", "Rust", "Ruby", "Angular", "Workday", "Flask", "Scala", "SAP", "SQL", "PHP"})
+_TECH_PATTERNS = {
+    t: re.compile(r"(?<![A-Za-z0-9+#.])" + re.escape(t) + r"(?![A-Za-z0-9+#])",
+                  0 if (t in _CASE_SENSITIVE or len(t) <= 3) else re.IGNORECASE)
+    for t in TECH_TERMS
+}
+
+_TAG = re.compile(r"<[^>]+>")
+_SPACE = re.compile(r"\s+")
+_SENTENCE = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9])")
+# Sentences in a job description that say nothing about the work itself.
+_BOILERPLATE = re.compile(
+    r"equal (?:employment )?opportunity|\bEOE\b|affirmative action|without regard to|protected (?:class|status)|"
+    r"reasonable accommodation|disabilit|veteran|background check|drug (?:test|screen)|"
+    r"\b(?:salary|compensation|pay range|base pay|\$\s?\d)|\b401\(?k\)?|health(?:care)? (?:insurance|benefits)|"
+    r"\bbenefits\b|paid (?:time off|vacation|leave)|\bPTO\b|dental|vision|perks|"
+    r"(?:about|who) (?:us|we are)\b|our (?:mission|values|culture)|join (?:us|our team)|"
+    r"\bapply (?:now|today|here|online)|click (?:here|the link)|sponsorship|work authori[sz]ation|"
+    r"privacy (?:policy|notice)|cookies?\b",
+    re.IGNORECASE,
+)
+_LEVEL = re.compile(r"\b(?:senior|sr|staff|principal|lead|junior|jr|associate|head of|director of|vp of|manager of)\b\.?",
+                    re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class Fact:
+    id: str
+    text: str
+    source: str                # where Outreach got it: "company profile", "research description", "job postings"
+
+
+@dataclass(frozen=True)
+class Role:
+    id: str
+    title: str
+    location: Optional[str] = None
+    employment_type: Optional[str] = None
+    age_days: Optional[int] = None
+    own_page: bool = False            # the opening's own page is linked (not just a list of openings)
+    practice_area: Optional[str] = None
+    delivery_fit: Optional[str] = None
+    excerpt: str = ""
+    technologies: tuple[str, ...] = ()
+
+    def age_phrase(self) -> str:
+        """How long the role has been open, exactly as the fact sheet tells the model ("open about 108 days").
+        One source for both the rendered sheet and the evidence a draft's numbers are checked against."""
+        return f"open about {self.age_days} days" if self.age_days else ""
+
+
+@dataclass
+class FactSheet:
+    company: str
+    domain: str
+    contact_first_name: str = ""
+    contact_role: str = "unknown"          # talent | hr | engineering | executive | other | unknown
+    hiring_signal: Optional[str] = None    # 'confirmed' | 'unknown' | None
+    facts: list[Fact] = field(default_factory=list)
+    roles: list[Role] = field(default_factory=list)
+    analyst_notes: list[str] = field(default_factory=list)
+    technologies: tuple[str, ...] = ()
+    weak_research: bool = False
+
+    @property
+    def fact_ids(self) -> list[str]:
+        return [f.id for f in self.facts] + [r.id for r in self.roles]
+
+    @property
+    def has_substance(self) -> bool:
+        """True when there is at least one fact or role to write from."""
+        return bool(self.facts or self.roles or self.analyst_notes)
+
+    def support_text(self) -> str:
+        """Everything a claim in a draft may rest on: facts and roles (never the analyst notes)."""
+        parts = [self.company, self.domain]
+        parts += [f.text for f in self.facts]
+        for r in self.roles:
+            parts += [r.title, r.location or "", r.employment_type or "", r.practice_area or "", r.excerpt,
+                      " ".join(r.technologies), r.age_phrase()]
+        parts += list(self.technologies)
+        return "\n".join(p for p in parts if p)
+
+    def role_titles(self) -> list[str]:
+        return [r.title for r in self.roles]
+
+    def render(self) -> str:
+        """The block shown to the model."""
+        lines = ["COMPANY FACTS (the only facts you may state about the company):"]
+        if self.facts:
+            lines += [f"{f.id}. {f.text}" for f in self.facts]
+        else:
+            lines.append("(none recorded)")
+        lines.append("")
+        lines.append("CURRENT OPEN ROLES (from the company's own job sources):")
+        if self.roles:
+            for r in self.roles:
+                bits = [b for b in (r.location, r.employment_type, r.age_phrase()) if b]
+                lines.append(f"{r.id}. {r.title}" + (f" ({'; '.join(bits)})" if bits else ""))
+                if r.excerpt:
+                    lines.append(f"    From the job description: {r.excerpt}")
+        elif self.hiring_signal == "unknown":
+            lines.append("(no job posting data is available for this company -- this does NOT mean they are not hiring; "
+                         "do not say or imply they have no open roles)")
+        else:
+            lines.append("(no open roles are listed)")
+        if self.analyst_notes:
+            lines.append("")
+            lines.append("ANALYST NOTES (interpretation by an internal tool; do NOT quote or restate them as facts):")
+            lines += [f"- {n}" for n in self.analyst_notes]
+        return "\n".join(lines)
+
+
+# --- helpers ----------------------------------------------------------------------------------------
+
+def clean_text(value: Any) -> str:
+    """Plain text from possibly-HTML job or company text: tags removed, entities decoded, whitespace collapsed."""
+    text = html.unescape(_TAG.sub(" ", str(value or "")))
+    return _SPACE.sub(" ", text).strip()
+
+
+def excerpt(description: Any, limit: int = EXCERPT_CHARS) -> str:
+    """A short, boilerplate-free excerpt of a job description: the first sentences that describe the work."""
+    text = clean_text(description)
+    if not text:
+        return ""
+    kept: list[str] = []
+    total = 0
+    for sentence in _SENTENCE.split(text):
+        sentence = sentence.strip()
+        if len(sentence) < 25 or _BOILERPLATE.search(sentence):
+            continue
+        if total + len(sentence) > limit and kept:
+            break
+        kept.append(sentence if len(sentence) <= limit else sentence[: limit - 1].rstrip() + "…")
+        total += len(sentence) + 1
+        if total >= limit:
+            break
+    return " ".join(kept)[: limit + 1]
+
+
+def technologies_in(text: str) -> list[str]:
+    """Technologies from the closed vocabulary that ``text`` names, in vocabulary order."""
+    return [name for name, pattern in _TECH_PATTERNS.items() if pattern.search(text or "")]
+
+
+def _title_key(title: str) -> frozenset[str]:
+    words = re.findall(r"[a-z0-9+#]+", _LEVEL.sub(" ", title.lower()))
+    return frozenset(w for w in words if w not in {"and", "the", "of", "for", "i", "ii", "iii"})
+
+
+def _similar_titles(a: str, b: str) -> bool:
+    ka, kb = _title_key(a), _title_key(b)
+    if not ka or not kb:
+        return a.strip().lower() == b.strip().lower()
+    return len(ka & kb) / len(ka | kb) >= 0.8
+
+
+def _age_days(posting: dict[str, Any], now: datetime) -> Optional[int]:
+    raw = posting.get("posted_at") or posting.get("first_seen")
+    if not raw:
+        return None
+    try:
+        when = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    days = (now - when).days
+    return days if days >= 0 else None
+
+
+def _usable_posting(posting: Any) -> bool:
+    if not isinstance(posting, dict) or not str(posting.get("title") or "").strip():
+        return False
+    # A lead a search suggested and no employer page confirmed is never something to write about.
+    return str(posting.get("source") or "").lower() != "web_search"
+
+
+def _rank(posting: dict[str, Any], index: int) -> tuple[int, int, int, int]:
+    return (0 if posting.get("url_kind") == "job" else 1,
+            0 if (posting.get("practice_area") or posting.get("practice_areas")) else 1,
+            0 if clean_text(posting.get("description")) else 1,
+            index)
+
+
+def build_roles(postings: list[Any], *, max_roles: int = MAX_ROLES, now: Optional[datetime] = None) -> list[Role]:
+    now = now or datetime.now(timezone.utc)
+    usable = [(i, p) for i, p in enumerate(postings or []) if _usable_posting(p)]
+    usable.sort(key=lambda pair: _rank(pair[1], pair[0]))
+    roles: list[Role] = []
+    for _, p in usable:
+        title = clean_text(p.get("title"))
+        if any(_similar_titles(title, r.title) for r in roles):
+            continue
+        text = clean_text(p.get("description"))
+        roles.append(Role(
+            id=f"R{len(roles) + 1}", title=title[:120],
+            location=clean_text(p.get("location")) or None,
+            employment_type=clean_text(p.get("employment_type")) or None,
+            age_days=_age_days(p, now), own_page=p.get("url_kind") == "job",
+            practice_area=clean_text(p.get("practice_area")) or None,
+            delivery_fit=clean_text(p.get("delivery_fit")) or None,
+            excerpt=excerpt(text), technologies=tuple(technologies_in(title + " " + text))[:6]))
+        if len(roles) >= max_roles:
+            break
+    return roles
+
+
+def _sourced(value: Any) -> Optional[str]:
+    """The text of a Research provenance value, only when it carries a source link and is not an estimate."""
+    if not isinstance(value, dict):
+        return None
+    if not value.get("url"):
+        return None
+    if value.get("method") != "reported" and value.get("confidence") != "high":
+        return None
+    rng = value.get("range")
+    if isinstance(rng, dict) and rng.get("min") is not None:
+        low, high = rng.get("min"), rng.get("max")
+        try:
+            text = f"{int(low):,}+" if high is None else (f"{int(low):,}-{int(high):,}" if high != low else f"{int(low):,}")
+        except (TypeError, ValueError):
+            text = ""
+        if text:
+            return text
+    shown = value.get("value")
+    if shown in (None, "", [], {}):
+        return None
+    return clean_text(shown)[:160] or None
+
+
+def contact_role(prospect: ImportedProspect) -> str:
+    fit = recipients.suitability(prospect)
+    category = getattr(fit, "category", "unknown") if fit else "unknown"
+    if category.startswith("talent") or category.startswith("recruiting"):
+        return "talent"
+    if category.startswith("hr"):
+        return "hr"
+    return category or "unknown"
+
+
+def first_name(prospect: ImportedProspect) -> str:
+    """The contact's first name, computed here (never by the model). Empty when none is known."""
+    full = (prospect.contact_name or "").strip()
+    if not full:
+        return ""
+    token = re.split(r"[\s,]+", re.sub(r"^(?:dr|mr|mrs|ms|prof)\.?\s+", "", full, flags=re.IGNORECASE))[0]
+    token = token.strip(".,;")
+    if len(token) < 2 or not re.match(r"^[A-Za-zÀ-ÿ'’-]+$", token):
+        return ""
+    return token[:1].upper() + token[1:] if token.islower() else token
+
+
+def build(prospect: ImportedProspect, *, max_roles: int = MAX_ROLES, now: Optional[datetime] = None) -> FactSheet:
+    """The fact sheet for ``prospect``. Pure: the same prospect always gives the same sheet."""
+    raw = prospect.raw_prospect or {}
+    company_raw = raw.get("company") if isinstance(raw.get("company"), dict) else {}
+    weak = bool(prospect.needs_evidence_review)
+    sheet = FactSheet(
+        company=prospect.name or prospect.research_domain, domain=prospect.research_domain,
+        contact_first_name=first_name(prospect), contact_role=contact_role(prospect),
+        hiring_signal=prospect.hiring_signal, weak_research=weak)
+
+    def add(text: Optional[str], source: str) -> None:
+        text = (text or "").strip()
+        if text and text.lower() not in {f.text.lower() for f in sheet.facts}:
+            sheet.facts.append(Fact(f"F{len(sheet.facts) + 1}", text, source))
+
+    description = clean_text(prospect.description)
+    if description:
+        short = description if len(description) <= MAX_DESCRIPTION_CHARS else (
+            description[:MAX_DESCRIPTION_CHARS].rsplit(" ", 1)[0].rstrip(",;:") + "…")
+        add(f"What {sheet.company} does: {short}", "research description")
+    if prospect.industry:
+        add(f"Industry: {clean_text(prospect.industry)}", "company profile")
+    if prospect.region:
+        add(f"Region: {clean_text(prospect.region)}", "company profile")
+    if not weak:
+        category = _sourced(company_raw.get("business_category"))
+        hq = _sourced(company_raw.get("headquarters"))
+        size = _sourced(company_raw.get("employee_count"))
+        if category and category.lower() != clean_text(prospect.industry).lower():
+            add(f"Business category: {category}", "company profile")
+        if hq:
+            add(f"Headquarters: {hq}", "company profile")
+        if size:
+            add(f"Headcount: {size} employees", "company profile")
+
+    roles = build_roles(list(prospect.open_reqs or []), max_roles=max_roles, now=now)
+    sheet.roles = roles
+    intel = (company_raw.get("research_outcomes") or {}).get("_job_intelligence") if isinstance(
+        company_raw.get("research_outcomes"), dict) else None
+    if isinstance(intel, dict):
+        count = intel.get("open_roles")
+        if isinstance(count, int) and count > 0:
+            add(f"{count} open role{'s' if count != 1 else ''} found on the company's own job sources", "job postings")
+        stack = [t.get("name") for t in (intel.get("technologies") or []) if isinstance(t, dict) and t.get("name")]
+        if stack:
+            add("Technologies named in its current job postings: " + ", ".join(stack[:6]), "job postings")
+            sheet.technologies = tuple(str(t) for t in stack[:10])
+
+    for label, value in (("Why they were shortlisted", prospect.pain_summary), ("Suggested angle", prospect.recommended_angle)):
+        value = clean_text(value)
+        if value:
+            sheet.analyst_notes.append(f"{label}: {value[:400]}")
+    return sheet
+
+
+def fingerprint(sheet: FactSheet) -> str:
+    """A short stable id for a sheet's content (used to tell whether a draft was written from the same facts)."""
+    payload = "|".join([sheet.support_text()])
+    return hashlib.sha1(payload.encode("utf-8")).hexdigest()[:10]

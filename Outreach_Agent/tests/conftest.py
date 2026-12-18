@@ -160,3 +160,58 @@ def _hermetic_integrations(monkeypatch):
     Calendly token would make the engine demand a fresh Calendly sync before
     following up, and real IMAP settings would invite network access."""
     monkeypatch.delenv("CALENDLY_API_TOKEN", raising=False)
+
+# Provider variables the Outreach Agent no longer reads (or never should). A developer's real .env is loaded
+# into os.environ when `outreach.config` is imported, so every test starts from a clean slate instead.
+_PROVIDER_ENV_PREFIXES = ("GEMINI_API_KEY",)
+_PROVIDER_ENV_NAMES = ("ANTHROPIC_API_KEY", "GROQ_API_KEY", "TAVILY_API_KEY", "OPENAI_API_KEY",
+                       "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS")
+
+# Set them to EMPTY before any test module imports `outreach.config` (which runs load_dotenv on a developer's real
+# .env at import): python-dotenv does not override a variable that is already set, so a real key never enters.
+import os as _os
+
+for _name in _PROVIDER_ENV_NAMES + ("GEMINI_API_KEY", "GEMINI_API_KEY_2", "GEMINI_API_KEY_3"):
+    _os.environ[_name] = ""
+
+
+def _live_gemini_blocked(*_args, **_kwargs):
+    """Raised through ``pytest.fail`` (a BaseException) on purpose: ``llm.generate`` turns every ordinary
+    Exception into a structured failure, which would let a test that reached live Gemini pass quietly."""
+    pytest.fail(
+        "LIVE GEMINI CALL BLOCKED: a test tried to build a real Gemini client. Patch "
+        "outreach.llm.make_gemini_client (or the _call_llm seam) with a fake in the test that needs it.",
+        pytrace=False,
+    )
+
+
+@pytest.fixture(autouse=True)
+def _hermetic_llm(monkeypatch):
+    """No test may reach a real model or spend quota.
+
+    1. Every provider key is removed from the environment (including GEMINI_API_KEY_2/_3 -- Outreach no
+       longer reads them -- and the Anthropic/Groq/Tavily keys), so an un-stubbed call is ``no_key``.
+    2. If a test sets a key anyway and forgets to stub the client, building one fails loudly: both
+       ``outreach.llm.make_gemini_client`` and ``google.genai.Client`` are replaced with a guard. A test that
+       needs a client patches ``outreach.llm.make_gemini_client`` (or ``genai.Client``) itself, which wins
+       because it is applied later.
+    3. The retry pause is a no-op, so retry tests are instant (tests that assert the delay patch ``_sleep``).
+    """
+    import os
+
+    # Blank, never delete: an absent variable would let a later `load_dotenv` pull a developer's real key back in.
+    for name in list(os.environ):
+        if name.startswith(_PROVIDER_ENV_PREFIXES) or name in _PROVIDER_ENV_NAMES:
+            monkeypatch.setenv(name, "")
+    for name in _PROVIDER_ENV_NAMES + ("GEMINI_API_KEY",):
+        monkeypatch.setenv(name, "")
+
+    from outreach import llm
+    _live_gemini_blocked.real_make_gemini_client = llm.make_gemini_client  # for the one test of the factory itself
+    monkeypatch.setattr(llm, "make_gemini_client", _live_gemini_blocked)
+    monkeypatch.setattr(llm, "_sleep", lambda seconds: None)
+    try:
+        from google import genai
+        monkeypatch.setattr(genai, "Client", _live_gemini_blocked)
+    except ImportError:  # pragma: no cover
+        pass

@@ -8,7 +8,7 @@ Get the full CSG Agents system (Research + Outreach + Dashboard) running in ~5 m
 - Node.js 20+
 - Two terminal windows/tabs
 - Two Supabase projects (one per agent) with each `schema.sql` applied
-- API keys: Gemini (required for discovery), SMTP credentials (required to send), IMAP credentials (to detect replies), Hunter.io (contacts), Anthropic, Groq+Tavily (optional)
+- API keys: Gemini (required for discovery; also the only LLM key Outreach uses), SMTP credentials (required to send), IMAP credentials (to detect replies), Hunter.io (contacts), Anthropic, Groq+Tavily (optional)
 
 ## 1. Clone & navigate
 

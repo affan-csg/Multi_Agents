@@ -434,14 +434,17 @@ def pending_moves_by_item(conn: SupabaseConn, item_ids: list[str]) -> dict[str, 
     return out
 
 
-def events_by_item(conn: SupabaseConn, item_ids: list[str]) -> dict[str, list[OutreachEvent]]:
-    """Every audit event of each item, oldest first, in one read per 40 items. For the few items whose hold
-    reason depends on their history (``draft_review.unresolved``)."""
+def events_by_item(conn: SupabaseConn, item_ids: list[str], event_type: Optional[str] = None) -> dict[str, list[OutreachEvent]]:
+    """Every audit event of each item (or only those of ``event_type``), oldest first, in one read per 40 items. For
+    the few items whose hold reason depends on their history (``draft_review.unresolved``) and for the recorded
+    draft-quality check (``draft_quality.QUALITY_EVENT``)."""
     out: dict[str, list[OutreachEvent]] = {i: [] for i in item_ids}
     for start in range(0, len(item_ids), 40):
         part = item_ids[start:start + 40]
-        rows = conn.select("outreach_events", item_id=f"in.({','.join(part)})", order="created_at.asc")
-        for r in rows:
+        params: dict[str, Any] = {"item_id": f"in.({','.join(part)})", "order": "created_at.asc"}
+        if event_type:
+            params["event_type"] = f"eq.{event_type}"
+        for r in conn.select("outreach_events", **params):
             out.setdefault(r["item_id"], []).append(OutreachEvent(**r))
     return out
 

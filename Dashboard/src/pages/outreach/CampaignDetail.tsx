@@ -22,8 +22,10 @@ import { Avatar, EmptyState, Icon, ScorePill, type IconName } from "../../compon
 import { RunOverlay } from "../../components/RunOverlay";
 import { useCachedFetch, invalidate, patch } from "../../hooks/useCachedFetch";
 import {
-  HOLD_EXPLANATION, HOLD_LABEL, describeSendResult, holdSummary, pendingNote, sendBlockSummary,
+  HOLD_EXPLANATION, HOLD_LABEL, bulkRedraftSummary, describeSendResult, holdExplanation, holdSummary, keptDraftNotice,
+  pendingNote, sendBlockSummary,
 } from "../../recipientHold";
+import { QUALITY_FOOTNOTE, qualityChip, qualityLines, qualitySummary, reviseNotice } from "../../draftQuality";
 import { ConfirmModal } from "../../components/ConfirmModal";
 import { ChangeRecipientModal } from "../../components/ChangeRecipientModal";
 import { AddContactModal } from "../../components/AddContactModal";
@@ -480,6 +482,7 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
 
   const pendingItems = items.filter((i) => i.stage === "pending");
   const holdBanner = holdSummary(items);
+  const qualityBanner = qualitySummary(items);
   const sendBlockBanner = sendBlockSummary(items);
   const genericPendingCount = items.filter(
     (i) => (i.stage === "pending" || i.stage === "needs_review") && i.personalized_from === "template_only",
@@ -637,7 +640,20 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
     setReviseError(null);
     try {
       const revised = await outreachApi.reviseItem(selected.item_id, editInstruction.trim());
-      applyEdit(revised, revised);
+      if (revised.applied === false) {
+        // The change would have added a claim the research or the approved CSG positioning does not support:
+        // the email is exactly as it was, and the reviewer is told why.
+        setEditNote({ itemId: selected.item_id, text: reviseNotice(revised) ?? "The change was not applied.", problem: true });
+      } else {
+        applyEdit(revised, revised);
+        const notice = reviseNotice(revised);
+        if (notice) {
+          setEditNote((cur) => ({
+            itemId: selected.item_id, text: [cur?.itemId === selected.item_id ? cur.text : "", notice].filter(Boolean).join(" "),
+            problem: cur?.problem ?? false,
+          }));
+        }
+      }
       setEditOpen(false);
       setEditInstruction("");
     } catch (e) {
@@ -684,13 +700,16 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
     try {
       const redrafted = await outreachApi.redraftItem(selected.item_id);
       setPreview(redrafted);
+      // A failed re-draft keeps the previous email: say so and why, and leave the card's own reason alone.
+      if (redrafted.kept_existing_draft) setReviseError(keptDraftNotice(redrafted.draft_failure));
+      const draftFailure = redrafted.kept_existing_draft ? undefined : (redrafted.draft_failure ?? null);
       setSelected((cur) =>
-        cur ? { ...cur, subject: redrafted.subject, body: redrafted.body, personalized_from: redrafted.personalized_from, stage: redrafted.stage } : cur,
+        cur ? { ...cur, subject: redrafted.subject, body: redrafted.body, personalized_from: redrafted.personalized_from, stage: redrafted.stage, ...(draftFailure === undefined ? {} : { draft_failure: draftFailure }) } : cur,
       );
       patch<OutreachItem[]>(`campaign-items:${campaignId}`, (cur) =>
         (cur ?? []).map((i) =>
           i.item_id === selected.item_id
-            ? { ...i, subject: redrafted.subject, body: redrafted.body, personalized_from: redrafted.personalized_from, stage: redrafted.stage as Stage }
+            ? { ...i, subject: redrafted.subject, body: redrafted.body, personalized_from: redrafted.personalized_from, stage: redrafted.stage as Stage, ...(draftFailure === undefined ? {} : { draft_failure: draftFailure }) }
             : i,
         ),
       );
@@ -800,11 +819,7 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
       const res = await outreachApi.redraftGenericItems(campaignId);
       invalidate(`campaign-items:${campaignId}`);
       invalidate("outreach-analytics");
-      setBulkRedraftResult(
-        res.checked === 0
-          ? "No generic drafts to re-draft."
-          : `Checked ${res.checked} — ${res.upgraded} now personalized${res.still_generic ? `, ${res.still_generic} still generic (personalization failed even with a web search)` : ""}.`,
-      );
+      setBulkRedraftResult(bulkRedraftSummary(res));
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -1171,6 +1186,12 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
           <span>{holdBanner}. Open a card in the Needs Review column to see what it needs.</span>
         </div>
       )}
+      {qualityBanner && (
+        <div className="schedule-banner">
+          <Icon name="info" size={14} />
+          <span>{qualityBanner}. It only advises: open a card to see what it found. Nothing is held or blocked by it.</span>
+        </div>
+      )}
       {sendBlockBanner && (
         <div className="schedule-banner">
           <Icon name="info" size={14} />
@@ -1297,6 +1318,17 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
                             ))}
                           </div>
                         )}
+                        {(item.stage === "needs_review" || item.stage === "pending") && (() => {
+                          const chip = qualityChip(item.draft_quality);
+                          return chip && chip.tone !== "ok" && (
+                            <div className="kanban-card-holds">
+                              <span className={`kanban-hold-chip kanban-hold-chip--${chip.tone}`}
+                                    title="Automatic draft check. It only advises; it never holds or blocks approval.">
+                                Draft check: {chip.label}
+                              </span>
+                            </div>
+                          );
+                        })()}
                         {(() => {
                           const note = pendingNote(item);
                           return note && (
@@ -1410,6 +1442,25 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
             {editNote && editNote.itemId === selected.item_id && (
               <p className={editNote.problem ? "error-text" : "hint"} role="status">{editNote.text}</p>
             )}
+            {(selected.stage === "needs_review" || selected.stage === "pending") && selected.draft_quality && (() => {
+              const chip = qualityChip(selected.draft_quality);
+              const lines = qualityLines(selected.draft_quality);
+              const similar = selected.draft_quality.similar_to ?? [];
+              return (
+                <div className="drawer-panel" data-testid="draft-quality">
+                  <h4 className="drawer-subsection-title">
+                    Draft check{chip ? <span className={`kanban-hold-chip kanban-hold-chip--${chip.tone}`}> {chip.label}</span> : null}
+                  </h4>
+                  {lines.length === 0
+                    ? <p className="hint">No problems found.</p>
+                    : <ul className="hint">{lines.map((line) => <li key={line}>{line}</li>)}</ul>}
+                  {similar.length > 0 && (
+                    <p className="hint">Similar to the email for {[...new Set(similar.map((s) => s.company))].join(", ")}.</p>
+                  )}
+                  <p className="hint">{QUALITY_FOOTNOTE}</p>
+                </div>
+              );
+            })()}
             {previewLoading && <p className="hint">Drafting…</p>}
             {previewError && <p className="error-text">Couldn't draft a message: {previewError}</p>}
             {reviseError && !editOpen && <p className="error-text">{reviseError}</p>}
@@ -1652,7 +1703,7 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
                   <h3 className="drawer-section-title">Approval needed</h3>
                   <div className="drawer-panel drawer-panel--attention">
                     {(selected.hold_reasons ?? ["awaiting_approval" as const]).map((reason) => (
-                      <p className="hint" key={reason}>{HOLD_EXPLANATION[reason]}</p>
+                      <p className="hint" key={reason}>{holdExplanation(reason, selected)}</p>
                     ))}
                     {selected.recipient && (
                       <p className="hint">Approving makes this ready to send to <strong>{selected.recipient}</strong>.</p>

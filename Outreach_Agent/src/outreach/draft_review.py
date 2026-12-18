@@ -259,6 +259,38 @@ def other_holds(item: Any, prospect: Optional[ImportedProspect]) -> list[str]:
     return holds
 
 
+# --- why a draft is the generic template -------------------------------------------------------------
+
+DRAFT_FAILED_EVENT = "draft_failed"
+
+
+def record_draft_failure(conn: Any, item_id: str, failure: Any, *, source: str, **extra: Any) -> None:
+    """Keep, on the item's audit trail, why its draft is the static template: the model could not answer (no
+    key, rejected key, exhausted quota, rate limit, outage, empty or unparseable answer) or there was no research
+    to write from. ``failure`` is an ``llm.LlmFailure`` -- fixed vocabulary, never a prompt, an exception text or
+    a key. Informational only: it changes no stage and approves nothing. A failure to record it is swallowed (the
+    draft itself must not be lost to a bookkeeping error). ``extra`` adds fixed fields to the event, e.g.
+    ``kept_existing_draft=True`` when a failed redraft/revision left the previous text untouched."""
+    try:
+        now = db.utcnow()
+        db.add_event(conn, OutreachEvent(
+            event_id=f"{item_id}-draftfail-{int(now.timestamp() * 1000000)}", item_id=item_id,
+            event_type=DRAFT_FAILED_EVENT, actor="system", detail={**failure.as_detail(), "source": source, **extra},
+        ))
+    except Exception:  # pragma: no cover - bookkeeping must never break drafting
+        pass
+
+
+def latest_draft_failure(events: Iterable[OutreachEvent]) -> Optional[dict]:
+    """The most recent recorded reason (``code``, ``message``, ``source`` ...) a draft fell back to the template, or
+    None if none was recorded (an item drafted before this was kept)."""
+    last = None
+    for e in events:
+        if e.event_type == DRAFT_FAILED_EVENT:
+            last = e
+    return dict(last.detail or {}) if last else None
+
+
 # --- settling the item after an edit -----------------------------------------------------------------
 
 def _record_edit(conn: Any, item_id: str, *, source: str, personalization: str, problems: list[str],

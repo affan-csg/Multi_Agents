@@ -48,7 +48,7 @@ The Research Agent uses provider integrations for company discovery/research, qu
 
 The Outreach Agent maintains a local snapshot of imported prospects in its own database. It does not read or write the Research Agent's database. Prospect information is obtained from Research over HTTP, and `research_domain` is used as a cross-system identifier.
 
-The core workflow selects prospects for a campaign, generates personalized email drafts, presents them for review, and sends approved email through a configured SMTP account. Drafting can use qualification information from Research, other cached research fields, optional web-search-assisted redrafting, and a static template as a fallback. Campaign items are tracked through stages such as `needs_review`, `pending`, `sent`, `waiting`, `replied`, `booked`, and `not_interested`/failed.
+The core workflow selects prospects for a campaign, generates personalized email drafts, presents them for review, and sends approved email through a configured SMTP account. Drafting can use qualification information from Research, other cached research fields, and a static template as a fallback (with the reason shown when Gemini could not be used). Outreach uses a single `GEMINI_API_KEY` for every model call, including the Conversation Agent; it has no other provider and no web-search drafting. Campaign items are tracked through stages such as `needs_review`, `pending`, `sent`, `waiting`, `replied`, `booked`, and `not_interested`/failed.
 
 Outreach also contains several related but independently scoped capabilities:
 
@@ -105,8 +105,8 @@ Within Outreach, the Conversation Agent intentionally uses the Outreach database
 |---|---|---|
 | Supabase/PostgreSQL via PostgREST | Persistent storage, one project per backend agent | `RESEARCH_SUPABASE_*`, `OUTREACH_SUPABASE_*` |
 | Gemini | Research discovery and LLM tasks; also used for outreach drafting where configured | `GEMINI_API_KEY` and optional numbered keys |
-| Tavily and Groq | Research discovery fallback and optional web-search-assisted outreach redrafting | `TAVILY_API_KEY`, `GROQ_API_KEY` |
-| Anthropic | Optional qualification and outreach drafting/redrafting provider | `ANTHROPIC_API_KEY` |
+| Tavily and Groq | Research discovery fallback | `TAVILY_API_KEY`, `GROQ_API_KEY` |
+| Anthropic | Optional Research qualification provider | `ANTHROPIC_API_KEY` |
 | Hunter.io | Contact discovery | `HUNTER_API_KEY` |
 | SMTP | Outbound campaign email and any enabled automatic replies | SMTP and sender settings |
 | IMAP | Inbox/reply retrieval for the Conversation Agent | IMAP settings |

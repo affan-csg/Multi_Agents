@@ -14,8 +14,11 @@ fails leaves a recoverable draft rather than losing the composed reply.
 
 Drafting reuses personalize.py's LLM plumbing (_call_llm, _parse_llm_output,
 _sender_signature) rather than reimplementing it, so this agent inherits the
-same backend order, the same signature block, and the same parse contract as
-every other message the system writes.
+same single Gemini access point (llm.py, the one GEMINI_API_KEY), the same
+signature block, and the same parse contract as every other message the system
+writes. When a draft cannot be written, ``llm.last_failure()`` holds the reason
+(no key, quota, auth, outage, an unparseable answer) for the engine and routes
+to report.
 """
 
 from __future__ import annotations
@@ -25,7 +28,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Optional
 
-from .. import db, personalize
+from .. import db, llm, personalize
 from ..channels import SendError, send as send_via_channel, sender_identity
 from ..config import Config, asset_path
 from ..db import SupabaseConn, utcnow
@@ -122,6 +125,22 @@ def _thread_subject(original: Optional[str]) -> str:
     return subject if subject.lower().startswith("re:") else f"Re: {subject}"
 
 
+def _model_text(prompt: str, purpose: str) -> Optional[str]:
+    """One model call under ``purpose``, with the previous failure cleared first
+    so ``llm.last_failure()`` afterwards always describes THIS call."""
+    llm.reset_failure()
+    with llm.purpose(purpose):
+        return personalize._call_llm(prompt)
+
+
+def _parse(text: str, purpose: str) -> Optional[tuple[str, str]]:
+    parsed = personalize._parse_llm_output(text)
+    if not parsed:
+        with llm.purpose(purpose):
+            llm.record_failure("unparseable")
+    return parsed
+
+
 def compose_reply(
     cfg: Config,
     item: OutreachItem,
@@ -131,8 +150,9 @@ def compose_reply(
     intent: ReplyIntent,
     learning_context: Optional[str] = None,
 ) -> Optional[tuple[str, str]]:
-    """Draft the reply text. Returns (subject, body), or None if no LLM is
-    available or the response could not be parsed.
+    """Draft the reply text. Returns (subject, body), or None if the model
+    could not answer (no key, quota, outage ...) or the response could not be
+    parsed -- ``llm.last_failure()`` says which.
 
     None is not an error the caller should swallow silently -- it means a
     reply genuinely could not be written, and the engine records that on the
@@ -169,11 +189,11 @@ def compose_reply(
     )
     prompt = personalize._append_learning_context(prompt, learning_context)
 
-    text = personalize._call_llm(prompt)
+    text = _model_text(prompt, "reply")
     if not text:
         return None
 
-    parsed = personalize._parse_llm_output(text)
+    parsed = _parse(text, "reply")
     if not parsed:
         return None
 
@@ -207,8 +227,8 @@ def revise_reply(
     """Edit an already-drafted reply per a free-text instruction, instead of
     regenerating it from scratch -- mirrors personalize.revise_message's
     contract exactly (same prompt discipline: smallest edit that satisfies
-    the instruction, everything else preserved). Raises RuntimeError if no
-    LLM is available or the response can't be parsed; there is no sensible
+    the instruction, everything else preserved). Raises RuntimeError (naming the
+    reason) if the model could not answer or the response can't be parsed; there is no sensible
     non-LLM fallback for an arbitrary edit instruction, same as the cold-
     outreach version.
 
@@ -231,11 +251,11 @@ def revise_reply(
     )
     prompt = personalize._append_learning_context(prompt, learning_context)
 
-    text = personalize._call_llm(prompt)
+    text = _model_text(prompt, "reply_revision")
     if not text:
-        raise RuntimeError("no LLM available to revise this reply (GEMINI_API_KEY / ANTHROPIC_API_KEY not set, or the call failed)")
+        raise RuntimeError(f"could not revise this reply: {llm.describe_failure()}")
 
-    parsed = personalize._parse_llm_output(text)
+    parsed = _parse(text, "reply_revision")
     if not parsed:
         raise RuntimeError("LLM response could not be parsed into SUBJECT/BODY")
 
@@ -283,11 +303,11 @@ def compose_followup(
         .replace("{{signature}}", signature)
     )
 
-    text = personalize._call_llm(prompt)
+    text = _model_text(prompt, "followup")
     if not text:
         return None
 
-    parsed = personalize._parse_llm_output(text)
+    parsed = _parse(text, "followup")
     if not parsed:
         return None
 

@@ -9,7 +9,6 @@ dependencies = [
     "pyyaml>=6.0",
     "typer>=0.12",
     "rich>=13.7",
-    "anthropic>=0.69",
     "google-genai>=3.0.0",
     "python-dotenv>=1.0",
     "fastapi>=0.115",
@@ -29,6 +28,7 @@ packages = ["src/outreach"]
 
 [tool.hatch.build.targets.wheel.force-include]
 "config/outreach.yaml" = "outreach/config/outreach.yaml"
+"config/csg_positioning.yaml" = "outreach/config/csg_positioning.yaml"
 "prompts" = "outreach/prompts"
 
 [tool.pytest.ini_options]

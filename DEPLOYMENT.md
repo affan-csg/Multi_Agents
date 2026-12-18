@@ -44,7 +44,7 @@ OUTREACH_FROM_EMAIL=your-email@gmail.com
 IMAP_HOST=imap.gmail.com  # Needed by the Conversation Agent to detect replies
 IMAP_USERNAME=your-email@gmail.com
 IMAP_PASSWORD=your-app-password
-GEMINI_API_KEY=...  # And/or ANTHROPIC_API_KEY / GROQ_API_KEY for drafting (else a static template is used)
+GEMINI_API_KEY=...  # The only LLM key Outreach reads: drafting, revisions, Conversation Agent (else a static template is used and the reason is shown)
 CALENDLY_URL=...  # Optional: link offered in reply drafts
 # Optional: Calendly integration
 CALENDLY_API_TOKEN=...
@@ -261,7 +261,7 @@ Every route except `/auth/login`, `/healthz`, the Cloud Scheduler trigger, and t
 ## Scaling considerations
 
 - **Research discovery** (`csg discover`) can be long-running and memory-intensive; consider async job processing if runs grow large.
-- **Outreach personalization** is per-item and LLM-dependent; plan for API rate limits on Gemini/Anthropic/Groq.
+- **Outreach personalization** is per-item and Gemini-dependent (one `GEMINI_API_KEY`, no fallback provider); plan for Gemini rate limits and the daily quota, which Outreach shares with Research when both run in one process.
 - **Conversation Agent, inbox, Calendly, and follow-up polling** use the Cloud Scheduler trigger on Cloud Run because scaled-to-zero instances do not run in-process timers. The database lease in `automation_state` stops multiple replicas double-running a cycle. `AUTO_SYNC_ENABLED=true` remains for Railway/local single-instance deployments; otherwise polling is manual.
 - **Learning & Optimization** recomputation is synchronous per-request; at high volumes, move to event-driven or frontend caching.
 - **Analytics** uses paginated fetch to work around Supabase's 1000-row cap; high-volume instances may benefit from a dedicated aggregate store.

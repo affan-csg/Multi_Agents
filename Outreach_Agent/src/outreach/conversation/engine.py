@@ -31,11 +31,12 @@ other forty-nine from being processed.
 from __future__ import annotations
 
 import hashlib
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Optional
 
-from .. import db, recipients
+from .. import db, llm, recipients
 from ..config import Config
 from ..db import SupabaseConn, utcnow
 from ..models import (
@@ -44,6 +45,7 @@ from ..models import (
     HUMAN_REPLY_INTENTS,
     ConversationMessage,
     ConversationSettings,
+    OutreachEvent,
     OutreachItem,
     ReplyIntent,
     Stage,
@@ -184,6 +186,37 @@ def _store_inbound(
     return message if stored else None
 
 
+
+def _add_error(result: "TickResult", domain: str, text: str) -> None:
+    """Record an error for ``domain`` without overwriting one already noted for it
+    this tick (a failed classification and a failed draft usually share a cause)."""
+    previous = result.errors.get(domain)
+    result.errors[domain] = f"{previous}; {text}" if previous and text not in previous else text
+
+
+def _report_classification_failure(
+    conn: SupabaseConn, item: OutreachItem, message: ConversationMessage, result: "TickResult",
+) -> None:
+    """Make an LLM-caused `unclear` visible. Reports only -- the intent, the
+    card's stage and what the engine does next are exactly what they were: an
+    `unclear` reply still moves to Replied and is still replyable, so with
+    auto_reply ON it can still be answered automatically. (Known risk,
+    deliberately not changed in this phase.)
+
+    Nothing is recorded when the model genuinely answered `unclear`."""
+    failure = llm.last_failure()
+    if failure is None:
+        return
+    _add_error(result, item.research_domain,
+               f"reply could not be classified ({failure}); it was treated as unclear")
+    try:
+        db.add_event(conn, OutreachEvent(
+            event_id=str(uuid.uuid4()), item_id=item.item_id, event_type="classification_failed",
+            actor=ACTOR, detail={**failure.as_detail(), "message_id": message.message_id},
+        ))
+    except Exception:
+        pass  # visibility must never break reply handling
+
 def _process_inbound(
     conn: SupabaseConn,
     cfg: Config,
@@ -200,6 +233,8 @@ def _process_inbound(
     intent = classifier.classify(cfg, email_in)
     db.update_conversation_message(conn, message.message_id, intent=intent)
     result.classified[intent] = result.classified.get(intent, 0) + 1
+    if intent == "unclear":
+        _report_classification_failure(conn, item, message, result)
 
     # An autoresponder or a bounce is not a reply. Recording it is useful
     # history, but it must not move the card or mark the prospect as having
@@ -234,7 +269,7 @@ def _process_inbound(
         thread + [message], message, intent,
     )
     if composed is None:
-        result.errors[item.research_domain] = "could not draft a reply (no LLM available or unparseable response)"
+        _add_error(result, item.research_domain, f"could not draft a reply: {llm.describe_failure('no usable response')}")
         return
 
     subject, body = composed
@@ -436,7 +471,7 @@ def _run_followup(
         return
 
     def release(reason: str) -> None:
-        # A benign abort (reply landed, agent switched off, no LLM): drop the
+        # A benign abort (reply landed, agent switched off, model unavailable): drop the
         # claim so the number can be attempted again if it becomes due again.
         # A previously failed attempt keeps its failure count instead.
         if failures_so_far:
@@ -470,7 +505,7 @@ def _run_followup(
         previous_followups=previous, conversation_history=_history_text(thread),
     )
     if composed is None:
-        msg = "could not draft a follow-up (no LLM available or unparseable response)"
+        msg = f"could not draft a follow-up: {llm.describe_failure('no usable response')}"
         release(msg)
         result.errors[fresh.research_domain] = msg
         return

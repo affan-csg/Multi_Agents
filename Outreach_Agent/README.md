@@ -203,23 +203,43 @@ mailboxes) is exempt. The rate limit, the draft that is sent and auto-send are u
      email.
    - `OUTREACH_FROM_EMAIL` / `OUTREACH_FROM_NAME` — the From header on sent
      mail.
-   - `GEMINI_API_KEY` / `ANTHROPIC_API_KEY` / `GROQ_API_KEY` — optional, for
-     personalizing the drafted email from a prospect's
+   - `GEMINI_API_KEY` — optional, the **only** language-model key the
+     Outreach Agent reads. It personalizes the drafted email from a prospect's
      `pain_summary`/`recommended_angle`, or (if that's not available yet)
-     from other cached research fields directly. Three independent tiers,
-     tried in order: Gemini (rotating through `GEMINI_API_KEY_2`,
-     `GEMINI_API_KEY_3`, ... on a daily-quota 429 — see
-     [src/outreach/gemini_keys.py](src/outreach/gemini_keys.py)), then
-     Anthropic, then Groq (plain text, no search) — same convention as the
-     Research Agent's `csg qualify`, extended with the Groq tier so a single
-     provider's quota/outage/billing issue can't stall every draft. Without
-     any of the three, a plain templated email is sent instead (see
-     [src/outreach/personalize.py](src/outreach/personalize.py)).
-   - `GROQ_API_KEY` / `TAVILY_API_KEY` together — additionally used by the
-     Redraft button's "go find more information" tier (live web search), as
-     a backend independent of Gemini/Anthropic: Tavily does the actual
-     search, Groq drafts from its results. Tried between Gemini+`google_search` and
-     Anthropic+`web_search`; skipped (not an error) if either key is unset.
+     from other cached research fields directly, and also serves revisions,
+     redrafts and the whole Conversation Agent (reply classification, replies,
+     follow-ups). Every call goes through
+     [src/outreach/llm.py](src/outreach/llm.py): one provider (Gemini), one
+     key, no key rotation (`GEMINI_API_KEY_2`, `_3` ... are not read), no
+     Anthropic/Groq/Tavily fallback and no web-search drafting. A transient
+     rate limit or outage is retried once (pause capped at 10 s); a missing
+     or rejected key and an exhausted daily quota are not. Each request has a
+     45 s timeout. Without a working key a plain templated email is drafted
+     instead (see [src/outreach/personalize.py](src/outreach/personalize.py))
+     and the reason is shown: `draft_failure` on the board item (a
+     `draft_failed` event), `draft_failure` in the redraft response, and a
+     named reason in the 502 text of revise/reply calls and in the
+     Conversation Agent's tick errors. Failure codes: `no_key`, `auth`,
+     `quota_daily`, `rate_limited`, `unavailable`, `empty_response`,
+     `bad_request`, `error`, plus `unparseable` and `no_research_data`.
+     In the combined Server the process shares one `GEMINI_API_KEY` (and one
+     Gemini quota) with the Research Agent.
+     **A failed redraft or revision never replaces your text.** If the model
+     cannot answer when an item that already has a subject and body is
+     re-drafted (single or bulk), that subject and body are kept exactly as
+     they were, the reason is recorded (`draft_failed` event with
+     `kept_existing_draft`) and returned (`draft_failure`, `kept_existing_draft`),
+     and nothing is approved, promoted or sent; a failed revision answers 502
+     and changes nothing. Only a first draft with nothing to keep (or a company
+     with no research at all) falls back to the template.
+     **Known risk (unchanged behaviour, now visible):** if the model fails
+     while classifying a reply, the reply is treated as `unclear` exactly as
+     before — the card still moves to Replied and `unclear` is a replyable
+     intent, so with a campaign's Auto Reply ON an `unclear` reply can still
+     be answered automatically if the draft call then succeeds. The tick
+     error and a `classification_failed` event on the item now say it was
+     a model failure, not a genuinely unclear reply. Auto Reply is off by
+     default; leave it off while Gemini is failing.
 3. **Database**: paste [schema.sql](schema.sql) into **this** Outreach
    Supabase project's SQL editor (a fresh project, separate from Research's).
    On an existing project, re-running the whole file is safe
@@ -227,6 +247,61 @@ mailboxes) is exempt. The rate limit, the draft that is sent and auto-send are u
    individual migration files in `migrations/` (e.g.
    [005_learning_agent.sql](migrations/005_learning_agent.sql) for the new
    Learning Agent tables).
+
+## Draft quality, research context and CSG positioning
+
+Drafting runs through **pipeline v2** (`personalization.pipeline: v2`, the default; `v1` restores the earlier prompts
+unchanged and needs no other change). Everything below is deterministic code around the one model call
+([llm.py](src/outreach/llm.py)); none of it calls Gemini by itself, and **none of it approves, promotes, holds, blocks or
+sends an email** -- a person's approval (`POST /items/{id}/approve`) is still the only way to `pending`.
+
+- **Research context** ([context.py](src/outreach/context.py)). A numbered *fact sheet* is built only from what Outreach already
+  holds for the company (no Research call, no Research change): company facts `F1..Fn` (the stored description, industry,
+  region and, only when Research recorded them with a source link and not as an estimate, business category, headquarters
+  and headcount band; funding and revenue are never offered), and up to three current roles `R1..R3` -- ranked by an
+  own-page link, a practice area and a job description, near-duplicate titles merged, searched-for leads no employer page
+  confirmed left out -- each with location, employment type, how long it has been open and a short excerpt of its job
+  description with equal-opportunity text, benefits and pay removed. Research's score explanation is not sent to the model;
+  `pain_summary`/`recommended_angle` go in as "analyst notes -- do not quote". A company whose research Research does not
+  stand behind (`needs_evidence_review`) contributes no profile facts. Unknown hiring data reads "does NOT mean they are
+  not hiring".
+- **CSG positioning** ([config/csg_positioning.yaml](config/csg_positioning.yaml), [positioning.py](src/outreach/positioning.py)).
+  A claim has a `status`; only `confirmed` claims are ever shown to the model, offered by `select_angle` (a deterministic match
+  of the roles' practice area, title keywords and delivery fit) or counted as support by the quality check. **Today only the
+  one-line description production emails already used is confirmed.** The practice areas, engagement models and delivery pools
+  are copied from Research's qualification prompt and the three older outreach-prompt models (embedded teams,
+  recruiting-as-a-service, executive search) have no source; all stay `needs_confirmation` until a person confirms them, and
+  there is no proof point (client, result, number). A confirmed claim must name a `source`; a malformed file confirms nothing.
+  A `never_claim` list bans guarantees, past results, placement counts, client names, years in business, speed, vetting and
+  savings claims outright. To switch a claim on, edit its `status` -- no code change.
+- **Drafting** ([drafting.py](src/outreach/drafting.py), [prompts/outreach_email_v2.md](prompts/outreach_email_v2.md)). The
+  model gets the fact sheet, the confirmed claims, an opening style and a closing-ask style chosen **by code** from closed
+  lists (constrained by the facts that exist, rotated by position in the campaign, and away from the previous draft on a
+  redraft), the campaign's earlier openings and asks to avoid, the learning/optimization guidance before the output rules, and
+  a JSON output contract (`subject`, `body`, `facts_used`, `csg_claims`). The SDK's response-schema option is **not** used (it is
+  unverified on the Express Mode client without a live call): JSON is requested in the prompt and parsed leniently, and the
+  older `SUBJECT:`/`BODY:` answer is still accepted. The greeting (the contact's first name, computed in code) and the exact
+  signature are added by code, so a duplicated or missing signature cannot happen.
+- **Quality check** ([draft_quality.py](src/outreach/draft_quality.py)). `evaluate()` returns coded issues, each an `error` or a
+  `warning`: *format* (subject, markdown, leftover `SUBJECT:`/`BODY:`, placeholders, length, signature once and last, greeting),
+  *personalization* (the generic template, weak or missing company context -- reusing `draft_review.check`), *unsupported claims*
+  (any number, amount, percentage or year not in the fact sheet or confirmed claims, technologies and job titles the research does
+  not mention, "not hiring" wording, banned claims, an unconfirmed CSG service, fact or claim ids the sheet does not hold),
+  *language* (internal jargon such as Tier A or ICP, stock phrases, a repeated sentence, more than one ask). At creation, an
+  error or a repeated draft triggers **one** repair call that lists exactly those problems (at most two model calls per draft;
+  the better text is kept; a failed repair keeps the first draft). A draft that still has problems is kept **with them attached**.
+  The result is stored as a `draft_checked` event (no migration) and shown on the board (`draft_quality`), in the drawer's
+  "Draft check" panel and as a card chip; it is refreshed after every redraft, revision, manual save and re-check.
+  Thresholds are in `personalization.quality` in `config/outreach.yaml`.
+- **Repetition across a campaign.** Each new draft is compared with the campaign's other drafts after names, greeting,
+  signature and the approved CSG description are masked out: shared 5-word runs, the opening sentence, the subject (reported only
+  once two other drafts share it) and the closing ask (once three do). Ordinary similarities -- the same signature, the confirmed
+  CSG sentence, a short common ask, two companies hiring the same role -- are not flagged. Cross-campaign comparison is not done.
+- **Revision and redraft.** `revise_message` uses the same fact sheet, the confirmed claims and the existing draft's known issues,
+  may add only supported statements, and returns a `note` explaining anything it could not do. A revision that would *add* an
+  unsupported claim (after one repair attempt) is **not applied**: the email stays exactly as it was and the response says
+  `applied: false` with the reason. A redraft shows the model the text it replaces and avoids its styles. A failed redraft or
+  revision still keeps the existing draft (Phase 0), and editing an approved email still sends it back for approval.
 
 ## Qualification status — reflecting Research's qualify outcome
 
@@ -554,8 +629,9 @@ pytest
 724 tests, no network (a fake in-memory PostgREST fixture in
 [tests/conftest.py](tests/conftest.py) stands in for Supabase; the Calendly
 suite additionally never calls `api.calendly.com` — `httpx.Client.get/post`
-is monkeypatched per test, same convention as the Gemini/Anthropic/Tavily
-tests) — roughly 128 core Outreach + 197 Conversation + 94 Automation/
+is monkeypatched per test; no test can reach Gemini: an autouse guard in
+`tests/conftest.py` clears every provider key and replaces the client factory
+with a loud failure) — roughly 128 core Outreach + 197 Conversation + 94 Automation/
 follow-up + 110 Learning + 41 Campaign-Level Optimization + 120 Calendly
 Integration + 29 Analytics tests, by file:
 
@@ -571,23 +647,16 @@ Integration + 29 Analytics tests, by file:
   field only when the latest attempt actually failed with no success since —
   never for a domain that hasn't been qualified yet, and never once a retry
   succeeds (see **Qualification status** below).
-- [test_personalize.py](tests/test_personalize.py) — the full tiered
+- [test_personalize.py](tests/test_personalize.py) — the tiered
   personalization strategy: `pain_summary`/`recommended_angle` (qualify
   output) → other cached research data (industry/description/open
-  reqs/score explanation) via a plain LLM call → (redraft only) a live
-  web-search-augmented LLM call across three independent backends
-  (Gemini+`google_search` → Groq+Tavily → Anthropic+`web_search`) → static
-  template — including that each tier is skipped once an earlier one
-  already succeeds, that `use_web_search` defaults to `False` so campaign
-  creation never triggers a live search on its own, and that the
+  reqs/score explanation) via a plain LLM call → static template (with the
+  reason in `DraftedMessage.failure`) — including that each tier is skipped
+  once an earlier one already succeeds, that there is no web-search tier
+  (the `use_web_search` parameter and its helpers are gone), and that the
   `{{open_reqs}}` prompt placeholder never reads an empty req list as
   "confirmed not hiring" when `hiring_signal == "unknown"` (see
   `personalize._render_open_reqs`).
-- [test_groq_tavily_fallback.py](tests/test_groq_tavily_fallback.py) — the
-  HTTP-level mechanics of the Groq+Tavily backend in isolation: Tavily
-  search results feeding Groq's draft, and clean fallback (`None` or the
-  explicit `BODY_UNAVAILABLE` sentinel) when either call fails or a
-  required key is missing.
 - [test_pipeline.py](tests/test_pipeline.py) — campaign creation, sending,
   and stage transitions.
 - [test_db_roundtrip.py](tests/test_db_roundtrip.py) — every model field
@@ -605,9 +674,8 @@ Integration + 29 Analytics tests, by file:
 - [test_redraft.py](tests/test_redraft.py) — a redraft never moves an item to
   `pending`, however good the new draft is (a person approves it); a
   `pending` item whose recipient vanished or changed still goes back to
-  `needs_review`. Also asserts that both
-  redraft endpoints request `use_web_search=True`, since a deliberate
-  redraft is exactly the case worth the cost of a live search.
+  `needs_review`. Also asserts that neither
+  redraft endpoint uses web search any more.
 - [test_delete_research_run.py](tests/test_delete_research_run.py) —
   `db.delete_by_research_run`'s cascade cleanup (prospects, campaigns,
   items, events) when the Research Agent deletes a run, including the
@@ -667,10 +735,32 @@ so the full reply path runs with no mailbox, no LLM, and no waiting:
 - [test_email_channel.py](tests/test_email_channel.py) — that `send()` only
   sets threading headers when `in_reply_to` is given, and sets them
   correctly when it is.
-- [test_llm_fallback.py](tests/test_llm_fallback.py) — the three-tier
-  fallback chain (Gemini → Anthropic → Groq), Gemini's multi-key rotation
-  (advancing only on a *daily* quota 429, not a per-minute rate limit), and
-  that a non-quota error is not swallowed by the key pool.
+- [test_llm.py](tests/test_llm.py) — `outreach.llm`, the single Gemini access
+  point: failure-code mapping (auth, daily quota vs per-minute limit, 5xx and
+  connection errors, empty and bad requests), the one-retry / 10 s cap policy
+  and the calls that are never retried, key and token redaction (no key,
+  prompt or raw exception text in results, logs or events), isolation between
+  concurrent requests, that `GEMINI_API_KEY_2`/`_3` and other providers' keys
+  are never used, a source scan that no other provider or `use_web_search`
+  remains, and that the conftest guard really fails a stray live call.
+- [test_llm_workflow.py](tests/test_llm_workflow.py) — failures made visible
+  through the existing workflow: the `draft_failed` event and `draft_failure`
+  on the board and in redraft responses, the named reason in revise/reply 502s,
+  the Conversation Agent's classification and follow-up failures (unchanged
+  `unclear` handling and stage, a follow-up outage releasing its claim
+  without using up attempts), and that no failure path reaches `pending`.
+- [test_positioning.py](tests/test_positioning.py) — the CSG positioning guide: the shipped file validates and confirms only the
+  identity claim, nothing is authored (every other claim names where its wording came from), malformed guides are refused,
+  `select_angle`, unconfirmed-service and banned-claim detection.
+- [test_context.py](tests/test_context.py) — the fact sheet: facts need a source link, role ranking and de-duplication,
+  excerpt cleaning, size caps, analyst notes never counting as support, unknown hiring data, first name.
+- [test_draft_quality.py](tests/test_draft_quality.py) — one table-driven case per quality check (and a case that must *not*
+  fire), the campaign repetition checks including legitimate similarities, thresholds from config.
+- [test_drafting_v2.py](tests/test_drafting_v2.py) — the v2 pipeline with the model stubbed: what the prompt contains (and never
+  contains), code-built greeting and signature, structured and legacy answers, the one-repair rule, style rotation, v1 rollback,
+  revision (notes, unsupported additions never applied).
+- [test_quality_workflow.py](tests/test_quality_workflow.py) — the same through the real workflow: creation, the board, redraft,
+  bulk redraft, revise and manual save, and that a check never approves, holds, blocks or sends anything.
 - [test_bookings.py](tests/test_bookings.py) — `GET /bookings`: pooling
   across campaigns, excluding every non-`booked` stage, stable sort order
   (including a same-microsecond tie on Windows), and the Calendly link

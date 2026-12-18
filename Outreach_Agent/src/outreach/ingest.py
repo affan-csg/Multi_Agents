@@ -16,13 +16,14 @@ from __future__ import annotations
 import uuid
 from typing import Any, Optional
 
-from . import db
+from . import db, draft_review
 from . import manual_contact
 from . import recipients
 from .config import Config
 from .db import SupabaseConn
 from .models import Campaign, ImportedProspect, OutreachItem
 from .personalize import _sender_signature, draft_message
+from . import draft_quality
 from .research_client import ResearchClient
 
 
@@ -285,8 +286,15 @@ def create_campaign_from_prospects(
 
     combined_context = "\n\n".join(c for c in (learning_ctx, optimization_ctx) if c) or None
 
+    # The campaign's other drafts (earlier ones already in the database, and each one made in this loop) are what a
+    # new draft is compared with for repeated wording, and what it is told not to copy (draft_quality / drafting).
+    try:
+        siblings = draft_quality.siblings_for(conn, campaign.campaign_id)
+    except Exception:  # pragma: no cover - repetition control must never block campaign creation
+        siblings = []
+
     for p in top:
-        draft = draft_message(cfg, p, learning_context=combined_context)
+        draft = draft_message(cfg, p, learning_context=combined_context, siblings=siblings)
         # Every new item waits in Manual Review for a person's approval, whatever it looks like. What else may
         # hold it is shown on the card (``api._recipient_view``): no contact yet ("Contact needed"), an address
         # Hunter has not confirmed, nothing to personalize from (a 'template_only' draft means every tier of
@@ -305,8 +313,24 @@ def create_campaign_from_prospects(
             to_email=recipients.address(p),
         )
         db.create_item(conn, item)
+        if getattr(draft, "failure", None):
+            # Why this item got the generic template (no key, quota, auth, outage, no research ...). Recorded
+            # beside the item; it changes no stage and approves nothing -- the item waits in Manual Review.
+            draft_review.record_draft_failure(conn, item.item_id, draft.failure, source="campaign_creation")
+        elif getattr(draft, "quality", None) is not None:
+            # The automatic quality check of this draft (information only: it changes no stage, approves nothing).
+            draft_quality.record(conn, item.item_id, draft.quality, source="campaign_creation",
+                                 repaired=bool(getattr(draft, "repaired", False)),
+                                 **_style_fields(getattr(draft, "styles", None)))
+            siblings.append(draft_quality.Sibling(label=p.name or p.research_domain, subject=draft.subject,
+                                                  body=draft.body, item_id=item.item_id))
 
     return campaign, excluded
+
+
+def _style_fields(styles: Any) -> dict[str, str]:
+    """The opening / closing-ask styles a draft was planned with, as event fields (so a redraft can avoid them)."""
+    return {"opening_style": styles[0], "cta_style": styles[1]} if styles else {}
 
 
 # Fixed test fixtures for `create_test_campaign` -- fake domains that will

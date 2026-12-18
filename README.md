@@ -126,7 +126,7 @@ project — see each one's own README:
   Research→Outreach hand-off.
 - [Outreach_Agent/README.md](Outreach_Agent/README.md) — campaign creation,
   the tiered email-personalization strategy (qualify data → cached research
-  data → live web search → static template), sending, the pipeline board.
+  data → static template), sending, the pipeline board.
 - [Dashboard/README.md](Dashboard/README.md) — adding a new agent's pages,
   the shared design system, the stale-while-revalidate data layer.
 - [Server/README.md](Server/README.md) — the single-port composition layer:
@@ -163,11 +163,11 @@ project — see each one's own README:
    richest data actually available, in order: `pain_summary`/
    `recommended_angle` (if `csg qualify` finished) → other cached research
    fields (industry/description/open reqs/score explanation) via a plain LLM
-   call → (Redraft only) a live web-search-augmented LLM call, tried across
-   three independent backends (Gemini+`google_search` → Groq+Tavily →
-   Anthropic+`web_search`) → a static template as the last resort. Only that
-   final static-template path sends an item to **Needs Review** — anything
-   an LLM could genuinely personalize from goes straight to **Pending**.
+   call → a static template as the last resort. All drafting uses one
+   provider and one key (Gemini, `GEMINI_API_KEY`; no other provider, no
+   web-search drafting) and a failed call says why. Every new item waits in
+   **Needs Review** for a person's approval; only that approval moves it to
+   **Pending**.
 5. **Send** (Outreach Agent + Dashboard) — a person reviews and sends from
    the pipeline board. This is where the Outreach Agent's job ends.
 6. **Converse** (Conversation Agent) — once switched on for a campaign, it
