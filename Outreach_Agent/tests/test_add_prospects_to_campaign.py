@@ -204,26 +204,26 @@ def test_a_failed_card_elsewhere_is_not_an_engagement(world):
 
 def test_ineligible_prospects_are_reported_with_a_reason_and_never_become_cards(world):
     db.upsert_prospect(world.conn, _prospect("ok.com"))
-    db.upsert_prospect(world.conn, _prospect("tier-c.com", tier="C"))
+    db.upsert_prospect(world.conn, _prospect("tier-d.com", tier="D"))
     db.upsert_prospect(world.conn, _prospect("no-tier.com", tier=None))
     db.upsert_prospect(world.conn, _prospect("unselected.com", advanced=False))
 
     report = ingest.add_prospects_to_campaign(
-        world.conn, world.cfg, "camp-1", domains=["ok.com", "tier-c.com", "no-tier.com", "unselected.com", "uncached.com"])
+        world.conn, world.cfg, "camp-1", domains=["ok.com", "tier-d.com", "no-tier.com", "unselected.com", "uncached.com"])
 
     assert sorted(_items(world)) == ["ok.com"]
     reasons = {r["domain"]: r["reason"] for r in report["not_eligible"]}
-    assert reasons == {"tier-c.com": ingest.TIER_NOT_QUALIFIED, "no-tier.com": ingest.TIER_NOT_QUALIFIED,
+    assert reasons == {"tier-d.com": ingest.TIER_NOT_QUALIFIED, "no-tier.com": ingest.TIER_NOT_QUALIFIED,
                        "unselected.com": ingest.NOT_ADVANCED}
     assert all(r["message"] for r in report["not_eligible"])
     assert [r["domain"] for r in report["not_imported"]] == ["uncached.com"]
-    assert "tier-c.com" not in world.drafted and "unselected.com" not in world.drafted
+    assert "tier-d.com" not in world.drafted and "unselected.com" not in world.drafted
 
 
 def test_the_plan_reads_only_and_says_what_each_company_would_do(world):
     db.upsert_prospect(world.conn, _prospect("new.com", score=90))
     db.upsert_prospect(world.conn, _prospect("here.com"))
-    db.upsert_prospect(world.conn, _prospect("c.com", tier="C"))
+    db.upsert_prospect(world.conn, _prospect("d.com", tier="D"))
     ingest.add_prospects_to_campaign(world.conn, world.cfg, "camp-1", domains=["here.com"])
     drafted = list(world.drafted)
 
@@ -231,7 +231,7 @@ def test_the_plan_reads_only_and_says_what_each_company_would_do(world):
 
     assert [p.research_domain for p in plan.addable] == ["new.com"]
     assert [r["domain"] for r in plan.already_in_campaign] == ["here.com"]
-    assert [r["domain"] for r in plan.not_eligible] == ["c.com"]
+    assert [r["domain"] for r in plan.not_eligible] == ["d.com"]
     assert world.drafted == drafted and sorted(_items(world)) == ["here.com"]    # nothing drafted or written
 
 
@@ -247,15 +247,15 @@ def served(world, monkeypatch):
 
 def test_the_add_route_reports_every_outcome(served):
     db.upsert_prospect(served.conn, _prospect("a.com"))
-    db.upsert_prospect(served.conn, _prospect("c.com", tier="C"))
+    db.upsert_prospect(served.conn, _prospect("d.com", tier="D"))
 
-    report = api.add_prospects("camp-1", api.AddProspectsRequest(domains=["a.com", "c.com", "gone.com"]))
+    report = api.add_prospects("camp-1", api.AddProspectsRequest(domains=["a.com", "d.com", "gone.com"]))
 
     assert [r["domain"] for r in report["added"]] == ["a.com"]
-    assert [r["domain"] for r in report["not_eligible"]] == ["c.com"]
+    assert [r["domain"] for r in report["not_eligible"]] == ["d.com"]
     assert [r["domain"] for r in report["not_imported"]] == ["gone.com"]
     view = api.addable_prospects("camp-1")
-    assert {p["domain"]: p["status"] for p in view["prospects"]} == {"a.com": "already_in_campaign", "c.com": "not_eligible"}
+    assert {p["domain"]: p["status"] for p in view["prospects"]} == {"a.com": "already_in_campaign", "d.com": "not_eligible"}
 
 
 def test_the_plan_route_lists_other_cards_and_flags_an_engaged_company(served):

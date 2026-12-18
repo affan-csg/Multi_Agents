@@ -3818,13 +3818,13 @@ button.ghost:hover:not(:disabled) {
   }
 }
 
-/* The three ways to choose who advances (Top N, All Tier A, All Tier A + B). */
-.region-grid--three {
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+/* The four ways to choose who advances (Top N, All Tier A, All Tier A + B, All Tier A + B + C). */
+.region-grid--four {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
 }
 
 @media (max-width: 700px) {
-  .region-grid--three {
+  .region-grid--four {
     grid-template-columns: minmax(0, 1fr);
   }
 }

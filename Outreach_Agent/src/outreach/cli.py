@@ -51,7 +51,7 @@ def _cfg(path: Optional[Path]):
 @app.command("import-prospects")
 def import_prospects_cmd(
     run_id: str = typer.Argument(..., help="Research Agent run_id (or 'all')"),
-    tiers: str = typer.Option("A,B", "--tiers", help="Comma-separated tiers to import"),
+    tiers: Optional[str] = typer.Option(None, "--tiers", help="Comma-separated tiers to import (default: A,B,C)"),
     min_score: Optional[float] = typer.Option(None, "--min-score"),
     limit: Optional[int] = typer.Option(None, "--limit", "-n"),
     config: Optional[Path] = typer.Option(None, "--config", "-c"),
@@ -62,7 +62,7 @@ def import_prospects_cmd(
     try:
         imported, excluded, blocked = ingest.import_prospects_detailed(
             conn, cfg, run_id,
-            tiers=[t.strip().upper() for t in tiers.split(",")],
+            tiers=[t.strip().upper() for t in tiers.split(",")] if tiers else None,
             min_score=min_score, limit=limit,
         )
         console.print(f"[green]imported[/green] {len(imported)} prospect(s) from run {run_id}")

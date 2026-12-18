@@ -401,7 +401,7 @@ class DiscoveryStats:
     qualify: Optional[dict[str, Any]] = None
     contacts: Optional[dict[str, Any]] = None
     auto_qualify_top_n: int = 0
-    auto_qualify_tiers: Optional[str] = None     # "A" / "AB" when the run selected by tier, None for a count
+    auto_qualify_tiers: Optional[str] = None     # "A" / "AB" / "ABC" when the run selected by tier, None for a count
     auto_qualify_skipped_tier: int = 0
     # Tier A/B companies not auto-qualified, with the reasons.
     held_for_review: dict = field(default_factory=dict)
@@ -1233,8 +1233,8 @@ async def run_discovery(
     `auto_qualify_top`, when given, OVERRIDES auto_pipeline's cap with an
     explicit N instead of the configured default -- this is what the CLI's
     `--auto-qualify-top` flag drives, after its own cost confirmation (see
-    cli.py). `auto_qualify_tiers` ("A" or "AB") is the other way to choose: every Tier A (or Tier A and B)
-    company the run scores is selected, with no count. It excludes `auto_qualify_top`: a run is asked for a
+    cli.py). `auto_qualify_tiers` ("A", "AB" or "ABC") is the other way to choose: every Tier A (or Tier A and B,
+    or Tier A, B and C) company the run scores is selected, with no count. It excludes `auto_qualify_top`: a run is asked for a
     count or a tier, never both (`DiscoveryError`). Passing `auto_pipeline=False` with `auto_qualify_top=None` skips
     qualify/contacts/hand-off entirely (the CLI's default -- a person must
     explicitly opt in there, since it spends real quota with no automatic
@@ -1750,10 +1750,14 @@ async def _auto_qualify_and_contact(
         if on_progress:
             on_progress("qualify", done, total, domain)
 
+    # qualify_run keeps to Tier A/B unless told otherwise; a selected Tier C company ("ABC") must be let through.
+    # Only when the selection holds one, so every other selection calls it exactly as before.
+    wider = {"tiers": list(handoff.SELECTABLE_TIERS)} if any(r.get("tier") == "C" for r in selection.selected) else {}
     try:
         stats.qualify = await _call_with_compatible_kwargs(
             qualify_mod.qualify_run,
             conn, run_id, domains=domains, on_progress=qual_progress, ensure_owned=ensure_owned,
+            **wider,
         )
     except qualify_mod.QualificationError as exc:
         stats.qualify = {"error": str(exc)}
@@ -1793,7 +1797,10 @@ def _campaign_name(run_id: str, stats: DiscoveryStats, imported_count: int) -> s
     campaign by region/date/size at a glance, not decode a job id."""
     tiers = stats.pipeline.tiers if stats.pipeline else {}
     tier_a, tier_b = tiers.get("A", 0), tiers.get("B", 0)
-    tier_bits = [f"{n} Tier {t}" for t, n in (("A", tier_a), ("B", tier_b)) if n]
+    counted = (("A", tier_a), ("B", tier_b))
+    if stats.auto_qualify_tiers == "ABC":   # the only selection that can hand over Tier C companies
+        counted += (("C", tiers.get("C", 0)),)
+    tier_bits = [f"{n} Tier {t}" for t, n in counted if n]
     tier_summary = " + ".join(tier_bits) if tier_bits else f"{imported_count} prospects"
 
     try:
@@ -1880,6 +1887,8 @@ async def _handoff_to_outreach(
     from .outreach_client import OutreachClient, OutreachClientError
 
     client = OutreachClient(base)
+    # Outreach admits a prospect only if its tier is asked for; the "ABC" selection includes Tier C companies.
+    handoff_tiers = list(handoff.TIER_MODES["ABC"] if stats.auto_qualify_tiers == "ABC" else handoff.ADVANCING_TIERS)
     stage = "import"
     imported_count: Optional[int] = None
     excluded: list[dict[str, Any]] = []
@@ -1887,7 +1896,7 @@ async def _handoff_to_outreach(
         imported = _call_with_compatible_kwargs(
             client.import_prospects,
             run_id,
-            tiers=["A", "B"],
+            tiers=handoff_tiers,
             idempotency_key=f"research-handoff-import:{run_id}",
             domains=stats.advanced_domains,
         )
@@ -1913,7 +1922,7 @@ async def _handoff_to_outreach(
         created = _call_with_compatible_kwargs(
             client.create_campaign,
             name=_campaign_name(run_id, stats, imported_count),
-            research_run_id=run_id, tiers=["A", "B"],
+            research_run_id=run_id, tiers=handoff_tiers,
             campaign_id=_handoff_campaign_id(run_id),
             domains=stats.advanced_domains,
         )

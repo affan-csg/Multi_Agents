@@ -8,7 +8,7 @@ import {
   selectionSentence, type TopNMode,
 } from "./topNSelection";
 
-const MODES: TopNMode[] = ["custom", "tier_a", "tier_ab"];
+const MODES: TopNMode[] = ["custom", "tier_a", "tier_ab", "tier_abc"];
 
 describe("what a run asks for in each mode", () => {
   it("custom sends the count exactly as before, and no tier", () => {
@@ -39,6 +39,13 @@ describe("what a run asks for in each mode", () => {
     }
   });
 
+  it("All Tier A + B + C sends the tier ABC and no count, whatever the count field holds", () => {
+    for (const n of ["25", "0", "", "7"]) {
+      expect(selectionRequest("tier_abc", n)).toEqual({ auto_qualify_tiers: "ABC" });
+      expect("auto_qualify_top" in selectionRequest("tier_abc", n)).toBe(false);
+    }
+  });
+
   it("never sends a count and a tier together, in any mode", () => {
     for (const mode of MODES) {
       for (const n of ["", "0", "25", "9999"]) {
@@ -54,6 +61,7 @@ describe("what a run asks for in each mode", () => {
     expect(JSON.stringify(selectionRequest("custom", "0"))).toBe('{"auto_qualify_top":0}');
     expect(JSON.stringify(selectionRequest("tier_a", "25"))).toBe('{"auto_qualify_tiers":"A"}');
     expect(JSON.stringify(selectionRequest("tier_ab", "25"))).toBe('{"auto_qualify_tiers":"AB"}');
+    expect(JSON.stringify(selectionRequest("tier_abc", "25"))).toBe('{"auto_qualify_tiers":"ABC"}');
   });
 });
 
@@ -63,6 +71,7 @@ describe("how the selected mode reads", () => {
     expect(selectionLabel("custom", "0")).toContain("skip qualify + contacts");
     expect(selectionLabel("tier_a", "25")).toBe("All Tier A");
     expect(selectionLabel("tier_ab", "25")).toBe("All Tier A + B");
+    expect(selectionLabel("tier_abc", "25")).toBe("All Tier A + B + C");
   });
 
   it("keeps the custom wording the form always had", () => {
@@ -87,17 +96,29 @@ describe("how the selected mode reads", () => {
     expect(selectionSentence("tier_a", "0")).toContain("every Tier A company");
   });
 
+  it("says what All Tier A + B + C does: every company of the three tiers, uncapped, and the Hunter.io cost", () => {
+    expect(selectionFootnote("tier_abc", "25")).toContain("every Tier A, Tier B and Tier C company");
+    expect(selectionFootnote("tier_abc", "25")).toContain("no cap");
+    expect(selectionFootnote("tier_abc", "25")).toContain("many companies");
+    expect(selectionFootnote("tier_abc", "25")).toContain("Hunter.io quota");
+    expect(selectionSentence("tier_abc", "0")).toBe("then qualify and find contacts for every Tier A, Tier B and Tier C company");
+    expect(selectionCount("tier_abc", "25")).toBe("All A+B+C");
+    expect(selectionCount("tier_ab", "25")).toBe("All A+B");                // the other options read as before
+  });
+
   it("a tier mode always qualifies someone; a custom count only when it is above zero", () => {
     expect(selectionQualifies("tier_a", "0")).toBe(true);
     expect(selectionQualifies("tier_ab", "")).toBe(true);
+    expect(selectionQualifies("tier_abc", "0")).toBe(true);
     expect(selectionQualifies("custom", "0")).toBe(false);
     expect(selectionQualifies("custom", "")).toBe(false);
     expect(selectionQualifies("custom", "5")).toBe(true);
   });
 
-  it("offers exactly the three modes, once each", () => {
-    expect(TOP_N_MODES.map((m) => m.mode)).toEqual(["custom", "tier_a", "tier_ab"]);
-    expect(TOP_N_MODES.map((m) => m.label)).toEqual(["Custom number", "All Tier A", "All Tier A + B"]);
+  it("offers exactly the four modes, once each, with the existing three first and unchanged", () => {
+    expect(TOP_N_MODES.map((m) => m.mode)).toEqual(["custom", "tier_a", "tier_ab", "tier_abc"]);
+    expect(TOP_N_MODES.map((m) => m.label)).toEqual(
+      ["Custom number", "All Tier A", "All Tier A + B", "All Tier A + B + C"]);
   });
 });
 
@@ -107,13 +128,14 @@ describe("the run form", () => {
     <RunConfig regions={null} activeJob={null} error={null} onDiscover={noop} onCancel={noop} onResume={noop}
       cancelling={false} />);
 
-  it("shows the three modes as one choice, with exactly one selected", () => {
+  it("shows the four modes as one choice, with exactly one selected", () => {
     expect(html).toContain('role="radiogroup"');
-    expect(html.match(/role="radio"/g)).toHaveLength(3);
+    expect(html.match(/role="radio"/g)).toHaveLength(4);
     expect(html.match(/aria-checked="true"/g)).toHaveLength(1);
     expect(html).toContain("Custom number");
     expect(html).toContain("All Tier A");
     expect(html).toContain("All Tier A + B");
+    expect(html).toContain("All Tier A + B + C");
   });
 
   it("starts on the custom number with the count it always had, and says so", () => {
@@ -142,10 +164,11 @@ describe("the Top N selector", () => {
     ["custom", "Custom number"],
     ["tier_a", "All Tier A"],
     ["tier_ab", "All Tier A + B"],
+    ["tier_abc", "All Tier A + B + C"],
   ] as [TopNMode, string][])("%s selects only its own card and says so", (mode, label) => {
     const html = render(mode);
     expect(html.match(/aria-checked="true"/g)).toHaveLength(1);
-    expect(html.match(/aria-checked="false"/g)).toHaveLength(2);
+    expect(html.match(/aria-checked="false"/g)).toHaveLength(3);
     expect(html.match(/region-card--active/g)).toHaveLength(1);
     const active = html.match(/<button[^>]*aria-checked="true"[^>]*>.*?<\/button>/)?.[0] ?? "";
     expect(active).toContain(`>${label}</span>`);
@@ -156,6 +179,7 @@ describe("the Top N selector", () => {
     expect(render("custom")).toContain('id="top-n"');
     expect(render("tier_a")).not.toContain('id="top-n"');
     expect(render("tier_ab")).not.toContain('id="top-n"');
+    expect(render("tier_abc")).not.toContain('id="top-n"');
   });
 
   it("states the chosen mode, and keeps the custom count shown", () => {
@@ -163,8 +187,10 @@ describe("the Top N selector", () => {
     expect(render("custom", "40")).toContain('value="40"');
     expect(render("tier_a")).toContain("Selected: All Tier A");
     expect(render("tier_ab")).toContain("Selected: All Tier A + B");
+    expect(render("tier_abc")).toContain("Selected: All Tier A + B + C");
+    expect(render("tier_abc")).toContain("nothing about scoring changes");
     expect(render("tier_ab")).toContain("nothing about scoring changes");
-    for (const mode of ["tier_a", "tier_ab"] as TopNMode[]) {          // the warning is on the form itself
+    for (const mode of ["tier_a", "tier_ab", "tier_abc"] as TopNMode[]) {          // the warning is on the form itself
       expect(render(mode)).toContain("No cap");
       expect(render(mode)).toContain("Hunter.io quota");
     }
@@ -172,8 +198,9 @@ describe("the Top N selector", () => {
   });
 
   it("is locked while a run is going", () => {
-    expect(render("custom", "25", true).match(/disabled=""/g)?.length).toBe(4);       // three cards and the number
-    expect(render("tier_a", "25", true).match(/disabled=""/g)?.length).toBe(3);
+    expect(render("custom", "25", true).match(/disabled=""/g)?.length).toBe(5);       // four cards and the number
+    expect(render("tier_a", "25", true).match(/disabled=""/g)?.length).toBe(4);
+    expect(render("tier_abc", "25", true).match(/disabled=""/g)?.length).toBe(4);
   });
 
   it("picking a card switches to exactly that mode and the field edits the count", () => {
@@ -181,9 +208,9 @@ describe("the Top N selector", () => {
     const onTopN = vi.fn();
     const tree = TopNSelector({ mode: "custom", topN: "25", onMode, onTopN, disabled: false });
     const cards = findAll(tree, (el) => el.type === "button");
-    expect(cards).toHaveLength(3);
+    expect(cards).toHaveLength(4);
     for (const card of cards) (card.props as { onClick: () => void }).onClick();
-    expect(onMode.mock.calls.map((c) => c[0])).toEqual(["custom", "tier_a", "tier_ab"]);
+    expect(onMode.mock.calls.map((c) => c[0])).toEqual(["custom", "tier_a", "tier_ab", "tier_abc"]);
     const [field] = findAll(tree, (el) => el.type === "input");
     (field.props as { onChange: (e: { target: { value: string } }) => void }).onChange({ target: { value: "40" } });
     expect(onTopN).toHaveBeenCalledWith("40");

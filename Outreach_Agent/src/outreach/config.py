@@ -16,6 +16,18 @@ import yaml
 from dotenv import load_dotenv
 import os
 
+# The tiers Outreach takes a company from. Tier D is never one of them, whatever a request or the config says: a
+# company's tier is the one Research's scoring assigned to it, never inferred here from its score.
+ELIGIBLE_TIERS = ("A", "B", "C")
+
+
+def eligible_tiers(requested: Any) -> list[str]:
+    """``requested`` tiers narrowed to the ones Outreach may take (A, B, C), in that order. Nothing asked for, or
+    only ineligible tiers (D), gives an empty list: no company is admitted, and no default is substituted."""
+    wanted = {str(t).strip().upper() for t in (requested or [])}
+    return [t for t in ELIGIBLE_TIERS if t in wanted]
+
+
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 PACKAGE_ROOT = Path(__file__).resolve().parent
 
@@ -86,7 +98,7 @@ class Config:
 
     @property
     def qualified_tiers(self) -> list[str]:
-        return list(self.research.get("qualified_tiers") or ["A", "B"])
+        return eligible_tiers(self.research.get("qualified_tiers") or ["A", "B", "C"])
 
     @property
     def selection(self) -> dict[str, Any]:

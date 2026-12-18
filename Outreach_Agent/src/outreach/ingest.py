@@ -25,7 +25,7 @@ from typing import Any, Optional
 from . import context, db, draft_review
 from . import manual_contact
 from . import recipients
-from .config import Config, load_config
+from .config import Config, eligible_tiers, load_config
 from .db import SupabaseConn
 from .models import Campaign, ImportedProspect, OutreachItem
 from .personalize import _sender_signature, draft_message
@@ -112,7 +112,7 @@ def import_prospects_detailed(
     becomes a campaign item in Manual Review ("Contact needed"), see
     `create_campaign_from_prospects`.
     """
-    tiers = tiers or cfg.qualified_tiers
+    tiers = eligible_tiers(tiers or cfg.qualified_tiers)
     sel = cfg.selection
     min_score = min_score if min_score is not None else sel.get("min_score")
     require_email = bool(sel.get("require_contact_email", True))
@@ -271,7 +271,7 @@ def create_campaign_from_prospects(
     sel = cfg.selection
     limit_given = limit
     limit = limit if limit is not None else int(sel.get("limit", 25))
-    tiers = tiers or cfg.qualified_tiers
+    tiers = eligible_tiers(tiers or cfg.qualified_tiers)
 
     prospects = db.list_prospects(conn, run_id=research_run_id)
     prospects = [p for p in prospects if p.tier in tiers]
@@ -397,7 +397,7 @@ def plan_add_to_campaign(
     Scope: the named ``domains``, else every cached prospect of ``run_id``, else (``all_cached``) the whole
     cache -- one of them is required, so nothing is added by default. Reads only."""
     campaign = _campaign_for_adding(conn, campaign_id)
-    tiers = [t.upper() for t in (tiers or cfg.qualified_tiers)]
+    tiers = eligible_tiers(tiers or cfg.qualified_tiers)
     plan = AddPlan(campaign=campaign)
     if domains is not None:
         wanted = list(dict.fromkeys(d.strip().lower() for d in domains if d and d.strip()))

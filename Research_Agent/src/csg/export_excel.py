@@ -129,7 +129,8 @@ def _sheets_for_run(conn: SupabaseConn, run_id: str) -> tuple[list[dict[str, Any
         decision = handoff.decide(
             conn, run_id=r.get("run_id"), company=company, score_row=r,
             qualification=db.get_qualification(conn, r["domain"], r.get("run_id")),
-            contacts=people, selected=bool(chosen) and r["domain"] in chosen) if people else None
+            contacts=people, selected=bool(chosen) and r["domain"] in chosen,
+            selected_tiers=handoff.selected_tiers(chosen, r["domain"])) if people else None
         ready = bool(people) and decision.ready
         if people and not recipients.has_usable(people):
             status = f"Needs contact: none of the {len(people)} stored contact(s) has a usable email"

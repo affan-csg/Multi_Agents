@@ -29,7 +29,7 @@ export function Campaigns({ onOpenCampaign }: Props) {
   const [name, setName] = useState("");
   const [runId, setRunId] = useState("__test__");
   const [limit, setLimit] = useState("25");
-  const [tiers, setTiers] = useState("A,B");
+  const [tiers, setTiers] = useState("A,B,C");
   const [creating, setCreating] = useState(false);
   const isTestMode = runId === "__test__";
   const [error, setError] = useState<string | null>(null);
@@ -292,7 +292,7 @@ export function Campaigns({ onOpenCampaign }: Props) {
               </div>
               <div className="field-group">
                 <label>Tiers</label>
-                <input value={tiers} onChange={(e) => setTiers(e.target.value)} placeholder="A,B" />
+                <input value={tiers} onChange={(e) => setTiers(e.target.value)} placeholder="A,B,C" />
               </div>
             </div>
           )}

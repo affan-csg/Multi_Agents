@@ -43,7 +43,7 @@ export function Prospects() {
   const [deletingProspect, setDeletingProspect] = useState(false);
   const [prospectDeleteResult, setProspectDeleteResult] = useState<string | null>(null);
   const [selectedRun, setSelectedRun] = useState<string>("");
-  const [tiers, setTiers] = useState("A,B");
+  const [tiers, setTiers] = useState("A,B,C");
   const [sorting, setSorting] = useState<SortingState>([{ id: "score", desc: true }]);
   const [activeJob, setActiveJob] = useState<JobSnapshot | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -264,7 +264,7 @@ export function Prospects() {
           </div>
           <div className="field-group">
             <label>Tiers to import</label>
-            <input value={tiers} onChange={(e) => setTiers(e.target.value)} placeholder="A,B" />
+            <input value={tiers} onChange={(e) => setTiers(e.target.value)} placeholder="A,B,C" />
           </div>
           <div className="field-group">
             <label>Add to campaign</label>

@@ -39,14 +39,21 @@ from .models import Company, JobPosting
 from .nav_labels import is_navigation_label
 
 ADVANCING_TIERS = ("A", "B")
-# The tier-based Top-N modes: every company of these tiers is selected, with no cap. "A" and "AB" are what a
+# The tier-based Top-N modes: every company of these tiers is selected, with no cap. "A", "AB" and "ABC" are what a
 # run asks for; the tiers themselves are the ones scoring assigned (``score_row["tier"]``), never recomputed.
-TIER_MODES: dict[str, tuple[str, ...]] = {"A": ("A",), "AB": ("A", "B")}
+TIER_MODES: dict[str, tuple[str, ...]] = {"A": ("A",), "AB": ("A", "B"), "ABC": ("A", "B", "C")}
+# Tier C is selectable only through the "ABC" mode: a custom count, a refill and every other reader of
+# ``advances`` keep to ADVANCING_TIERS. A company of any of these tiers advances once a recorded selection names it.
+SELECTABLE_TIERS = TIER_MODES["ABC"]
 ADVANCEMENT_KEY = "advancement"   # the job checkpoint that records a run's selection
 # Companies a person added to a run's Top N after the fact, to take the places of selected companies that have
 # no usable email (``csg.refill``). A separate, append-only record: the original selection above is never
 # edited. ``advancement`` and ``selection_state`` read the two together; ``recorded_checkpoint`` is the original.
 REFILL_KEY = "advancement_refill"
+# Tier C companies a person added to a run's selection after it was recorded (``csg.tier_c``): a run that selected
+# Tier A/B only (or a count) can still hand its Tier C companies over. Also its own append-only record; the original
+# selection is never edited, and a company named here is read as selected in the "ABC" mode (see ``_tiers_for``).
+TIER_C_KEY = "advancement_tier_c"
 # Advisory codes that mean the research behind a company is weak, incomplete,
 # contradicted or conflicting. A Tier A/B company carrying one still advances,
 # but Outreach holds its drafts for a person (`needs_review`) instead of
@@ -187,9 +194,10 @@ def citable_facts(company: Optional[Company]) -> Optional[dict[str, Any]]:
     return {**({"facts": facts} if facts else {}), **({"from_current_postings": hiring} if hiring else {})}
 
 
-def advances(score_row: Optional[dict[str, Any]]) -> bool:
+def advances(score_row: Optional[dict[str, Any]], tiers: tuple[str, ...] = ADVANCING_TIERS) -> bool:
     """True when this run's own score makes the company a candidate for the Top-N
-    selection: Tier A or B on this run's score.
+    selection: Tier A or B on this run's score (``tiers`` widens that only for the
+    "ABC" tier mode and for a company a recorded selection already names).
 
     A disqualified score is an ICP exclusion, not a classification, and a score
     whose input snapshot was never recorded is never qualified or handed over
@@ -203,7 +211,7 @@ def advances(score_row: Optional[dict[str, Any]]) -> bool:
         return False
     if snapshots.lineage_missing(score_row):
         return False
-    return score_row.get("tier") in ADVANCING_TIERS
+    return score_row.get("tier") in tiers
 
 
 def select_top_n(rows: Iterable[dict[str, Any]], top_n: int, *,
@@ -219,19 +227,22 @@ def select_top_n(rows: Iterable[dict[str, Any]], top_n: int, *,
     ``beyond_cap`` so they stay visible in the research results. Tier C and D
     are never candidates. This is the only place the cap is applied.
 
-    ``tiers`` ("A" or "AB") replaces the cap with a tier: every candidate of those tiers is selected, in the
-    same rank order, and ``top_n`` is not used. A Tier B company a Tier A selection leaves out is
-    ``beyond_cap`` like any other candidate that was not selected. The tier is the one scoring assigned.
+    ``tiers`` ("A", "AB" or "ABC") replaces the cap with a tier: every candidate of those tiers is selected, in
+    the same rank order, and ``top_n`` is not used. A Tier B company a Tier A selection leaves out is
+    ``beyond_cap`` like any other candidate that was not selected. The tier is the one scoring assigned. Tier C is
+    a candidate only for "ABC"; without it (a count, "A", "AB") Tier C and D are never candidates.
     """
     wanted = None
+    candidate_tiers = ADVANCING_TIERS
     if tiers is not None:
         if tiers not in TIER_MODES:
             raise ValueError(f"unknown tier selection {tiers!r}: use one of {sorted(TIER_MODES)}")
         wanted = TIER_MODES[tiers]
+        candidate_tiers = tuple(dict.fromkeys(ADVANCING_TIERS + wanted))
     selected: list[dict[str, Any]] = []
     beyond: list[dict[str, Any]] = []
     for row in rows:
-        if not advances(row) or (usable is not None and not usable(row)):
+        if not advances(row, candidate_tiers) or (usable is not None and not usable(row)):
             continue
         if wanted is not None:
             (selected if row.get("tier") in wanted else beyond).append(row)
@@ -271,15 +282,26 @@ def refilled_domains(conn: Any, run_id: Optional[str], *, strict: bool = False) 
 
     Only ever read next to a recorded selection. A store that cannot be read raises ``SelectionReadError``
     when ``strict``; otherwise it answers none, so fewer companies advance, never more."""
+    return _accumulated_domains(conn, run_id, REFILL_KEY, "added companies", strict)
+
+
+def tier_c_domains(conn: Any, run_id: Optional[str], *, strict: bool = False) -> list[str]:
+    """The Tier C companies added to the run's selection after it was recorded (``csg.tier_c``), in the order they
+    were added. Same rules as ``refilled_domains``: read only next to a recorded selection, and a store that cannot
+    be read answers none (or raises when ``strict``), so fewer companies advance, never more."""
+    return _accumulated_domains(conn, run_id, TIER_C_KEY, "Tier C additions", strict)
+
+
+def _accumulated_domains(conn: Any, run_id: Optional[str], key: str, what: str, strict: bool) -> list[str]:
     if not run_id:
         return []
     try:
         from . import jobs
-        found = jobs.list_run_checkpoints(conn, run_id, REFILL_KEY)
+        found = jobs.list_run_checkpoints(conn, run_id, key)
     except Exception as exc:
         if strict:
             raise SelectionReadError(
-                f"could not read the added companies of run {run_id}: {type(exc).__name__}: {exc}") from exc
+                f"could not read the {what} of run {run_id}: {type(exc).__name__}: {exc}") from exc
         return []
     added: list[str] = []
     for checkpoint in found:
@@ -289,16 +311,52 @@ def refilled_domains(conn: Any, run_id: Optional[str], *, strict: bool = False) 
     return added
 
 
+class Advancement(frozenset):
+    """The domains a run selected, with how it chose them: ``tiers`` is the recorded tier mode ("A", "AB",
+    "ABC"), None for a count; ``tier_c`` is the Tier C companies added after the selection was recorded. It behaves
+    as the plain set of domains everywhere; ``selected_tiers`` reads the mode that applies to one company."""
+    tiers: Optional[str] = None
+    tier_c: frozenset = frozenset()
+
+    def __new__(cls, domains: Iterable[str] = (), tiers: Optional[str] = None,
+                tier_c: Iterable[str] = ()) -> "Advancement":
+        self = super().__new__(cls, domains)
+        self.tiers = tiers if isinstance(tiers, str) else None
+        self.tier_c = frozenset(tier_c)
+        return self
+
+    def tiers_for(self, domain: str) -> Optional[str]:
+        return _tiers_for(self.tiers, self.tier_c, domain)
+
+
+def _tiers_for(tiers: Optional[str], tier_c: frozenset, domain: str) -> Optional[str]:
+    """The tier mode that applies to one company: a Tier C company added to the selection on its own is read as the
+    "ABC" mode (the only one that lets a recorded Tier C company advance); everyone else as the recorded mode."""
+    return "ABC" if domain in tier_c else tiers
+
+
+def selected_tiers(chosen: Optional[frozenset], domain: Optional[str] = None) -> Optional[str]:
+    """The tier mode a recorded selection was made in (see ``Advancement``); None for a count or no selection.
+    With ``domain``, the mode that applies to that company (see ``_tiers_for``)."""
+    if domain is not None and isinstance(chosen, Advancement):
+        return chosen.tiers_for(domain)
+    return getattr(chosen, "tiers", None)
+
+
 def advancement(conn: Any, run_id: Optional[str], *, strict: bool = False) -> Optional[frozenset[str]]:
     """The domains the run selected for advancement, or None when none was
     recorded (a run that never selected, or -- unless ``strict`` -- a store that
     cannot be read). None means "no selection known": every company is then
     judged by the full readiness rule, never by tier. An empty set is a recorded
-    selection of nobody. Companies added by a refill (``refilled_domains``) advance like selected ones."""
-    domains = ((recorded_checkpoint(conn, run_id, strict=strict) or {}).get("payload") or {}).get("domains")
+    selection of nobody. Companies added by a refill (``refilled_domains``) and Tier C companies added to the
+    selection (``tier_c_domains``) advance like selected ones."""
+    payload = (recorded_checkpoint(conn, run_id, strict=strict) or {}).get("payload") or {}
+    domains = payload.get("domains")
     if not isinstance(domains, list):
         return None
-    return frozenset(domains) | frozenset(refilled_domains(conn, run_id, strict=strict))
+    extended = tier_c_domains(conn, run_id, strict=strict)
+    return Advancement([*domains, *refilled_domains(conn, run_id, strict=strict), *extended],
+                       tiers=payload.get("tiers"), tier_c=extended)
 
 
 @dataclass(frozen=True)
@@ -311,9 +369,14 @@ class SelectionState:
     status: str
     domains: frozenset = frozenset()
     error: Optional[str] = None
+    tiers: Optional[str] = None     # the recorded tier mode, when the run chose by tier
+    tier_c: frozenset = frozenset()  # Tier C companies added to the selection after it was recorded
 
     def includes(self, domain: str) -> bool:
         return self.status == "recorded" and domain in self.domains
+
+    def tiers_for(self, domain: str) -> Optional[str]:
+        return _tiers_for(self.tiers, self.tier_c, domain)
 
 
 def selection_state(conn: Any, run_id: Optional[str]) -> SelectionState:
@@ -327,7 +390,11 @@ def selection_state(conn: Any, run_id: Optional[str]) -> SelectionState:
     if not isinstance(domains, list):
         return SelectionState("none")
     try:
-        return SelectionState("recorded", frozenset(domains) | frozenset(refilled_domains(conn, run_id, strict=True)))
+        tiers = checkpoint["payload"].get("tiers")
+        extended = tier_c_domains(conn, run_id, strict=True)
+        return SelectionState("recorded", frozenset(domains) | frozenset(refilled_domains(conn, run_id, strict=True))
+                              | frozenset(extended),
+                              tiers=tiers if isinstance(tiers, str) else None, tier_c=frozenset(extended))
     except SelectionReadError as exc:
         return SelectionState("unreadable", error=str(exc))
 
@@ -345,7 +412,7 @@ class Selection:
     # itself, never rebuilt from today's score rows: a score row that has since been
     # removed or changed does not remove (or add) a company.
     recorded_domains: Optional[list[str]] = None
-    # "A" or "AB" when the selection was every company of those tiers rather than the first N; None for a count.
+    # "A", "AB" or "ABC" when the selection was every company of those tiers rather than the first N; None for a count.
     tiers: Optional[str] = None
 
     @property
@@ -467,7 +534,7 @@ class Decision:
 def decide(conn: Any, *, run_id: Optional[str], company: Optional[Company],
            score_row: Optional[dict[str, Any]], qualification: Optional[dict[str, Any]],
            contacts: Iterable[dict[str, Any]], selected: bool = False,
-           selection_status: str = "none") -> Decision:
+           selection_status: str = "none", selected_tiers: Optional[str] = None) -> Decision:
     """Ready for Outreach in this run, with every reason if not.
 
     ``selected`` says the run's Top-N selection (see ``advancement``) includes
@@ -489,7 +556,8 @@ def decide(conn: Any, *, run_id: Optional[str], company: Optional[Company],
                                         "the run's recorded Top-N selection could not be read, so whether "
                                         "this company advances is unknown; try again"), *reasons],
                         notes, selection="unreadable")
-    if selected and advances(score_row):
+    # A recorded selection lifts Tier A/B, and Tier C only when the run recorded it in the "ABC" mode.
+    if selected and advances(score_row, SELECTABLE_TIERS if selected_tiers == "ABC" else ADVANCING_TIERS):
         return Decision(True, [], found, advanced=True, selection="recorded")
     return Decision(not reasons, reasons, notes, selection=selection_status)
 
@@ -534,14 +602,14 @@ def release(conn: Any, *, run_id: Optional[str], company: Optional[Company],
             score_row: Optional[dict[str, Any]], qualification: Optional[dict[str, Any]],
             contacts: Iterable[dict[str, Any]],
             lineage_row: Optional[dict[str, Any]] = None, selected: bool = False,
-            selection_status: str = "none") -> Release:
+            selection_status: str = "none", selected_tiers: Optional[str] = None) -> Release:
     """Decide readiness and which contacts leave with it: all of them for a
     ready company, none otherwise. ``lineage_row`` is the company's latest
     score, which decides lineage for a run that has no score of its own."""
     contacts = list(contacts)
     decision = decide(conn, run_id=run_id, company=company, score_row=score_row,
                       qualification=qualification, contacts=contacts, selected=selected,
-                      selection_status=selection_status)
+                      selection_status=selection_status, selected_tiers=selected_tiers)
     unrecorded = bool(contacts) and snapshots.lineage_missing(score_row or lineage_row)
     if unrecorded and not any(r["code"] == "score_lineage_missing" for r in decision.reasons):
         decision = Decision(False, [_reason("score_lineage_missing",

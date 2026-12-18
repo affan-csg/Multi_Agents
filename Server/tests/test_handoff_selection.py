@@ -61,6 +61,7 @@ def _research(monkeypatch, *, ready: bool):
     monkeypatch.setattr(handoff, "recorded_checkpoint", lambda conn, run_id, **kw: (
         {"status": "done", "payload": {"top_n": 1, "domains": recorded[run_id]}} if run_id in recorded else None))
     monkeypatch.setattr(handoff, "refilled_domains", lambda conn, run_id, **kw: [])      # nobody was added
+    monkeypatch.setattr(handoff, "tier_c_domains", lambda conn, run_id, **kw: [])        # nor any Tier C company
     monkeypatch.setattr(db, "connect", lambda *a, **k: _Conn())
     monkeypatch.setattr(db, "get_company", lambda *a: COMPANY.model_copy(deep=True))
     monkeypatch.setattr(db, "get_scores", lambda conn, run_id: [dict(SCORE)] if ready else [])

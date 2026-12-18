@@ -17,7 +17,7 @@ from typing import Any, Optional
 
 import httpx
 
-from .config import Config
+from .config import Config, eligible_tiers
 
 
 class ResearchClientError(RuntimeError):
@@ -126,6 +126,8 @@ class ResearchClient:
                 "(a run started with a Top N does this itself; `csg select-top` records it for another run).")
         selected = set(selection.get("domains") or [])
         rows = self.companies(run_id, min_score=min_score)
+        # Tier D is never admitted, whatever tiers were asked for (and whatever min_score lets through).
+        tiers = eligible_tiers(tiers)
         rows = [r for r in rows if r.get("tier") in tiers]
         requested = set(domains) if domains is not None else None
         self.blocked_outside_top_n = [

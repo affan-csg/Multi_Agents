@@ -212,7 +212,8 @@ def _new_job(kind: str, campaign_id: Optional[str] = None, payload: Optional[dic
 
 class ImportRequest(BaseModel):
     run_id: str
-    tiers: list[str] = ["A", "B"]
+    # None: the configured qualified tiers (outreach.yaml, A/B/C). Tier D is never imported either way.
+    tiers: Optional[list[str]] = None
     min_score: Optional[float] = None
     limit: Optional[int] = None
     # The Research run's Top-N selection. When given, exactly these companies

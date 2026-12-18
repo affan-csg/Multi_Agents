@@ -747,6 +747,7 @@ def test_the_api_route_reports_the_recorded_selection(monkeypatch):
 
     monkeypatch.setattr(csg_db, "connect", lambda *a, **k: Conn())
     monkeypatch.setattr(handoff, "refilled_domains", lambda conn, run_id, **kw: [])      # nobody was added
+    monkeypatch.setattr(handoff, "tier_c_domains", lambda conn, run_id, **kw: [])        # nor any Tier C company
     monkeypatch.setattr(handoff, "recorded_checkpoint", lambda conn, run_id, **kw: (
         {"status": "done", "payload": {"top_n": 5, "domains": TOP5, "beyond_cap": ["b4.com"]}}
         if run_id == "run-78" else None))

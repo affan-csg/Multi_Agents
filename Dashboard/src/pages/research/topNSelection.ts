@@ -1,12 +1,13 @@
 import type { DiscoverRequest } from "../../agents/research";
 
-/** How a run chooses the companies that advance: a count, every Tier A, or every Tier A and B. One at a time. */
-export type TopNMode = "custom" | "tier_a" | "tier_ab";
+/** How a run chooses the companies that advance: a count, every Tier A, A and B, or A, B and C. One at a time. */
+export type TopNMode = "custom" | "tier_a" | "tier_ab" | "tier_abc";
 
 export const TOP_N_MODES: { mode: TopNMode; label: string; sub: string }[] = [
   { mode: "custom", label: "Custom number", sub: "The N highest-scoring Tier A/B companies" },
   { mode: "tier_a", label: "All Tier A", sub: "Every Tier A company, however many" },
   { mode: "tier_ab", label: "All Tier A + B", sub: "Every Tier A and Tier B company" },
+  { mode: "tier_abc", label: "All Tier A + B + C", sub: "Every Tier A, Tier B and Tier C company" },
 ];
 
 export type SelectionRequest = Pick<DiscoverRequest, "auto_qualify_top" | "auto_qualify_tiers">;
@@ -19,6 +20,7 @@ export type SelectionRequest = Pick<DiscoverRequest, "auto_qualify_top" | "auto_
 export function selectionRequest(mode: TopNMode, topN: string): SelectionRequest {
   if (mode === "tier_a") return { auto_qualify_tiers: "A" };
   if (mode === "tier_ab") return { auto_qualify_tiers: "AB" };
+  if (mode === "tier_abc") return { auto_qualify_tiers: "ABC" };
   return { auto_qualify_top: topN.trim() === "" ? undefined : Number(topN) || 0 };
 }
 
@@ -31,6 +33,7 @@ export function selectionQualifies(mode: TopNMode, topN: string): boolean {
 export function selectionLabel(mode: TopNMode, topN: string): string {
   if (mode === "tier_a") return "All Tier A";
   if (mode === "tier_ab") return "All Tier A + B";
+  if (mode === "tier_abc") return "All Tier A + B + C";
   const n = Number(topN) || 0;
   return n > 0 ? `Custom number: top ${n}` : "Custom number: none (skip qualify + contacts)";
 }
@@ -39,6 +42,7 @@ export function selectionLabel(mode: TopNMode, topN: string): string {
 export function selectionSentence(mode: TopNMode, topN: string): string {
   if (mode === "tier_a") return "then qualify and find contacts for every Tier A company";
   if (mode === "tier_ab") return "then qualify and find contacts for every Tier A and Tier B company";
+  if (mode === "tier_abc") return "then qualify and find contacts for every Tier A, Tier B and Tier C company";
   return `then qualify and find contacts for the top ${Number(topN) || 0}`;
 }
 
@@ -50,6 +54,9 @@ export function selectionFootnote(mode: TopNMode, topN: string): string {
   if (mode === "tier_ab") {
     return "Qualify + Hunter.io contacts run automatically for every Tier A and Tier B company, with no cap on how many — this can be many companies and a lot of Hunter.io quota (free tier: 25 Hunter.io searches/month).";
   }
+  if (mode === "tier_abc") {
+    return "Qualify + Hunter.io contacts run automatically for every Tier A, Tier B and Tier C company, with no cap on how many — this can be many companies and a lot of Hunter.io quota (free tier: 25 Hunter.io searches/month).";
+  }
   const n = Number(topN) || 0;
   return n > 0
     ? `Qualify + Hunter.io contacts run automatically for the top ${n} Tier A/B companies (free tier: 25 Hunter.io searches/month). Set "Top N" to 0 to skip.`
@@ -60,5 +67,6 @@ export function selectionFootnote(mode: TopNMode, topN: string): string {
 export function selectionCount(mode: TopNMode, topN: string): string {
   if (mode === "tier_a") return "All A";
   if (mode === "tier_ab") return "All A+B";
+  if (mode === "tier_abc") return "All A+B+C";
   return String(Number(topN) || 0);
 }

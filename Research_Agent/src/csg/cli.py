@@ -597,6 +597,135 @@ def select_top(
         conn.close()
 
 
+@app.command("extend-tier-c")
+def extend_tier_c(
+    run_id: str = typer.Argument(..., help="Research run_id that already has a recorded selection"),
+    apply: bool = typer.Option(False, "--apply", help="Record the addition. Without it nothing is written."),
+    domains: Optional[str] = typer.Option(None, "--domains", help="Comma-separated subset (default: every eligible)"),
+) -> None:
+    """Add a run's Tier C companies to its recorded selection, so the run can hand them to Outreach.
+
+    A dry run by default: it lists who would be added and who may not be, and writes nothing. With --apply it
+    appends one run record (the original selection is never edited). Reads stored scores only: nothing is
+    researched, rescored, qualified or searched, and no provider (Gemini, Hunter) is called. Tier D is never added.
+    --domains narrows the addition, in the dry run and with --apply alike, so the dry run shows exactly what
+    --apply would record; a company named there that is not eligible is an error, and nothing is recorded.
+    Repeating a command is safe: it never records the same companies twice, and a failed attempt can simply be run again.
+    """
+    from . import tier_c
+
+    wanted: Optional[list[str]] = None
+    if domains is not None:
+        wanted = list(dict.fromkeys(d.strip().lower() for d in domains.split(",") if d.strip()))
+        if not wanted:
+            console.print("[red]--domains names no company. Name the ones to add, or leave --domains out to add "
+                          "every eligible one.[/red]")
+            raise typer.Exit(1)
+    conn = db.connect()
+    try:
+        try:
+            current = tier_c.plan(conn, run_id)
+        except handoff.SelectionReadError as exc:
+            console.print(f"[red]{exc}[/red]\nNothing was recorded; try again once the database is reachable.")
+            raise typer.Exit(1)
+        if not current["eligible"]:
+            console.print(f"[red]{current['reason']}[/red]")
+            raise typer.Exit(1)
+        offered = {c["domain"] for c in current["candidates"]} | {c["domain"] for c in current["already_added"]}
+        unknown = [d for d in (wanted or []) if d not in offered]
+        if unknown:
+            console.print(f"[red]Not eligible to be added right now: {', '.join(unknown)}. Nothing was recorded.[/red]")
+            raise typer.Exit(1)
+        chosen = [c for c in current["candidates"] if wanted is None or c["domain"] in wanted]
+        for c in chosen:
+            console.print(f"  [green]can add[/green]  C {c['score']:>5.1f}  {c['domain']}")
+        for c in current["candidates"]:
+            if c not in chosen:
+                console.print(f"  [yellow]left out[/yellow]  C {c['score']:>5.1f}  {c['domain']}  (not in --domains)")
+        for c in current["skipped"]:
+            note = f": {c['note']}" if c.get("note") else ""
+            console.print(f"  [yellow]not added[/yellow] C {c['score']:>5.1f}  {c['domain']}  ({c['reason']}{note})")
+        for c in current["already_added"]:
+            console.print(f"  [dim]already added[/dim] C {c['score']:>5.1f}  {c['domain']}")
+        if not apply:
+            console.print(f"[dim]dry run: {len(chosen)} would be added; nothing was written "
+                          "(re-run with --apply to record it)[/dim]")
+            return
+        try:
+            result = tier_c.apply(conn, run_id, wanted)
+        except (tier_c.TierCError, handoff.SelectionReadError) as exc:
+            console.print(f"[red]{exc}[/red]")
+            raise typer.Exit(1)
+        if result["added"]:
+            console.print(f"[green]recorded[/green] {len(result['added'])} Tier C compan"
+                          f"{'y' if len(result['added']) == 1 else 'ies'} for {run_id}: {', '.join(result['added'])}")
+        elif result.get("already_recorded"):
+            console.print(f"[green]already recorded[/green] for {run_id}: {', '.join(result['already_recorded'])} "
+                          "(an identical addition exists; nothing was written)")
+        else:
+            console.print(f"nothing to add for {run_id}; nothing was written")
+    finally:
+        conn.close()
+
+
+@app.command("exclude-tier-c")
+def exclude_tier_c(
+    run_id: str = typer.Argument(..., help="Research run_id that already has a recorded selection"),
+    domains: str = typer.Option(..., "--domains", help="Comma-separated Tier C companies to keep out"),
+    reason: str = typer.Option(..., "--reason", help="Why (kept with the exclusion)"),
+    apply: bool = typer.Option(False, "--apply", help="Record the exclusion. Without it nothing is written."),
+) -> None:
+    """Keep Tier C companies out of every later `extend-tier-c` for a run, for good.
+
+    A dry run by default. With --apply it appends one run record naming the companies and the reason. After it,
+    `extend-tier-c` never proposes them again: not with --apply alone, and not when they are named in --domains, so
+    they cannot be added by accident. A company already added to the selection cannot be excluded. Nothing is
+    researched, rescored or searched, and no provider is called. Repeating the command is safe.
+    """
+    from . import tier_c
+
+    wanted = list(dict.fromkeys(d.strip().lower() for d in domains.split(",") if d.strip()))
+    if not wanted:
+        console.print("[red]--domains names no company.[/red]")
+        raise typer.Exit(1)
+    if not reason.strip():
+        console.print("[red]--reason is empty: say why the company is excluded.[/red]")
+        raise typer.Exit(1)
+    conn = db.connect()
+    try:
+        try:
+            current = tier_c.plan(conn, run_id)
+        except handoff.SelectionReadError as exc:
+            console.print(f"[red]{exc}[/red]\nNothing was recorded; try again once the database is reachable.")
+            raise typer.Exit(1)
+        if not current["eligible"]:
+            console.print(f"[red]{current['reason']}[/red]")
+            raise typer.Exit(1)
+        candidates = {c["domain"]: c for c in current["candidates"]}
+        already = {c["domain"] for c in current["skipped"] if c["reason"] == "excluded_by_person"}
+        for d in wanted:
+            if d in candidates:
+                console.print(f"  [yellow]would exclude[/yellow]  C {candidates[d]['score']:>5.1f}  {d}  ({reason.strip()})")
+            elif d in already:
+                console.print(f"  [dim]already excluded[/dim] {d}")
+        if not apply:
+            console.print(f"[dim]dry run: {sum(d in candidates for d in wanted)} would be excluded; nothing was written "
+                          "(re-run with --apply to record it)[/dim]")
+            return
+        try:
+            result = tier_c.exclude(conn, run_id, wanted, reason)
+        except (tier_c.TierCError, handoff.SelectionReadError) as exc:
+            console.print(f"[red]{exc}[/red]")
+            raise typer.Exit(1)
+        if result["excluded"]:
+            console.print(f"[green]excluded[/green] {', '.join(result['excluded'])} from {run_id}: {reason.strip()}")
+        else:
+            console.print(f"[green]already excluded[/green] for {run_id}: {', '.join(result['already_excluded'])} "
+                          "(nothing was written)")
+    finally:
+        conn.close()
+
+
 @app.command("dedupe-report")
 def dedupe_report() -> None:
     """Read-only: list stored companies that look like the same company

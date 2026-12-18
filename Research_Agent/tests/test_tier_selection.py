@@ -83,8 +83,8 @@ def test_a_company_with_no_stored_record_is_not_selectable_by_tier_either():
     assert _domains(selected) == ["a2.com"]
 
 
-@pytest.mark.parametrize("bad", ["B", "a", "ABC", "C", "", "all"])
-def test_only_a_and_ab_are_tier_modes(bad):
+@pytest.mark.parametrize("bad", ["B", "a", "abc", "C", "BC", "AC", "", "all"])
+def test_only_a_ab_and_abc_are_tier_modes(bad):
     with pytest.raises(ValueError):
         handoff.select_top_n(_ten(), 5, tiers=bad)
 
@@ -141,8 +141,9 @@ def _stage(monkeypatch, rows, top_n, tiers=None, preset=None):
     from csg import jobs
     seen = {"qualify": None, "contacts": None}
 
-    async def fake_qualify_run(conn, run_id, *, domains, on_progress=None, ensure_owned=None):
+    async def fake_qualify_run(conn, run_id, *, domains, on_progress=None, ensure_owned=None, tiers=None):
         seen["qualify"] = list(domains)
+        seen["qualify_tiers"] = tiers
         return {"qualified": len(domains), "skipped": 0, "errors": 0, "error_details": {}}
 
     async def fake_discover_run(conn, domains, **kwargs):
@@ -231,7 +232,7 @@ def test_a_request_asks_for_a_count_or_a_tier_never_both():
         DiscoverRequest(auto_qualify_top=10, auto_qualify_tiers="A")
     with pytest.raises(ValidationError):
         DiscoverRequest(auto_qualify_top=0, auto_qualify_tiers="AB")
-    for bad in ("B", "a", "C", "ABC", "ALL"):
+    for bad in ("B", "a", "C", "abc", "BC", "ALL"):
         with pytest.raises(ValidationError):
             DiscoverRequest(auto_qualify_tiers=bad)
 
@@ -300,14 +301,14 @@ def test_without_the_automatic_pipeline_and_no_choice_nothing_runs(env):
     assert env.stage_calls == []
 
 
-@pytest.mark.parametrize("tiers", ["A", "AB"])
+@pytest.mark.parametrize("tiers", ["A", "AB", "ABC"])
 def test_a_tier_choice_reaches_the_stage_as_a_tier(env, tiers):
     stats = env.run(f"run-{tiers}", auto_qualify_tiers=tiers)
     assert [c["tiers"] for c in env.stage_calls] == [tiers]                # the count that rides along is never used
     assert stats.auto_qualify_tiers == tiers
 
 
-@pytest.mark.parametrize("tiers", ["A", "AB"])
+@pytest.mark.parametrize("tiers", ["A", "AB", "ABC"])
 def test_a_tier_choice_runs_even_when_the_pipeline_default_is_off(env, tiers):
     env.run(f"run-cli-{tiers}", auto_pipeline=False, auto_qualify_tiers=tiers)
     assert [c["tiers"] for c in env.stage_calls] == [tiers]
@@ -321,3 +322,232 @@ def test_a_tier_choice_never_falls_back_to_the_configured_count(env, tiers):
     rows = _ten()
     selected, _ = handoff.select_top_n(rows, call["top_n"], tiers=call["tiers"])
     assert len(selected) == (2 if tiers == "A" else 7)                     # not cut to the default 5
+
+
+# --- "All Tier A + B + C" ---------------------------------------------------------------------------------
+# Tier C is selectable through this one mode only; a count, "A" and "AB" never take it.
+
+def _abc_rows():
+    return _ten() + _rows(("c2.com", "C", 35, False, False), ("c3.com", "C", 30, True, False),
+                          ("c4.com", "C", 28, False, True))   # a disqualified C and a C with no recorded snapshot
+
+
+def test_all_tier_a_b_c_selects_every_candidate_including_tier_c_in_rank_order():
+    selected, beyond = handoff.select_top_n(_abc_rows(), 0, tiers="ABC")
+    assert _domains(selected) == ["a1.com", "a2.com", "b1.com", "b2.com", "b3.com", "b4.com", "b5.com",
+                                  "c1.com", "c2.com"]
+    assert beyond == []                                                      # nothing is capped or left over
+
+
+def test_all_tier_a_b_c_still_never_takes_tier_d_disqualified_or_unrecorded_scores():
+    picked = _domains(handoff.select_top_n(_abc_rows(), 0, tiers="ABC")[0])
+    assert {"d1.com", "dq.com", "c3.com", "c4.com"}.isdisjoint(picked)
+
+
+@pytest.mark.parametrize("ignored", [0, 1, 25, 500])
+def test_all_tier_a_b_c_ignores_the_count(ignored):
+    assert _domains(handoff.select_top_n(_abc_rows(), ignored, tiers="ABC")[0]) == \
+        _domains(handoff.select_top_n(_abc_rows(), 0, tiers="ABC")[0])
+
+
+def test_all_tier_a_b_c_has_no_cap_however_many_companies_there_are():
+    rows = _rows(*[(f"a{i}.com", "A", 99 - i * 0.1, False, False) for i in range(30)],
+                 *[(f"b{i}.com", "B", 60 - i * 0.1, False, False) for i in range(40)],
+                 *[(f"c{i}.com", "C", 40 - i * 0.1, False, False) for i in range(20)])
+    selected, beyond = handoff.select_top_n(rows, 25, tiers="ABC")
+    assert len(selected) == 90 and beyond == []
+    assert len(handoff.select_top_n(rows, 25, tiers="AB")[0]) == 70          # the other modes are unchanged
+    assert len(handoff.select_top_n(rows, 25)[0]) == 25
+
+
+def test_the_other_modes_never_take_tier_c_and_keep_it_out_of_the_beyond_list():
+    rows = _abc_rows()
+    for tiers in ("A", "AB", None):
+        selected, beyond = handoff.select_top_n(rows, 50, tiers=tiers)
+        assert not [r for r in selected + beyond if r["tier"] == "C"]
+    assert [r["domain"] for r in handoff.select_top_n(rows, 50)[0]] == _domains(handoff.select_top_n(_ten(), 50)[0])
+
+
+def test_a_company_with_no_stored_record_is_not_selectable_by_tier_abc_either():
+    selected, _ = handoff.select_top_n(_abc_rows(), 0, tiers="ABC", usable=lambda r: r["domain"] != "c1.com")
+    assert "c1.com" not in _domains(selected) and "c2.com" in _domains(selected)
+
+
+def test_advances_keeps_its_tiers_unless_asked_for_more():
+    c = {"domain": "c1.com", "tier": "C", "metrics": {}}
+    assert not handoff.advances(c)                                           # the default is unchanged
+    assert handoff.advances(c, handoff.SELECTABLE_TIERS)
+    assert not handoff.advances({"domain": "d1.com", "tier": "D", "metrics": {}}, handoff.SELECTABLE_TIERS)
+    assert not handoff.advances({**c, "disqualified": True}, handoff.SELECTABLE_TIERS)
+    assert handoff.ADVANCING_TIERS == ("A", "B")
+
+
+def _decide_for(tier, selected, mode=None):
+    return handoff.decide(None, run_id="run-1", company=_weak_company(),
+                          score_row={"domain": "acme.example", "tier": tier, "score": 40, "metrics": {}},
+                          qualification=None, contacts=[], selected=selected, selected_tiers=mode)
+
+
+def test_a_selected_tier_c_company_advances_only_in_a_selection_recorded_as_abc():
+    chosen = _decide_for("C", selected=True, mode="ABC")
+    assert chosen.ready and chosen.advanced and chosen.selection == "recorded"
+    for mode in (None, "A", "AB"):                                            # any other recording never lifts Tier C
+        lifted = _decide_for("C", selected=True, mode=mode)
+        assert not lifted.ready and not lifted.advanced
+        assert "not_qualified_in_run" in {r["code"] for r in lifted.reasons}
+
+
+def test_an_abc_selection_never_lifts_tier_d_a_disqualified_score_or_an_unselected_company():
+    assert not _decide_for("D", selected=True, mode="ABC").advanced
+    assert not _decide_for("C", selected=False, mode="ABC").advanced          # only a named company advances
+    assert _decide_for("A", selected=True, mode="ABC").advanced and _decide_for("B", selected=True).advanced
+    disqualified = handoff.decide(None, run_id="run-1", company=_weak_company(), qualification=None, contacts=[],
+                                  score_row={"domain": "acme.example", "tier": "C", "metrics": {}, "disqualified": True},
+                                  selected=True, selected_tiers="ABC")
+    assert not disqualified.ready
+
+
+@pytest.mark.parametrize("payload,expected_tiers,tier_c_ready", [
+    ({"domains": ["c1.com"], "top_n": 1, "tiers": "ABC"}, "ABC", True),
+    ({"domains": ["c1.com"], "top_n": 1, "tiers": "AB"}, "AB", False),
+    ({"domains": ["c1.com"], "top_n": 1}, None, False),
+])
+def test_the_recorded_mode_is_what_the_readers_pass_on(monkeypatch, payload, expected_tiers, tier_c_ready):
+    from csg import jobs
+    monkeypatch.setattr(jobs, "get_run_checkpoint", lambda conn, run_id, key: {"status": "done", "payload": payload})
+    monkeypatch.setattr(jobs, "list_run_checkpoints", lambda conn, run_id, key: [])
+    chosen = handoff.advancement(None, "run-1")
+    assert chosen == frozenset({"c1.com"}) and handoff.selected_tiers(chosen) == expected_tiers
+    state = handoff.selection_state(None, "run-1")
+    assert state.status == "recorded" and state.includes("c1.com") and state.tiers == expected_tiers
+    for selected, mode in ((True, handoff.selected_tiers(chosen)), (state.includes("c1.com"), state.tiers)):
+        assert _decide_for("C", selected=selected, mode=mode).ready is tier_c_ready
+    released = handoff.release(None, run_id="run-1", company=_weak_company(),
+                               score_row={"domain": "c1.com", "tier": "C", "score": 40, "metrics": {}},
+                               qualification=None, contacts=[{"email": "pat@c1.com"}], selected=True,
+                               selected_tiers=state.tiers)
+    assert bool(released.contacts) is tier_c_ready                            # held contacts stay withheld otherwise
+
+
+def test_a_refill_never_proposes_tier_c_and_a_count_never_records_a_mode(monkeypatch):
+    assert not handoff.advances({"domain": "c1.com", "tier": "C", "metrics": {}})   # refill ranks with the default
+    from csg import jobs
+    monkeypatch.setattr(jobs, "get_run_checkpoint", lambda conn, run_id, key: {"payload": {"domains": ["a1.com"]}})
+    monkeypatch.setattr(jobs, "list_run_checkpoints", lambda conn, run_id, key: [])
+    assert handoff.selected_tiers(handoff.advancement(None, "run-1")) is None
+    assert handoff.selected_tiers(None) is None and handoff.selected_tiers(frozenset({"x"})) is None
+
+
+def test_all_tier_a_b_c_qualifies_looks_up_and_records_every_candidate(monkeypatch):
+    stats, cps, seen = _stage(monkeypatch, _abc_rows(), 0, tiers="ABC")
+    everyone = ["a1.com", "a2.com", "b1.com", "b2.com", "b3.com", "b4.com", "b5.com", "c1.com", "c2.com"]
+    assert seen["qualify"] == seen["contacts"] == everyone
+    payload = cps.saved[handoff.ADVANCEMENT_KEY]["payload"]
+    assert payload["domains"] == everyone and payload["tiers"] == "ABC" and payload["top_n"] == 9
+    assert payload["beyond_cap"] == []
+    assert stats.advanced_domains == everyone and stats.auto_qualify_top_n == 9
+    assert stats.not_advanced_beyond_cap == []
+
+
+def test_qualification_is_told_to_include_tier_c_only_when_a_tier_c_company_is_selected(monkeypatch):
+    """qualify_run keeps to Tier A/B unless given tiers; without this a selected Tier C company is never qualified."""
+    _, _, seen = _stage(monkeypatch, _abc_rows(), 0, tiers="ABC")
+    assert seen["qualify_tiers"] == ["A", "B", "C"]
+    for tiers, top_n in (("A", 0), ("AB", 0), (None, 5)):
+        _, _, seen = _stage(monkeypatch, _abc_rows(), top_n, tiers=tiers)
+        assert seen["qualify_tiers"] is None                                 # called exactly as before
+
+
+def test_qualify_run_really_does_drop_tier_c_unless_given_the_tiers(monkeypatch):
+    """The reason for the line above: the real filter, not a fake."""
+    from csg import qualify
+    monkeypatch.setattr(qualify.db, "get_scores", lambda conn, run_id: _abc_rows())
+    monkeypatch.setattr(qualify.db, "get_qualifications", lambda conn, run_id: {})
+    assert "c1.com" not in [r["domain"] for r in qualify.pending_rows(None, "run-1", None, domains=["a1.com", "c1.com"])]
+    assert "c1.com" in [r["domain"] for r in
+                        qualify.pending_rows(None, "run-1", ["A", "B", "C"], domains=["a1.com", "c1.com"])]
+
+
+def test_a_recorded_abc_selection_reads_back_with_its_tier_and_is_never_rebuilt(monkeypatch):
+    monkeypatch.setattr(handoff.db, "get_company", lambda conn, d: _weak_company())
+    fresh = handoff.select_run(None, "run-1", 0, rows=_abc_rows(), tiers="ABC")
+    assert fresh.tiers == "ABC" and fresh.top_n == 9 and not fresh.reused
+    assert "c1.com" in fresh.domains
+    again = handoff.select_run(None, "run-1", 0, rows=_abc_rows(), recorded={"payload": fresh.payload()})
+    assert again.reused and again.tiers == "ABC" and again.domains == fresh.domains
+
+
+@pytest.mark.parametrize("tiers,top_n", [("A", 0), ("AB", 0), (None, 3)])
+def test_a_run_that_recorded_an_abc_selection_keeps_it_whatever_it_is_asked_now(monkeypatch, tiers, top_n):
+    preset = {handoff.ADVANCEMENT_KEY: {"status": "done", "payload": {
+        "domains": ["a1.com", "c1.com"], "top_n": 2, "tiers": "ABC"}}}
+    stats, cps, seen = _stage(monkeypatch, _abc_rows(), top_n, tiers=tiers, preset=preset)
+    assert seen["qualify"] == seen["contacts"] == ["a1.com", "c1.com"]
+    assert seen["qualify_tiers"] == ["A", "B", "C"]                          # its Tier C company is still qualified
+    assert handoff.ADVANCEMENT_KEY not in cps.saved
+
+
+def test_the_abc_request_is_accepted_and_survives_a_stored_job():
+    assert DiscoverRequest(auto_qualify_tiers="ABC").auto_qualify_tiers == "ABC"
+    assert DiscoverRequest.model_validate(
+        DiscoverRequest(auto_qualify_tiers="ABC").model_dump()).auto_qualify_tiers == "ABC"
+    with pytest.raises(ValidationError):
+        DiscoverRequest(auto_qualify_top=10, auto_qualify_tiers="ABC")       # still a count or a tier, never both
+    with pytest.raises(ValidationError):
+        DiscoverRequest(auto_qualify_top=0, auto_qualify_tiers="ABC")
+
+
+def test_the_pipeline_refuses_a_count_beside_abc_before_anything_is_spent():
+    with pytest.raises(DiscoveryError):
+        asyncio.run(discover.run_discovery(load_config(), auto_qualify_top=5, auto_qualify_tiers="ABC"))
+
+
+def test_a_tier_choice_abc_ignores_the_configured_count(env):
+    env.run("run-ABC-nocount", auto_qualify_tiers="ABC")
+    [call] = env.stage_calls
+    selected, _ = handoff.select_top_n(_abc_rows(), call["top_n"], tiers=call["tiers"])
+    assert len(selected) == 9                                                # not cut to the default 5
+
+
+# --- the hand-off to Outreach asks for Tier C only for this mode ---------------------------------------
+
+def _handed_over(tiers):
+    import csg.outreach_client as outreach_client_mod
+    from test_tier_advancement import _Outreach
+
+    _Outreach.instances.clear()
+    monkey = pytest.MonkeyPatch()
+    try:
+        monkey.setenv("OUTREACH_API_BASE", "http://fake-outreach:8001")
+        monkey.setattr(outreach_client_mod, "OutreachClient", _Outreach)
+        stats = discover.DiscoveryStats(region="US", run_id="run-78")
+        stats.auto_qualify_tiers = tiers
+        stats.advanced_domains = ["a1.com", "c1.com"]
+        asyncio.run(discover._handoff_to_outreach(load_config(), "run-78", stats, None))
+    finally:
+        monkey.undo()
+    [client] = _Outreach.instances
+    return client.calls
+
+
+def test_the_abc_hand_off_imports_and_creates_the_campaign_with_tier_c_included():
+    assert _handed_over("ABC") == [
+        ("import", "run-78", ("A", "B", "C"), ["a1.com", "c1.com"]),
+        ("campaign", "run-78", ("A", "B", "C"), ["a1.com", "c1.com"]),
+    ]
+
+
+@pytest.mark.parametrize("tiers", [None, "A", "AB"])
+def test_every_other_hand_off_still_asks_for_tier_a_and_b_only(tiers):
+    assert [call[2] for call in _handed_over(tiers)] == [("A", "B"), ("A", "B")]
+
+
+def test_the_campaign_name_counts_tier_c_only_for_the_abc_selection():
+    from types import SimpleNamespace
+
+    stats = discover.DiscoveryStats(region="Georgia", run_id="disc-20261218-101500")
+    stats.pipeline = SimpleNamespace(tiers={"A": 2, "B": 3, "C": 4, "D": 1})
+    assert "2 Tier A + 3 Tier B (" in discover._campaign_name("disc-20261218-101500", stats, 5)
+    assert "Tier C" not in discover._campaign_name("disc-20261218-101500", stats, 5)
+    stats.auto_qualify_tiers = "ABC"
+    assert "2 Tier A + 3 Tier B + 4 Tier C" in discover._campaign_name("disc-20261218-101500", stats, 9)

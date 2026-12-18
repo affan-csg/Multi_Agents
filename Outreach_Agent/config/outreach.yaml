@@ -23,8 +23,9 @@ version: 1
 # http://127.0.0.1:8000 with no /research suffix (or just set the env var).
 research:
   api_base: "http://127.0.0.1:8000/research"
-  # Default tiers considered "qualified" for outreach selection.
-  qualified_tiers: [A, B]
+  # Default tiers considered "qualified" for outreach selection. Tier D is never imported, whatever is listed
+  # here (config.eligible_tiers); the tier is the one Research's scoring assigned, never read from the score.
+  qualified_tiers: [A, B, C]
 
 # --- Prospect selection ("top prospects") -----------------------------------
 # Applied when building a new campaign. `limit` is the configured "top N";
@@ -32,8 +33,10 @@ research:
 # not re-score.
 selection:
   limit: 25
-  tiers: [A, B]
-  min_score: 50
+  tiers: [A, B, C]
+  # The lowest Research score a company can have and still be imported. Research's Tier C starts at 35
+  # (icp.yaml tiers), so 34 only lets the whole of Tier C through; the tier check, not this number, keeps Tier D out.
+  min_score: 34
   # A company with no usable contact email is never imported and never gets a
   # campaign item, whatever this says (see recipients.py). This flag only
   # decides whether Research's readiness flag is honoured for companies that do

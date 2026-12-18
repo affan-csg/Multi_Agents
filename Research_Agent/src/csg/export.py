@@ -55,7 +55,8 @@ def _handoff_contacts(conn: SupabaseConn, run_id: str, row: dict[str, Any],
     return handoff.release(
         conn, run_id=run_id, company=db.get_company(conn, row["domain"]), score_row=row,
         qualification=qualification, contacts=people,
-        selected=bool(chosen) and row["domain"] in chosen).contacts
+        selected=bool(chosen) and row["domain"] in chosen,
+        selected_tiers=handoff.selected_tiers(chosen, row["domain"])).contacts
 
 
 def _ready_flags(released: list[dict[str, Any]]) -> dict[str, bool]:

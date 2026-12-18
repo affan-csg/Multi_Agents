@@ -295,9 +295,9 @@ class DiscoverRequest(BaseModel):
     use_cache: bool = True
     label: Optional[str] = None
     auto_qualify_top: Optional[int] = None
-    # The other way to choose who advances: every Tier A ("A") or every Tier A and B ("AB") company the run
-    # scores, with no count. A run is asked for a count or a tier, never both.
-    auto_qualify_tiers: Optional[Literal["A", "AB"]] = None
+    # The other way to choose who advances: every Tier A ("A"), every Tier A and B ("AB") or every Tier A, B and
+    # C ("ABC") company the run scores, with no count. A run is asked for a count or a tier, never both.
+    auto_qualify_tiers: Optional[Literal["A", "AB", "ABC"]] = None
 
     @model_validator(mode="after")
     def _one_way_to_choose(self) -> "DiscoverRequest":
@@ -1316,10 +1316,13 @@ def run_advancement(run_id: str) -> dict[str, Any]:
         # Companies a person added with the Top N refill advance like selected ones; the recorded selection
         # itself is untouched and still reported as ``recorded_domains``.
         added = handoff.refilled_domains(conn, run_id, strict=True) if recorded else []
-        domains = (list(payload["domains"]) + [d for d in added if d not in payload["domains"]]) if recorded else []
+        # Tier C companies added to the selection afterwards (csg.tier_c) advance like the selected ones.
+        tier_c = handoff.tier_c_domains(conn, run_id, strict=True) if recorded else []
+        domains = (list(payload["domains"]) + [d for d in [*added, *tier_c] if d not in payload["domains"]]
+                   ) if recorded else []
         return {"run_id": run_id, "recorded": recorded, "top_n": payload.get("top_n") if recorded else None,
-                "domains": domains, "recorded_domains": list(payload["domains"]) if recorded else [],
-                "refilled": added,
+                "domains": list(dict.fromkeys(domains)), "recorded_domains": list(payload["domains"]) if recorded else [],
+                "refilled": added, **({"tier_c_added": tier_c} if tier_c else {}),
                 "beyond_cap": list(payload.get("beyond_cap") or []) if recorded else []}
     except handoff.SelectionReadError as exc:
         raise HTTPException(503, str(exc))
@@ -1400,7 +1403,7 @@ def company_detail(run_id: str, domain: str) -> dict[str, Any]:
             score_row=scores[0] if scores else None, qualification=qual, contacts=stored_contacts,
             lineage_row=(db.latest_score_for_domain(conn, domain)
                          if stored_contacts and not scores else None),
-            selected=state.includes(domain), selection_status=state.status)
+            selected=state.includes(domain), selection_status=state.status, selected_tiers=state.tiers_for(domain))
         people = contact_relevance.annotate(released.contacts)
         flags = Prospect.compute_outreach_flags(people)
         research_assessment = db.latest_research_assessment(conn, domain)

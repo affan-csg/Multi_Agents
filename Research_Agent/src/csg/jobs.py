@@ -323,6 +323,7 @@ def list_run_checkpoints(conn: SupabaseConn, run_id: str, checkpoint_key: str) -
 
 def record_run_checkpoint(
     conn: SupabaseConn, run_id: str, checkpoint_key: str, payload: dict[str, Any], *, status: str = "done",
+    idempotency_key: Optional[str] = None,
 ) -> dict[str, Any]:
     """Persist a run-level checkpoint for a run with no running job to own one.
 
@@ -330,9 +331,22 @@ def record_run_checkpoint(
     the checkpoint under it. A run started from the dashboard saves its own
     checkpoints through its job instead (``save_checkpoint``); this is for the
     command line and for a selection recorded after the fact.
+
+    ``idempotency_key`` makes the record ONE record however often, or however many times at once, it is asked for
+    (``agent_jobs.idempotency_key`` is unique): a repeat finds the job the first call opened and, when its checkpoint
+    is already there, writes nothing (the returned job says ``_recorded: False``); when only the job row is there (the
+    first call stopped between its two writes) the repeat completes it. Only a job this call opened is ever removed
+    after a failure. Without a key every call writes its own record, as before.
     """
     job = create(conn, kind=RECORD_KIND, payload={"source": "run_record", "key": checkpoint_key},
-                 run_id=run_id, status="done")
+                 run_id=run_id, status="done", idempotency_key=idempotency_key)
+    opened_here = job.get("_created", True)
+    if not opened_here:
+        if job.get("run_id") != run_id:
+            raise RuntimeError(f"idempotency key {idempotency_key!r} already belongs to another run's record")
+        if get_checkpoint(conn, job["job_id"], checkpoint_key):
+            job["_recorded"] = False
+            return job
     try:
         conn.upsert(CHECKPOINT_TABLE, [{
             "job_id": job["job_id"], "checkpoint_key": checkpoint_key, "status": status,
@@ -341,10 +355,12 @@ def record_run_checkpoint(
     except Exception:
         # The checkpoint was refused or lost (for an advancement selection: another
         # writer recorded first, migration 019). Do not leave a finished job row
-        # that carries nothing behind; the caller decides what the failure means.
-        try:
-            conn.delete(TABLE, job_id=f"eq.{job['job_id']}")
-        except Exception:
-            pass  # an empty run_record row is harmless: readers skip it
+        # that carries nothing behind; the caller decides what the failure means. A job this call did not
+        # open (a repeat completing an earlier attempt's job row) is left for the next repeat.
+        if opened_here:
+            try:
+                conn.delete(TABLE, job_id=f"eq.{job['job_id']}")
+            except Exception:
+                pass  # an empty run_record row is harmless: readers skip it
         raise
     return job
