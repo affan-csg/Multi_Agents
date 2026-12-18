@@ -997,7 +997,7 @@ _SEND_BLOCK_REASON = {"recipient_changed": "recipient_changed"}
 
 
 def _recipient_view(item: Any, prospect: Any, moves: Optional[list[Any]] = None,
-                    events: Optional[list[Any]] = None) -> dict[str, Any]:
+                    events: Optional[list[Any]] = None, quality: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     """For an unsent item: who Send would write to, how sure that address is, and -- when it is
     held -- every reason why. Worked out on each read; nothing is stored.
 
@@ -1023,6 +1023,11 @@ def _recipient_view(item: Any, prospect: Any, moves: Optional[list[Any]] = None,
             reasons.append(recipients.UNSUITABLE_RECIPIENT)
         if draft_review.unresolved(item, events or []):
             reasons.append("generic_draft")
+        if quality and draft_quality.unresolved_in(quality.get("issues") or []):
+            # The automatic check still finds something after the retries: an unsupported claim, repeated wording, or
+            # writing that is generic or says little about this company. The card is NOT "Awaiting approval"; the
+            # reasons are the check's own issues (``draft_quality``). A person can still approve it.
+            reasons.append("draft_quality")
         reasons = reasons or ["awaiting_approval"]
     else:
         block = recipients.send_block(prospect, item, moves or [])
@@ -1065,7 +1070,8 @@ def campaign_items(campaign_id: str) -> list[dict[str, Any]]:
         quality = draft_quality.quality_by_item(
             conn, [i.item_id for i in items if i.stage in ("needs_review", "pending")])
         return [{**i.model_dump(mode="json"),
-                 **_recipient_view(i, prospects.get(i.research_domain), moves.get(i.item_id), history.get(i.item_id)),
+                 **_recipient_view(i, prospects.get(i.research_domain), moves.get(i.item_id), history.get(i.item_id),
+                                   quality.get(i.item_id)),
                  **({"draft_failure": draft_review.latest_draft_failure(history.get(i.item_id, []))}
                     if i.item_id in generic else {}),
                  **({"draft_quality": quality[i.item_id]} if quality.get(i.item_id) else {})}
@@ -1138,35 +1144,22 @@ def item_detail(item_id: str) -> dict[str, Any]:
 
 @app.get("/items/{item_id}/preview")
 def item_preview(item_id: str) -> dict[str, Any]:
-    """Return the subject/body this item will send -- drafted exactly once,
-    at campaign-creation time (see ingest.create_campaign_from_prospects).
-    Purely reads the stored draft; never regenerates it, so what a user
-    reviews here is guaranteed to be what `campaign send` actually sends.
-    Only falls back to drafting on the spot for older items created before
-    upfront drafting existed (subject/body would be empty)."""
+    """Return the subject/body this item will send -- drafted exactly once, at campaign-creation time (see
+    ingest.create_campaign_from_prospects). Purely READS the stored draft: it never regenerates it, never calls a model and
+    never writes, so what a person reviews here is what `campaign send` sends. A card with no stored email (a row from before
+    drafts were stored) says so (``no_stored_draft``) and shows nothing; its email is written by an explicit re-draft, or by
+    Send, which checks it and hands it to a person instead of sending it (``pipeline._draft_for_review``)."""
     conn = db.connect()
     try:
         item = db.get_item(conn, item_id)
         if not item:
             raise HTTPException(404, f"{item_id} not found")
-        # A draft a person started by hand (a subject without a body, or the reverse) is shown as it is, never
-        # replaced by a generated one.
-        if (item.subject and item.body) or item.personalized_from == draft_review.MANUAL:
-            return {"subject": item.subject or "", "body": item.body or "", "personalized_from": item.personalized_from,
-                    "draft_quality": draft_quality.quality_by_item(conn, [item_id]).get(item_id)}
-        prospect = db.get_prospect(conn, item.research_domain)
-        if not prospect:
-            raise HTTPException(404, f"no cached prospect for {item.research_domain}")
-        cfg = load_config()
-        draft = personalize.draft_message(cfg, prospect)
-        db.update_item_fields(
-            conn, item_id, subject=draft.subject, body=draft.body,
-            personalized_from=draft.personalized_from,
-        )
-        if _failure_of(draft):
-            draft_review.record_draft_failure(conn, item_id, draft.failure, source="draft")
-        return {"subject": draft.subject, "body": draft.body, "personalized_from": draft.personalized_from,
-                "draft_failure": _failure_detail(draft)}
+        quality = draft_quality.quality_by_item(conn, [item_id]).get(item_id)
+        # A draft a person started by hand (a subject without a body, or the reverse) is shown as it is.
+        return {"subject": item.subject or "", "body": item.body or "", "personalized_from": item.personalized_from,
+                "draft_quality": quality,
+                **({"no_stored_draft": True} if not ((item.subject or "").strip() and (item.body or "").strip())
+                   and item.personalized_from != draft_review.MANUAL else {})}
     finally:
         conn.close()
 
@@ -1249,8 +1242,9 @@ def _edit_result(conn: Any, item_id: str, prospect: Any, settled: draft_review.S
     all_events = db.list_events(conn, item_id)
     events = all_events if item.personalized_from in draft_review.EDITED_SOURCES else []
     moves = db.pending_moves_by_item(conn, [item_id]).get(item_id) if item.stage == "pending" else None
-    return {**settled.as_dict(), "to_email": item.to_email, "draft_quality": draft_quality.latest(all_events),
-            **_recipient_view(item, prospect, moves, events)}
+    latest_quality = draft_quality.latest(all_events)
+    return {**settled.as_dict(), "to_email": item.to_email, "draft_quality": latest_quality,
+            **_recipient_view(item, prospect, moves, events, latest_quality)}
 
 
 def _record_quality(conn: Any, cfg: Any, item_id: str, prospect: Any, draft: Any, *, source: str) -> None:
@@ -1390,10 +1384,11 @@ def add_manual_contact(item_id: str, req: ManualContactRequest) -> dict[str, Any
             # The contact became the recipient and the greeting followed it, with no new text: check the draft as it now
             # stands. (Typed text is checked by ``_store_typed_draft``.)
             _recheck_quality(conn, item, prospect, source="recipient_change")
+        latest_quality = draft_quality.quality_by_item(conn, [item_id]).get(item_id)
         return {**result, **(settled.as_dict() if settled else {}), "stage": item.stage, "to_email": item.to_email,
                 "subject": item.subject, "body": item.body, "personalized_from": item.personalized_from,
-                "draft_quality": draft_quality.quality_by_item(conn, [item_id]).get(item_id),
-                **_recipient_view(item, prospect, moves, events)}
+                "draft_quality": latest_quality,
+                **_recipient_view(item, prospect, moves, events, latest_quality)}
     finally:
         conn.close()
 
@@ -1407,6 +1402,22 @@ def check_campaign_drafts(campaign_id: str) -> dict[str, Any]:
         if not db.get_campaign(conn, campaign_id):
             raise HTTPException(404, f"{campaign_id} not found")
         return draft_quality.check_unchecked(conn, load_config(), campaign_id)
+    finally:
+        conn.close()
+
+
+@app.post("/campaigns/{campaign_id}/refresh-quality")
+def refresh_campaign_quality(campaign_id: str, apply: bool = False) -> dict[str, Any]:
+    """Re-check every unsent draft of the campaign whose recorded quality result is out of date (made under an older
+    checker or positioning guide, or before results carried a version) or no longer true of the campaign (a sibling
+    changed). A DRY RUN unless ``apply=true``: it then reports each draft's old and new result and writes nothing.
+    Applying only appends ``draft_checked`` events: no model call, no stage, approval, recipient, subject or body
+    change. Reading the board (GET) never does this."""
+    conn = db.connect()
+    try:
+        if not db.get_campaign(conn, campaign_id):
+            raise HTTPException(404, f"{campaign_id} not found")
+        return draft_quality.refresh_stale(conn, load_config(), campaign_id, apply=apply, also_changed=True)
     finally:
         conn.close()
 
@@ -1588,8 +1599,8 @@ def redraft_item(item_id: str) -> dict[str, Any]:
             "kept_existing_draft": False,
             # What the card shows beside the new text -- the check of THIS text and why the item is (still) held --
             # so the board is right the moment the redraft returns, without a reload.
-            "draft_quality": draft_quality.quality_by_item(conn, [item_id]).get(item_id),
-            **_recipient_view(fresh, prospect, moves, db.list_events(conn, item_id)),
+            "draft_quality": (redraft_quality := draft_quality.quality_by_item(conn, [item_id]).get(item_id)),
+            **_recipient_view(fresh, prospect, moves, db.list_events(conn, item_id), redraft_quality),
         }
     finally:
         conn.close()
@@ -1769,7 +1780,7 @@ def change_item_recipient(item_id: str, req: RecipientRequest) -> dict[str, Any]
                 "subject": item.subject if item else None, "body": item.body if item else None,
                 "stage": item.stage if item else result.get("stage"),
                 "draft_quality": quality,
-                **(_recipient_view(item, prospect, None, events) if item else {})}
+                **(_recipient_view(item, prospect, None, events, quality) if item else {})}
     finally:
         conn.close()
 

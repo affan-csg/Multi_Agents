@@ -20,7 +20,7 @@ from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
-from . import db, draft_review, recipients
+from . import db, draft_quality, draft_review, recipients
 from .db import SupabaseConn
 from .models import STAGE_ORDER, ImportedProspect, OutreachItem
 
@@ -37,6 +37,7 @@ REVIEW_LABEL = {
     "recipient_changed": "Recipient changed since the draft was written",
     "weak_research": "Weak research",
     "generic_draft": "Generic draft (personalization failed)",
+    "draft_quality": "Draft needs fixes (see the draft check)",
     "awaiting_approval": "Awaiting approval",
 }
 
@@ -77,7 +78,8 @@ def _verification(prospect: Optional[ImportedProspect]) -> str:
     return _VERIFICATION.get(raw, "Unverified")
 
 
-def _review_reason(item: OutreachItem, prospect: Optional[ImportedProspect], events: list[Any], moves: list[Any]) -> str:
+def _review_reason(item: OutreachItem, prospect: Optional[ImportedProspect], events: list[Any], moves: list[Any],
+                   quality: Optional[dict[str, Any]] = None) -> str:
     """Why an unsent item is held, in the Dashboard's words; empty for an item nothing holds."""
     if item.stage == "needs_review":
         codes: list[str] = []
@@ -88,6 +90,8 @@ def _review_reason(item: OutreachItem, prospect: Optional[ImportedProspect], eve
             codes.append("weak_research")
         if draft_review.unresolved(item, events):
             codes.append("generic_draft")
+        if quality and draft_quality.unresolved_in(quality.get("issues") or []):
+            codes.append("draft_quality")
         return "; ".join(REVIEW_LABEL.get(c, c) for c in (codes or ["awaiting_approval"]))
     if item.stage == "pending":
         block = recipients.send_block(prospect, item, moves)
@@ -120,6 +124,7 @@ def rows(conn: SupabaseConn, campaign_id: str) -> list[dict[str, Any]]:
     moves = db.pending_moves_by_item(conn, [i.item_id for i in items if i.stage == "pending"])
     edited = [i.item_id for i in items if i.stage == "needs_review" and i.personalized_from in draft_review.EDITED_SOURCES]
     history = db.events_by_item(conn, edited) if edited else {}
+    quality = draft_quality.quality_by_item(conn, [i.item_id for i in items if i.stage == "needs_review"])
     order = {stage: n for n, stage in enumerate(STAGE_ORDER)}
     def company_of(item: OutreachItem) -> str:
         prospect = prospects.get(item.research_domain)
@@ -138,7 +143,8 @@ def rows(conn: SupabaseConn, campaign_id: str) -> list[dict[str, Any]]:
             "subject": item.subject,
             "body": item.body,
             "stage": STAGE_LABEL.get(item.stage, item.stage),
-            "review_reason": _review_reason(item, prospect, history.get(item.item_id, []), moves.get(item.item_id) or []),
+            "review_reason": _review_reason(item, prospect, history.get(item.item_id, []), moves.get(item.item_id) or [],
+                                           quality.get(item.item_id)),
             "verification": _verification(prospect),
             "created": _when(item.created_at),
             "updated": _when(item.stage_updated_at or item.created_at),

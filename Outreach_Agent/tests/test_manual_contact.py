@@ -120,7 +120,9 @@ def test_it_is_added_to_a_campaign_without_a_contact_and_waits_in_manual_review_
     assert item.stage == "needs_review" and item.to_email is None
     assert made["awaiting_contact"] == [{"domain": D}] and made["excluded_no_contact"] == []
     [row] = api.campaign_items(campaign_id)
-    assert row["hold_reasons"] == ["needs_contact"] and row["recipient_status"] == "missing" and row["recipient"] is None
+    # (the canned stub draft is generic, so the quality check adds its own reason beside the recipient one)
+    assert [r for r in row["hold_reasons"] if r != "draft_quality"] == ["needs_contact"] \
+        and row["recipient_status"] == "missing" and row["recipient"] is None
 
 
 def test_no_contact_can_be_neither_approved_nor_sent(world):
@@ -147,7 +149,8 @@ def test_companies_with_automatically_found_contacts_work_as_before(world):
     item = world.items(campaign_id)[D]
     assert item.stage == "needs_review" and item.to_email == "pat@acme.example" and made["awaiting_contact"] == []
     card = next(c for c in api.campaign_items(campaign_id) if c["item_id"] == item.item_id)
-    assert card["hold_reasons"] == ["awaiting_approval"]          # nothing else holds it; only a person's approval
+    # no recipient reason holds it: only a person's approval (the canned stub draft's own quality reason is not one)
+    assert [r for r in card["hold_reasons"] if r != "draft_quality"] in ([], ["awaiting_approval"])
 
 
 # --- adding a contact ---------------------------------------------------------------------------------
@@ -164,7 +167,7 @@ def test_a_manual_contact_becomes_the_recipient_unverified_and_the_item_stays_in
     assert out["added"] is True and out["selected"] is True and out["unverified"] is True
     assert out["stage"] == "needs_review" and out["recipient"] == "jordan@acme.example"
     assert out["recipient_status"] == "unverified" and out["verification"] is None
-    assert out["hold_reasons"] == ["unknown_recipient"]                       # unverified, not "contact needed"
+    assert [r for r in out["hold_reasons"] if r != "draft_quality"] == ["unknown_recipient"]    # unverified, not "contact needed"
     got = world.items(campaign_id)[D]
     assert got.to_email == "jordan@acme.example" and got.stage == "needs_review"
     prospect = db.get_prospect(world.conn, D)

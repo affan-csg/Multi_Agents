@@ -231,9 +231,11 @@ def test_outreach_send_and_conversation_tick_do_not_interfere(conn, cfg, monkeyp
     assert db.get_item(conn, "item-sent").stage == "replied"   # conversation agent's
     assert db.get_item(conn, "item-pending").stage == "sent"   # outreach agent's
 
-    # Each card was moved by exactly one actor.
-    assert [e.actor for e in db.list_events(conn, "item-sent")] == ["conversation_agent"]
-    assert [e.actor for e in db.list_events(conn, "item-pending")] == ["system"]
+    # Each card was moved by exactly one actor (the send also records a deterministic quality check beside the move).
+    def movers(item_id):
+        return [e.actor for e in db.list_events(conn, item_id) if e.event_type == "stage_change"]
+    assert movers("item-sent") == ["conversation_agent"]
+    assert movers("item-pending") == ["system"]
 
 
 def test_conversation_agent_credits_itself_in_the_audit_trail(conn, cfg, monkeypatch):

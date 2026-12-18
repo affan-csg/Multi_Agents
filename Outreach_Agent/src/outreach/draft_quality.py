@@ -55,6 +55,7 @@ DEFAULTS: dict[str, Any] = {
     "subject_repeat_min": 2,         # this many other drafts must share the subject before it counts
     "cta_repeat_min": 3,             # ... and this many the closing ask
     "max_siblings": 200,
+    "repair_attempts": 2,            # extra model calls (each told exactly what was wrong) after a first draft that fails
 }
 
 # What a person reads for each code. ``detail`` (the offending words) is appended by the report.
@@ -110,6 +111,22 @@ CATEGORY: dict[str, str] = {
     "positioning_unavailable": "configuration",
 }
 REPETITION_CODES = frozenset(c for c, k in CATEGORY.items() if k == "repetition")
+
+#: Warnings a person should never have to read past when they are the whole point of the email: it says little that is
+#: specific to this company, it opens or closes with stock wording, or it never touches the company's own facts. They do
+#: not claim anything false, so they are not errors, but a draft that still has one after its retries is NOT ready.
+IMPROVABLE = frozenset({"weak_personalization", "generic_language", "missing_context"})
+
+
+def is_unresolved(severity: Optional[str], code: Optional[str]) -> bool:
+    """Whether one recorded issue means "this draft is not ready": any error, repeated wording, or an improvable
+    warning (see ``IMPROVABLE``). One rule for a fresh report and for a stored result alike."""
+    return severity == "error" or code in REPETITION_CODES or code in IMPROVABLE
+
+
+def unresolved_in(issues: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The unresolved issues of a STORED result (``issues`` as ``QualityReport.as_dict`` wrote them)."""
+    return [i for i in issues or [] if is_unresolved(i.get("severity"), i.get("code"))]
 
 
 @dataclass(frozen=True)
@@ -175,6 +192,22 @@ class QualityReport:
     def needs_repair(self) -> bool:
         return bool(self.errors or self.repetition)
 
+    def unresolved(self) -> list[Issue]:
+        """What keeps this draft from being ready: errors, repeated wording, weak or generic writing."""
+        return [i for i in self.issues if is_unresolved(i.severity, i.code)]
+
+    def needs_improvement(self) -> bool:
+        """Worth another attempt: ``needs_repair`` plus the improvable warnings (``IMPROVABLE``)."""
+        return bool(self.unresolved())
+
+    def improvement_feedback(self) -> list[str]:
+        """``feedback`` plus a line for each improvable warning, for the next attempt's prompt."""
+        lines = self.feedback()
+        for i in self.issues:
+            if i.code in IMPROVABLE and not i.severity == ERROR:
+                lines.append(f"{i.message}" + (f" ({i.detail})" if i.detail else ""))
+        return lines
+
     def feedback(self) -> list[str]:
         """The problems as one line each, for a repair prompt."""
         return [f"{i.message}" + (f" ({i.detail})" if i.detail else "") for i in self.issues
@@ -228,14 +261,57 @@ _JARGON = re.compile(
     r"scored (?:highly|as)|ranked (?:A|B)\b|research agent|outreach agent|needs[_ ]review|manual review)\b",
     re.IGNORECASE)
 _STOCK = (
-    "hope this finds you well", "hope this email finds you", "hope you're doing well", "hope you are doing well",
-    "touch base", "circle back", "best-in-class", "best in class", "world-class", "world class", "top talent",
-    "top-tier talent", "cutting-edge", "cutting edge", "state-of-the-art", "game-changer", "game changer",
-    "synergy", "synergies", "one-size-fits-all", "in today's fast-paced", "fast-paced world", "unlock the",
-    "revolutioni", "take your business to the next level", "i wanted to reach out", "i'm reaching out",
-    "i am reaching out", "i came across your company", "i hope you don't mind", "pick your brain",
-    "low-hanging fruit", "move the needle", "at the end of the day", "leverage our",
+    "hope this finds you well", "hope this email finds you", "hope this message finds you", "hope this note finds you",
+    "hope you're doing well", "hope you are doing well", "hope you're well", "hope you are well",
+    "touch base", "touching base", "circle back", "circling back", "best-in-class", "best in class", "world-class",
+    "world class", "top talent", "top-tier talent", "cutting-edge", "cutting edge", "state-of-the-art", "game-changer",
+    "game changer", "synergy", "synergies", "one-size-fits-all", "in today's fast-paced", "fast-paced world",
+    "unlock the", "revolutioni", "take your business to the next level", "i came across your company",
+    "i hope you don't mind", "pick your brain", "low-hanging fruit", "move the needle", "at the end of the day",
+    "leverage our",
 )
+# The stock way to open a cold email, whatever the person or tense ("I'm reaching out", "we are reaching out", "just
+# wanted to reach out", "I'd love to reach out", "writing to introduce myself"). Matched on text normalised by
+# ``_plain`` so typographic apostrophes and extra spaces cannot hide it. A plain closing such as "feel free to reach
+# out" or "thanks for reaching out" is NOT matched: only the announcement of the email itself is.
+_STOCK_OPENERS = (
+    re.compile(r"(?<!for )(?<!by )\breaching out\b"),
+    re.compile(r"\b(?:wanted|want|would like|'d like|'d love|would love|love|like) to reach out\b"),
+    re.compile(r"\b(?:i|we)(?: am|'m|'re| are)? (?:just )?writing to (?:introduce|let you know|connect|share)\b"),
+    re.compile(r"\b(?:i|we) (?:just )?wanted to (?:introduce|touch base|connect|follow up|say hi|check in)\b"),
+)
+
+
+def _plain(text: str) -> str:
+    """Lower-cased text with typographic quotes and dashes made plain and runs of space collapsed, so a phrase is the
+    same phrase however an editor or a phone typed it."""
+    t = (text or "").lower()
+    t = t.replace("\u2019", "'").replace("\u2018", "'").replace("\u02bc", "'").replace("\u201c", '"').replace("\u201d", '"')
+    t = t.replace("\u2010", "-").replace("\u2011", "-").replace("\u2013", "-").replace("\u2014", "-")
+    return re.sub(r"\s+", " ", t)
+
+
+def stock_phrases(text: str) -> list[str]:
+    """The stock or template phrases in ``text`` (each once, in the order they appear)."""
+    plain = _plain(text)
+    hits: list[tuple[int, str]] = []
+    for phrase in _STOCK:
+        at = plain.find(phrase)
+        if at >= 0:
+            hits.append((at, phrase))
+    for pattern in _STOCK_OPENERS:
+        m = pattern.search(plain)
+        if m:
+            hits.append((m.start(), m.group(0).strip().lstrip("'")))
+    seen: set[str] = set()
+    out: list[str] = []
+    for _, phrase in sorted(hits):
+        if phrase not in seen:
+            seen.add(phrase)
+            out.append(phrase)
+    return out
+
+
 _ASK = re.compile(
     r"\b(?:would you|could we|can we|could you|can you|are you open|open to|worth a|happy to|let me know|reply|"
     r"schedule|book a|jump on|hop on|set up a|interested in|do you have|who (?:owns|handles|should))\b", re.IGNORECASE)
@@ -487,8 +563,7 @@ def evaluate(
     # -- language
     if _JARGON.search(full_text):
         add("internal_jargon", ERROR, _JARGON.search(full_text).group(0))
-    lowered = full_text.lower()
-    stock = [p for p in _STOCK if p in lowered]
+    stock = stock_phrases(full_text)
     if stock:
         add("generic_language", WARNING, "; ".join(stock[:4]))
     sents = [re.sub(r"\W+", " ", s).strip().lower() for s in _sentences(core)]
@@ -657,6 +732,70 @@ def siblings_for(conn: Any, campaign_id: str, *, exclude_item_id: Optional[str] 
                     item_id=it.item_id) for it in items]
 
 
+def check_stored(cfg: Config, item: Any, prospect: Optional[ImportedProspect],
+                  everyone: list[Sibling]) -> Optional[QualityReport]:
+    """The check of the draft stored on ``item`` as the item sees its company (None: no cached company to check
+    against). No model, no write."""
+    prospect = recipients.for_item(prospect, item) if prospect is not None else None
+    if prospect is None:
+        return None
+    return evaluate(cfg, prospect, item.subject, item.body, sheet=context_mod.sheet_for(cfg, prospect),
+                    siblings=[s for s in everyone if s.item_id != item.item_id],
+                    is_template=item.personalized_from == "template_only")
+
+
+def summarize(detail: Optional[dict[str, Any]]) -> dict[str, Any]:
+    detail = detail or {}
+    return {"errors": detail.get("errors"), "warnings": detail.get("warnings"),
+            "issues": [f"{i.get('severity')}:{i.get('code')}" + (f" ({i.get('detail')})" if i.get("detail") else "")
+                       for i in detail.get("issues") or []]}
+
+
+def refresh_stale(conn: Any, cfg: Config, campaign_id: str, *, apply: bool = False,
+                  item_ids: Optional[Iterable[str]] = None, also_changed: bool = False) -> dict[str, Any]:
+    """Re-check every unsent draft of a campaign whose RECORDED result was not produced by today's rules (an older
+    positioning guide or checker, or a result recorded before results carried a fingerprint), and, only when
+    ``apply`` is true, keep the new result beside the item as one more ``draft_checked`` event (``source: "refresh"``).
+
+    The default is a dry run: it reads and reports, writes nothing. Applying only ever APPENDS audit events: it never
+    changes an item's stage, approval, recipient, subject or body, never calls a model, and never re-checks an item
+    that has no recorded result (``check_unchecked`` does that). ``item_ids`` limits it to those drafts.
+    ``also_changed`` re-checks every unsent draft against the campaign AS IT NOW STANDS (a later draft can make an
+    earlier one a copy, an edit can change a sibling) and keeps a result only when it differs from the recorded one.
+    Returns the plan, item by item (old result, new result, whether anything changed), and how many events were
+    written."""
+    items = db.list_items(conn, campaign_id=campaign_id)
+    wanted = set(item_ids) if item_ids is not None else None
+    unsent = [i for i in items if i.stage in ("needs_review", "pending") and (i.subject or "").strip()
+              and (i.body or "").strip() and (wanted is None or i.item_id in wanted)]
+    recorded = quality_by_item(conn, [i.item_id for i in unsent])
+    prospects = db.prospects_by_domain(conn, sorted({i.research_domain for i in unsent}))
+    everyone = siblings_for(conn, campaign_id)
+    rows: list[dict[str, Any]] = []
+    written = 0
+    for item in unsent:
+        old = recorded.get(item.item_id)
+        stale = old is not None and old.get("rules_current") is not True
+        if old is None or not (stale or also_changed):
+            continue
+        report = check_stored(cfg, item, prospects.get(item.research_domain), everyone)
+        if report is None:
+            rows.append({"item_id": item.item_id, "domain": item.research_domain, "stage": item.stage,
+                         "skipped": "no cached company to check against"})
+            continue
+        new = {**report.as_dict(), "rules": rules_fingerprint()}
+        before, after = summarize(old), summarize(new)
+        if not stale and before == after:
+            continue                                   # current rules, same result: nothing to keep
+        rows.append({"item_id": item.item_id, "domain": item.research_domain, "stage": item.stage,
+                     "old": before, "new": after, "changed": before != after, "reason": "stale" if stale else "context_changed",
+                     "old_rules": old.get("rules"), "new_rules": new["rules"]})
+        if apply:
+            record(conn, item.item_id, report, source="refresh", refreshed_from=old.get("source"))
+            written += 1
+    return {"apply": apply, "rules": rules_fingerprint(), "items": rows, "events_written": written}
+
+
 def check_unchecked(conn: Any, cfg: Config, campaign_id: str) -> dict[str, Any]:
     """Give every unsent draft of a campaign that has NO recorded check one (drafts made before the check existed, or
     whose record was lost). Deterministic and read-mostly: it never calls a model, never changes an item and never
@@ -672,16 +811,36 @@ def check_unchecked(conn: Any, cfg: Config, campaign_id: str) -> dict[str, Any]:
     everyone = siblings_for(conn, campaign_id)
     checked = skipped = 0
     for item in todo:
-        prospect = recipients.for_item(prospects.get(item.research_domain), item)
-        if prospect is None:
+        report = check_stored(cfg, item, prospects.get(item.research_domain), everyone)
+        if report is None:
             skipped += 1
             continue
-        report = evaluate(cfg, prospect, item.subject, item.body, sheet=context_mod.build(prospect),
-                          siblings=[s for s in everyone if s.item_id != item.item_id],
-                          is_template=item.personalized_from == "template_only")
         record(conn, item.item_id, report, source="backfill")
         checked += 1
     return {"checked": checked, "already_checked": len(unsent) - len(todo), "skipped": skipped}
+
+
+# --- which rules produced a recorded result ----------------------------------------------------------------
+
+#: Bump when the deterministic checks change (a new or narrowed rule in this module, or in how the fact sheet they
+#: measure a draft against is built, ``context.py``), so results recorded by an older version are known to be out of date. The positioning guide's own content is fingerprinted separately.
+CHECKER_VERSION = 2
+
+
+def rules_fingerprint(guide: Optional[positioning_mod.Positioning] = None) -> str:
+    """A short stable id of everything that decides a draft's quality result besides the draft and its company: the
+    checker's version, the positioning guide (each claim's status, wording and trigger terms, the banned patterns, the
+    style) and nothing else. Two checks with the same fingerprint used the same rules."""
+    import hashlib
+    import json
+    guide = guide if guide is not None else positioning_mod.load_or_empty()
+    material = {
+        "checker": CHECKER_VERSION,
+        "claims": sorted((c.id, bool(c.confirmed), c.text, sorted(c.mentions)) for c in guide.claims),
+        "never": sorted((n.id, n.pattern.pattern) for n in guide.never),
+        "style": sorted((str(k), str(v)) for k, v in dict(guide.style).items()),
+    }
+    return hashlib.sha256(json.dumps(material, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:12]
 
 
 def record(conn: Any, item_id: str, report: QualityReport, *, source: str, **extra: Any) -> None:
@@ -691,7 +850,8 @@ def record(conn: Any, item_id: str, report: QualityReport, *, source: str, **ext
         now = db.utcnow()
         db.add_event(conn, OutreachEvent(
             event_id=f"{item_id}-quality-{int(now.timestamp() * 1000000)}", item_id=item_id,
-            event_type=QUALITY_EVENT, actor="system", detail={**report.as_dict(), "source": source, **extra}))
+            event_type=QUALITY_EVENT, actor="system",
+            detail={**report.as_dict(), "source": source, "rules": rules_fingerprint(), **extra}))
     except Exception:  # pragma: no cover - bookkeeping must never break drafting
         pass
 
@@ -705,6 +865,12 @@ def latest(events: Iterable[OutreachEvent]) -> Optional[dict[str, Any]]:
     if last is None:
         return None
     detail = dict(last.detail or {})
+    # True: produced by today's rules. False: produced by older rules (the result may be out of date -- see
+    # ``refresh_stale``). None: recorded before results carried a fingerprint, so it cannot be told.
+    stamp = detail.get("rules")
+    detail["rules_current"] = (stamp == rules_fingerprint()) if stamp else None
+    detail["stale"] = detail["rules_current"] is not True            # unknown counts as stale: it cannot be shown current
+    detail["unresolved"] = [i.get("code") for i in unresolved_in(detail.get("issues") or [])]
     if last.created_at is not None:
         detail["checked_at"] = last.created_at.isoformat() if hasattr(last.created_at, "isoformat") else str(last.created_at)
     return detail
@@ -719,7 +885,7 @@ def check_and_record(conn: Any, cfg: Config, item: Any, prospect: Optional[Impor
     The company is always read as THIS item sees it (``recipients.for_item``): the greeting is judged against the person
     the item is written to, not the company's default contact, whichever caller passed the prospect."""
     prospect = recipients.for_item(prospect, item) if prospect is not None else None
-    sheet = context_mod.build(prospect) if prospect is not None else None
+    sheet = context_mod.sheet_for(cfg, prospect) if prospect is not None else None
     siblings = siblings_for(conn, item.campaign_id, exclude_item_id=item.item_id)
     report = evaluate(cfg, prospect, subject, body, sheet=sheet, siblings=siblings,
                       is_template=getattr(item, "personalized_from", None) == "template_only")

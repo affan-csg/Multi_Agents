@@ -37,9 +37,13 @@ def test_the_packaged_guide_loads_and_validates():
     assert guide.claims and guide.never and guide.style["max_subject_chars"] == 60
 
 
-def test_only_the_identity_claim_is_confirmed_and_no_proof_point_exists():
+CONFIRMED_BY_OWNER = ("model_contract", "model_contract_to_hire", "model_direct_hire", "delivery_us_onshore",
+                      "delivery_latam_nearshore")
+
+
+def test_only_the_identity_claim_and_the_five_owner_confirmed_capabilities_are_confirmed():
     guide = positioning.load(PACKAGED)
-    assert [c.id for c in guide.confirmed()] == ["csg_identity"]
+    assert sorted(c.id for c in guide.confirmed()) == sorted(("csg_identity",) + CONFIRMED_BY_OWNER)
     assert not [c for c in guide.claims if c.kind == "proof_point"]
 
 
@@ -47,7 +51,11 @@ def test_every_unconfirmed_claim_names_where_its_wording_came_from():
     guide = positioning.load(PACKAGED)
     for claim in guide.claims:
         assert claim.source, claim.id
-        if claim.id != "csg_identity":
+        if claim.id == "csg_identity":
+            continue
+        if claim.id in CONFIRMED_BY_OWNER:
+            assert claim.status == "confirmed" and "business owner" in claim.source and "2026-12-18" in claim.source, claim.id
+        else:
             assert claim.status == "needs_confirmation", claim.id
 
 
@@ -78,7 +86,9 @@ def test_unconfirmed_claims_never_reach_the_confirmed_text():
     guide = positioning.load(PACKAGED)
     text = guide.confirmed_text()
     assert "talent delivery firm" in text
-    assert "nearshore" not in text.lower() and "DevOps" not in text and "executive search" not in text.lower()
+    for wording in ("DevOps", "executive search", "pakistan", "offshore", "embedded", "recruiting-as-a-service",
+                    "machine learning", "cybersecurity"):
+        assert wording.lower() not in text.lower(), wording
 
 
 # --- validation -------------------------------------------------------------------------------------------
@@ -171,12 +181,12 @@ def test_a_confirmed_claim_with_no_rule_is_never_picked_on_its_own():
 
 def test_unconfirmed_service_wording_is_found_unless_the_company_itself_uses_it():
     guide = positioning.load(PACKAGED)
-    text = "We can staff your team with nearshore engineers and DevOps specialists."
+    text = "We can staff your team with offshore engineers in Pakistan and DevOps specialists."
     found = {c.id for c in guide.mentioned_unconfirmed(text)}
-    assert {"delivery_latam_nearshore", "practice_devops"} <= found
+    assert {"delivery_pakistan_offshore", "practice_devops"} <= found
     own = guide.mentioned_unconfirmed(text, supported_by="Hiring a Senior DevOps Engineer")
     assert "practice_devops" not in {c.id for c in own}        # that is the company's own role, not a CSG service
-    assert "delivery_latam_nearshore" in {c.id for c in own}
+    assert "delivery_pakistan_offshore" in {c.id for c in own}
 
 
 def test_a_confirmed_claim_stops_being_reported():

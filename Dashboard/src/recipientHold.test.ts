@@ -116,3 +116,31 @@ describe("why a draft is generic (model failure visibility)", () => {
     expect(keptDraftNotice(null)).toBe("The re-draft failed, so your existing email was kept unchanged.");
   });
 });
+
+describe("a draft the automatic check still finds problems with", () => {
+  it("is a hold reason with a label and an explanation, and is counted like the others", () => {
+    expect(HOLD_LABEL.draft_quality).toBe("Draft needs fixes");
+    expect(HOLD_EXPLANATION.draft_quality).toContain("You can still approve it");
+    expect(holdSummary([
+      { stage: "needs_review", hold_reasons: ["draft_quality"] },
+      { stage: "needs_review", hold_reasons: ["awaiting_approval"] },
+    ])).toBe("2 prospects need review: 1 draft needs fixes, 1 awaiting approval");
+  });
+
+  it("is never a reason Send would hold a pending card", () => {
+    expect(RECIPIENT_REASONS).not.toContain("draft_quality");
+    expect(sendBlockSummary([{ stage: "pending", send_blocked: false, hold_reasons: ["draft_quality"] }])).toBeNull();
+  });
+});
+
+describe("a Send that hands a card back to a person", () => {
+  it("says why for a card that had no stored email, and for one whose check could not run", () => {
+    const text = describeSendResult({ held: {
+      "a.example": "no stored email: drafted and checked now, returned to review for a person to read",
+      "b.example": "its quality check could not be run (RuntimeError): check the draft, then approve it again",
+    } });
+    expect(text).toContain("2 prospects were not sent and moved back to Needs Review");
+    expect(text).toContain("a.example (no stored email: drafted and checked now");
+    expect(text).toContain("b.example (its quality check could not be run");
+  });
+});

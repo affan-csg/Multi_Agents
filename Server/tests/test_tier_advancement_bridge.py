@@ -266,7 +266,8 @@ def test_the_hand_off_imports_and_prepares_exactly_the_top_five(monkeypatch, res
     items = {i.research_domain: i for i in outreach_db.list_items(outreach.conn, campaign_id=campaign_id)}
     assert set(items) == set(SELECTED) and stats.outreach["item_count"] == len(SELECTED)
     assert stats.outreach["excluded_no_contact"] == []
-    assert [x["domain"] for x in stats.outreach["awaiting_contact"]] == WAITING
+    # the list comes from the board order (newest card first); which card was made first is not what this checks
+    assert sorted(x["domain"] for x in stats.outreach["awaiting_contact"]) == sorted(WAITING)
 
     # strong research + contact -> nothing holds it, and it still starts in Manual Review (only a person's
     # approval makes an item pending)

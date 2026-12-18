@@ -41,7 +41,11 @@ def with_reasons(**kw):
 
 
 def draft(p):
-    return personalize.draft_message(load_config(), p)
+    # These tests are about WHAT the model is given and asked, not about retries: one call each (a thin draft would
+    # otherwise earn ``repair_attempts`` more, see test_quality_gate.py).
+    cfg = load_config()
+    cfg.personalization["quality"] = {"repair_attempts": 0}
+    return personalize.draft_message(cfg, p)
 
 
 # --- a region alone is not enough --------------------------------------------------------------------------
@@ -121,9 +125,9 @@ def test_a_draft_from_a_score_explanation_cannot_state_what_only_the_note_said(m
     claim = MIDDLE.replace("Northwind has a Senior Platform Engineer role open in Austin that has been listed since September, and it",
                            "Northwind has 14 open reqs, and they")
     m = Model(monkeypatch, answer(body=claim), answer(body=claim))
-    result = draft(with_reasons())
+    result = personalize.draft_message(load_config(), with_reasons())     # default settings: the first draft + 2 retries
 
-    assert len(m.prompts) == 2                                       # the one repair the pipeline allows
+    assert len(m.prompts) == 3                                       # the retries the pipeline allows, never more
     assert any(i.code == "unsupported_number" and "14" in i.detail for i in result.quality.issues)
     assert result.quality.errors
 

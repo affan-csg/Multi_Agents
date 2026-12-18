@@ -286,10 +286,11 @@ sends an email** -- a person's approval (`POST /items/{id}/approve`) is still th
   not hiring".
 - **CSG positioning** ([config/csg_positioning.yaml](config/csg_positioning.yaml), [positioning.py](src/outreach/positioning.py)).
   A claim has a `status`; only `confirmed` claims are ever shown to the model, offered by `select_angle` (a deterministic match
-  of the roles' practice area, title keywords and delivery fit) or counted as support by the quality check. **Today only the
-  one-line description production emails already used is confirmed.** The practice areas, engagement models and delivery pools
-  are copied from Research's qualification prompt and the three older outreach-prompt models (embedded teams,
-  recruiting-as-a-service, executive search) have no source; all stay `needs_confirmation` until a person confirms them, and
+  of the roles' practice area, title keywords and delivery fit) or counted as support by the quality check. **Today six claims
+  are confirmed:** the one-line description production emails already used, and five capabilities the business owner confirmed
+  on 2026-12-18 -- direct hire, contract staffing, contract-to-hire, US onshore talent sourcing and LATAM nearshore talent
+  sourcing. The practice areas, the Pakistan offshore pool and the three older outreach-prompt models (embedded teams,
+  recruiting-as-a-service, executive search; no source) all stay `needs_confirmation` until a person confirms them, and
   there is no proof point (client, result, number). A confirmed claim must name a `source`; a malformed file confirms nothing.
   A `never_claim` list bans guarantees, past results, placement counts, client names, years in business, speed, vetting and
   savings claims outright. To switch a claim on, edit its `status` -- no code change.
@@ -307,11 +308,45 @@ sends an email** -- a person's approval (`POST /items/{id}/approve`) is still th
   (any number, amount, percentage or year not in the fact sheet or confirmed claims, technologies and job titles the research does
   not mention, "not hiring" wording, banned claims, an unconfirmed CSG service, fact or claim ids the sheet does not hold),
   *language* (internal jargon such as Tier A or ICP, stock phrases, a repeated sentence, more than one ask). At creation, an
-  error or a repeated draft triggers **one** repair call that lists exactly those problems (at most two model calls per draft;
+  error, a repeated draft or weak/generic writing triggers up to `quality.repair_attempts` (default 2) repair calls, each listing exactly those problems (at most three model calls per draft;
   the better text is kept; a failed repair keeps the first draft). A draft that still has problems is kept **with them attached**.
   The result is stored as a `draft_checked` event (no migration) and shown on the board (`draft_quality`), in the drawer's
   "Draft check" panel and as a card chip; it is refreshed after every redraft, revision, manual save and re-check.
   Thresholds are in `personalization.quality` in `config/outreach.yaml`.
+  Stock phrases are matched on normalised text (typographic apostrophes, dashes and spacing cannot hide one) and include the
+  stock cold-email opener in any person or tense ("I'm / we are reaching out", "wanted to reach out", "writing to introduce");
+  a plain closing such as "feel free to reach out" is not one. The fact sheet picks its three roles from **all** of Research's
+  postings (`raw_prospect["postings"]`), not only the ten cached in `open_reqs`, when that list provably extends the cached one
+  (`context.posting_pool`); drafting, revising and every check share one sheet (`context.sheet_for`).
+  **Which rules made a result.** Every recorded check carries `rules` (a fingerprint of the checker version and the positioning
+  guide: claim statuses, wording, banned patterns, style) and the board's `draft_quality` says `rules_current` (`true`, `false`,
+  or `null` for a result recorded before fingerprints existed). A result made under older rules is therefore recognisable.
+  `draft_quality.refresh_stale(conn, cfg, campaign_id, apply=False)` re-checks such drafts: a dry run by default, and when
+  applied it only appends one more `draft_checked` event (`source: "refresh"`) per draft -- no stage, approval, recipient,
+  subject or body is touched and no model is called. Checks are made by whichever process serves the request, with the guide
+  that process has loaded: after editing `config/csg_positioning.yaml` the running service must be redeployed or restarted
+  before its checks use the new guide.
+- **The campaign quality gate** (`quality_gate.py`; orchestration only, the rules stay in `draft_quality`/`positioning`).
+  After the drafts of a campaign creation, "add prospects" or an import into a campaign, each NEW draft is judged against every
+  other draft of the campaign (a copy is flagged on both sides), one that the campaign made unresolved gets one redraft
+  (model-written and never edited by a person; kept only if the same checker scores it strictly better), results recorded under
+  older rules are refreshed, and what is still unresolved after the retries (any error, repeated wording, `weak_personalization`,
+  `generic_language`, `missing_context`) shows on the card as the hold reason `draft_quality` ("Draft needs fixes") with the
+  check's own reasons, in place of "Awaiting approval". It never approves, moves or sends anything; a person can still approve it,
+  and a `pending` card is not held for it. Entry paths that run through it: campaign creation, add-prospects/import-into-campaign
+  (`ingest._create_items`: every draft is checked, including the generic template and the v1 pipeline), a person's redraft,
+  bulk re-draft, revise, a typed save, a recipient change and a re-check (`api._record_quality` / `check_and_record`).
+  Three paths used to bypass it and now go through it:
+  **Send time** (`pipeline.send_campaign`): a card with no stored email is drafted, checked and kept, then returned to Manual
+  Review and NOT sent (the person approved a card, not an email they had read); a card with text but no current check is
+  checked first, and if the check cannot run it goes back to review. **Re-import** (`ingest._revalidate_draft`): when the
+  company's facts (the fact sheet) or the recipient change, the stored text is re-checked against the new research (no model,
+  text never rewritten); an approved card that now has a NEW unresolved problem, or whose re-check could not run, returns to
+  review. **Automation loop** (`automation.runner._refresh_quality`): every cycle checks unsent emails that have no result and
+  refreshes results made under older rules, for the most recent 50 campaigns, deterministic and append-only; trouble is
+  reported under `quality` in the cycle result and never fails the cycle. `GET /items/{id}/preview` only reads: it no longer
+  drafts a missing email. Still outside this system: replies and follow-ups the Conversation Agent writes (its own gate,
+  `conversation/responder.py`), and a person-typed email, which is checked but never rewritten.
 - **Repetition across a campaign.** Each new draft is compared with the campaign's other drafts after names, greeting,
   signature and the approved CSG description are masked out: shared 5-word runs, the opening sentence, the subject (reported only
   once two other drafts share it) and the closing ask (once three do). Ordinary similarities -- the same signature, the confirmed

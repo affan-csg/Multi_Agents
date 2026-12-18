@@ -12,7 +12,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
-from . import db, draft_review, recipients
+from . import db, draft_quality, draft_review, recipients
 from .channels import SendError, send as send_via_channel, sender_identity
 from .config import Config
 from .db import SupabaseConn
@@ -45,6 +45,37 @@ def _hold_for_review(conn: SupabaseConn, item, prospect, block: recipients.SendB
         db.update_item_fields(conn, item.item_id, to_email=recipients.address(prospect))
     db.set_stage(conn, item.item_id, "needs_review", actor="system",
                  detail={"reason": block.message, "send_blocked": block.code, "previous_recipient": item.to_email})
+
+
+def _hold_unseen_or_unchecked(conn: SupabaseConn, item, reason: str, detail_code: str) -> None:
+    """Return a ``pending`` item to ``needs_review`` because a person has not read the text Send would use, or it could not
+    be checked. Nothing is deleted, nothing is sent, nothing is marked failed."""
+    db.set_stage(conn, item.item_id, "needs_review", actor="system",
+                 detail={"reason": reason, "send_blocked": detail_code, "previous_recipient": item.to_email})
+
+
+def _draft_for_review(conn: SupabaseConn, cfg: Config, item, prospect) -> str:
+    """A ``pending`` card with NO stored email (a row from before drafts were stored at creation): write it, check it,
+    keep it on the card and hand it to a person. It is NEVER sent in the same breath: the person approved a card, not an
+    email they had read, so sending text nobody has seen would send an email no human approved. Returns what Send reports.
+    """
+    siblings = draft_quality.siblings_for(conn, item.campaign_id, exclude_item_id=item.item_id)
+    draft = draft_message(cfg, prospect, siblings=siblings)
+    db.update_item_fields(conn, item.item_id, subject=draft.subject, body=draft.body,
+                          personalized_from=draft.personalized_from, to_email=prospect.contact_email)
+    if getattr(draft, "failure", None):
+        draft_review.record_draft_failure(conn, item.item_id, draft.failure, source="send_time")
+    stored = db.get_item(conn, item.item_id) or item
+    report = getattr(draft, "quality", None)
+    if report is not None:
+        styles = getattr(draft, "styles", None)
+        draft_quality.record(conn, item.item_id, report, source="send_time", repaired=bool(getattr(draft, "repaired", False)),
+                             **({"opening_style": styles[0], "cta_style": styles[1]} if styles else {}))
+    else:
+        draft_quality.check_and_record(conn, cfg, stored, prospect, draft.subject, draft.body, source="send_time")
+    _hold_unseen_or_unchecked(conn, item, "this card had no stored email: it was written just now and checked; read it, then "
+                                          "approve it again", "no_stored_draft")
+    return "no stored email: drafted and checked now, returned to review for a person to read"
 
 
 def send_campaign(
@@ -94,18 +125,35 @@ def send_campaign(
         # is exactly what the user reviewed in the drawer -- never
         # regenerated at send time. Only draft here as a fallback for items
         # created before this existed.
-        if item.subject and item.body:
-            subject, body = item.subject, item.body
-        else:
-            draft = draft_message(cfg, prospect)
-            subject, body = draft.subject, draft.body
-            db.update_item_fields(
-                conn, item.item_id,
-                subject=draft.subject, body=draft.body,
-                personalized_from=draft.personalized_from, to_email=prospect.contact_email,
-            )
-            if getattr(draft, "failure", None):
-                draft_review.record_draft_failure(conn, item.item_id, draft.failure, source="send_time")
+        if not (item.subject and item.body):
+            try:
+                message = _draft_for_review(conn, cfg, item, prospect)
+            except Exception as exc:          # nothing was sent; the card goes to a person with the reason
+                message = f"no stored email and it could not be drafted ({type(exc).__name__}): a person must write it"
+                try:
+                    _hold_unseen_or_unchecked(conn, item, message, "no_stored_draft")
+                except Exception:
+                    stats.failed += 1
+                    stats.errors[item.research_domain] = message
+                    continue
+            stats.skipped += 1
+            stats.held[item.research_domain] = message
+            continue
+        subject, body = item.subject, item.body
+
+        # Never send a text that has no current check: one with no recorded result, or recorded under older rules, is checked
+        # now (deterministic, no model). The result is information for the person and does not stop an approved email; if the
+        # check cannot be run at all, the card goes back to review instead.
+        try:
+            recorded = draft_quality.quality_by_item(conn, [item.item_id]).get(item.item_id)
+            if recorded is None or recorded.get("stale"):
+                draft_quality.check_and_record(conn, cfg, item, prospect, subject, body, source="send_time")
+        except Exception as exc:
+            reason = f"its quality check could not be run ({type(exc).__name__}): check the draft, then approve it again"
+            _hold_unseen_or_unchecked(conn, item, reason, "unchecked_draft")
+            stats.skipped += 1
+            stats.held[item.research_domain] = reason
+            continue
 
         # Resolve once and use the same value for the send and the stored
         # sender, so analytics attribute the email to the mailbox that

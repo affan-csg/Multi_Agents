@@ -66,7 +66,8 @@ personalization:
   # Automatic quality check (draft_quality.py). Warnings are shown beside the draft; they never approve, hold
   # or send anything. Every key is optional (built-in defaults).
   quality:
-    repair: true              # one extra model call to fix errors/repetition found in a first draft
+    repair: true              # false = never retry a draft that fails its check
+    repair_attempts: 2        # extra model calls (0-3), each told exactly what failed: errors, repeated wording, weak or generic writing
     max_subject_chars: 60
     min_body_words: 40
     max_body_words: 150

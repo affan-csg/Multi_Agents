@@ -101,14 +101,17 @@ def test_the_board_shows_the_recorded_check(conn, monkeypatch):
     quality = row["draft_quality"]
     assert quality["errors"] >= 1 and quality["source"] == "campaign_creation"
     assert any(i["code"] == "banned_claim" and i["severity"] == "error" and i["message"] for i in quality["issues"])
-    assert row["stage"] == "needs_review" and row["hold_reasons"] == ["awaiting_approval"]     # not a new hold reason
+    # an unsupported claim that survived its retries is no longer "Awaiting approval": the card says why it needs a read.
+    # It is still in Manual Review, still approvable by a person, and nothing was moved.
+    assert row["stage"] == "needs_review" and row["hold_reasons"] == ["draft_quality"]
 
 
-def test_a_template_draft_has_no_quality_record_but_still_its_failure(conn, monkeypatch):
+def test_a_template_draft_is_checked_too_and_keeps_its_failure(conn, monkeypatch):
     Model(monkeypatch, None)
     campaign, items = make(conn, "northwind.io")
     (row,) = api.campaign_items(campaign.campaign_id)
-    assert row["personalized_from"] == "template_only" and "draft_quality" not in row and row["draft_failure"]["code"] == "unavailable"
+    assert row["personalized_from"] == "template_only" and row["draft_failure"]["code"] == "unavailable"
+    assert row["draft_quality"]["source"] == "campaign_creation" and row["draft_quality"]["rules"]    # every draft has a check
 
 
 def test_later_drafts_in_a_campaign_are_compared_with_earlier_ones(conn, monkeypatch):
@@ -125,15 +128,20 @@ def test_later_drafts_in_a_campaign_are_compared_with_earlier_ones(conn, monkeyp
     assert event.detail["repaired"] is True and event.detail["ok"] is True
 
 
-def test_a_copy_that_cannot_be_repaired_is_kept_with_the_repetition_attached(conn, monkeypatch):
+def test_a_copy_that_cannot_be_repaired_is_kept_with_the_repetition_attached_on_both_sides(conn, monkeypatch):
     m = Model(monkeypatch, answer(MIDDLE_A, co="Alpha"), answer(MIDDLE_A, co="Bravo"))
     campaign, items = make(conn, "alpha.io", "bravo.io")
     flagged = [i for i in items.values() if any(
         x["code"].startswith("repetitive") for x in checks(conn, i.item_id)[-1].detail["issues"])]
-    assert len(flagged) == 1 and flagged[0].stage == "needs_review"
+    # a copy is mutual: the later draft was flagged when it was written and the campaign-wide check now flags the one
+    # written first too (it never saw the other). Both stay in Manual Review with the repetition attached.
+    assert len(flagged) == 2 and all(i.stage == "needs_review" for i in flagged)
     detail = checks(conn, flagged[0].item_id)[-1].detail
     assert detail["similar_to"] and all(i["severity"] == "warning" for i in detail["issues"] if i["code"].startswith("repetitive"))
-    assert len(m.prompts) == 3                                  # still only one repair for the repeated draft
+    # Alpha: 1 call. Bravo: a draft + the 2 configured retries. The campaign check then gave Alpha ONE redraft (a draft + 2
+    # retries): its answer was no better, so it was not kept and Alpha's text is untouched.
+    assert len(m.prompts) == 7
+    assert "Alpha has a Senior Platform Engineer" in items["alpha.io"].body
 
 
 # --- a check never approves, holds, blocks or sends ----------------------------------------------------------
@@ -348,4 +356,4 @@ def test_the_existing_template_fallback_for_a_first_draft_is_unchanged(conn, mon
     campaign, items = make(conn, "northwind.io")
     item = items["northwind.io"]
     assert item.personalized_from == "template_only" and item.stage == "needs_review" and item.body.endswith(SIG)
-    assert checks(conn, item.item_id) == []
+    assert [c.detail["source"] for c in checks(conn, item.item_id)] == ["campaign_creation"]     # format-only check

@@ -6,7 +6,10 @@
     3. Read the inbox once, incrementally, shared by every campaign.
     4. Tick each enabled campaign. The tick only runs its follow-up phase when
        BOTH reads above succeeded -- a failed sync never leads to a blind send.
-    5. Persist what happened and when to run next (UTC), release the lease.
+    5. Keep the draft quality results of unsent emails current (``_refresh_quality``): deterministic, no model call, it
+       only APPENDS ``draft_checked`` events and never changes an email, a stage, an approval or a recipient. Its trouble
+       is reported under ``quality`` and never fails the cycle.
+    6. Persist what happened and when to run next (UTC), release the lease.
 
 Times are naive UTC throughout (db.utcnow), matching every other timestamp in
 the system.
@@ -24,6 +27,7 @@ from typing import Any, Optional
 
 from .. import db
 from ..config import Config
+from .. import draft_quality
 from ..conversation import engine, inbox
 from ..conversation.inbox import InboxError
 from ..conversation.settings import is_enabled
@@ -39,6 +43,8 @@ MAX_INTERVAL_MINUTES = 24 * 60
 
 # A cycle that dies without releasing its lease frees itself after this long.
 LEASE_MINUTES = 20
+# Quality upkeep looks at the most recent campaigns only, so one cycle stays short however many exist.
+MAX_QUALITY_CAMPAIGNS = 50
 # The scheduled Calendly sync only re-walks recent events; the manual button
 # and webhook still cover older history.
 CALENDLY_LOOKBACK_DAYS = 30
@@ -76,6 +82,7 @@ class CycleResult:
     inbox: Optional[dict[str, Any]] = None
     campaigns: list[dict[str, Any]] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    quality: Optional[dict[str, Any]] = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -86,6 +93,7 @@ class CycleResult:
             "inbox": self.inbox,
             "campaigns": self.campaigns,
             "errors": self.errors,
+            "quality": self.quality,
         }
 
 
@@ -168,6 +176,9 @@ def run_cycle(
             except Exception as exc:  # one campaign must not stop the others
                 logger.exception("automation tick failed for %s", campaign_id)
                 result.errors.append(f"{campaign_id}: {type(exc).__name__}: {exc}")
+
+        # --- quality upkeep (never fails the cycle) -----------------------------
+        _refresh_quality(conn, cfg, result, owner)
     except Exception as exc:
         logger.exception("automation cycle crashed")
         result.errors.append(f"{type(exc).__name__}: {exc}")
@@ -175,6 +186,36 @@ def run_cycle(
     finally:
         _persist(conn, owner, result, now, interval, state, inbox_ok, calendly_ok, fresh_state)
     return result
+
+
+def _refresh_quality(conn: SupabaseConn, cfg: Config, result: CycleResult, owner: str) -> None:
+    """Give every unsent email a recorded quality result made under TODAY's rules: a draft with none is checked and a
+    result made under an older checker or positioning guide is checked again. Pure bookkeeping: deterministic, no model
+    call (nothing is rewritten), one appended ``draft_checked`` event per draft that needed it, nothing for a draft whose
+    result is already current. A failure for one campaign is counted and the next one still runs; none of it is added to
+    ``result.errors``, so a quality problem never marks Calendly or the inbox as failed or changes the retry time."""
+    summary: dict[str, Any] = {"campaigns": 0, "checked": 0, "refreshed": 0, "errors": 0}
+    try:
+        campaigns = db.list_campaigns(conn)[:MAX_QUALITY_CAMPAIGNS]
+    except Exception as exc:
+        logger.exception("quality upkeep could not list campaigns")
+        result.quality = {**summary, "errors": 1, "error": f"{type(exc).__name__}: {exc}"}
+        return
+    for campaign in campaigns:
+        try:
+            summary["checked"] += int(draft_quality.check_unchecked(conn, cfg, campaign.campaign_id).get("checked", 0))
+            summary["refreshed"] += int(draft_quality.refresh_stale(conn, cfg, campaign.campaign_id, apply=True)
+                                        .get("events_written", 0))
+            summary["campaigns"] += 1
+        except Exception as exc:  # one campaign must not stop the others
+            logger.exception("quality upkeep failed for %s", campaign.campaign_id)
+            summary["errors"] += 1
+            summary.setdefault("error", f"{campaign.campaign_id}: {type(exc).__name__}: {exc}")
+        try:
+            db.renew_automation_lease(conn, JOB, owner, until=utcnow() + timedelta(minutes=LEASE_MINUTES))
+        except Exception:  # pragma: no cover - the lease is also renewed by the next step of the cycle
+            pass
+    result.quality = summary
 
 
 def _sync_calendly(

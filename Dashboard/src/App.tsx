@@ -66,6 +66,8 @@ function App() {
 
   const [activeJob, setActiveJob] = useState<ResearchJobSnapshot | null>(null);
   const [cancellingJobId, setCancellingJobId] = useState<string | null>(null);
+  // View-only: minimizing the progress card never touches the job monitor below.
+  const [runOverlayMinimized, setRunOverlayMinimized] = useState(false);
   const jobMonitorRef = useRef<JobMonitor | null>(null);
   const [scopeRun, setScopeRun] = useState<string | "all">("all");
   const runId = scopeRun === "all" ? "all" : scopeRun;
@@ -169,6 +171,10 @@ function App() {
       setSaved(previous);
     }
   }
+
+  // A new job starts with the full card again.
+  const activeJobId = activeJob?.job_id ?? null;
+  useEffect(() => { setRunOverlayMinimized(false); }, [activeJobId]);
 
   const watchJob = useCallback((jobId: string) => {
     jobMonitorRef.current?.stop();
@@ -572,12 +578,21 @@ function App() {
         />
       )}
 
-      {activeJob && (activeJob.status === "running" || activeJob.status === "pending") && (
-        <RunOverlay job={activeJob} onResume={() => {
-          researchApi.resumeJob(activeJob.job_id).then((snapshot) => watchJob(snapshot.job_id)).catch((error) => {
-            pushToast({ tone: "error", title: "Could not resume research", message: error instanceof Error ? error.message : String(error) });
-          });
-        }} />
+      {activeJob && (
+        activeJob.status === "running" || activeJob.status === "pending"
+        // Minimized, the bar stays to show how the job ended (the full card has always just closed).
+        || (runOverlayMinimized && ["done", "error", "cancelled", "quota_blocked"].includes(activeJob.status))
+      ) && (
+        <RunOverlay
+          job={activeJob}
+          minimized={runOverlayMinimized}
+          onToggleMinimized={() => setRunOverlayMinimized((m) => !m)}
+          onResume={() => {
+            researchApi.resumeJob(activeJob.job_id).then((snapshot) => watchJob(snapshot.job_id)).catch((error) => {
+              pushToast({ tone: "error", title: "Could not resume research", message: error instanceof Error ? error.message : String(error) });
+            });
+          }}
+        />
       )}
 
       <ToastStack toasts={toasts} onDismiss={dismissToast} />

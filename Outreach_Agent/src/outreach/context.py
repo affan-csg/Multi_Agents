@@ -12,8 +12,9 @@ check can verify:
   non-estimated method; plus what the company's current postings state (how many roles, technologies).
   A company whose research Research does not stand behind (``needs_evidence_review``) contributes only
   its description, industry and open roles, never the profile fields.
-* **Roles ``R1..R3``**: up to three current openings, best first (the opening's own page, a practice area,
-  a description), near-duplicate titles merged, each with location, employment type, how long it has been
+* **Roles ``R1..R3``**: up to three current openings, best first (the opening's own page, then technical openings in
+  the confirmed US / LATAM pools before marketing, sales or content ones, then a practice area, a description),
+  near-duplicate titles merged, each with location, employment type, how long it has been
   open and a short cleaned excerpt of its job description (equal-opportunity text, benefits and "about us"
   boilerplate removed).
 * **Analyst notes**: Research's ``pain_summary`` / ``recommended_angle``. They are interpretation, not fact:
@@ -235,8 +236,33 @@ def _usable_posting(posting: Any) -> bool:
     return str(posting.get("source") or "").lower() != "web_search"
 
 
-def _rank(posting: dict[str, Any], index: int) -> tuple[int, int, int, int]:
+# Which openings fit what CSG has confirmed it does (see ``config/csg_positioning.yaml``): technology hiring, from the US
+# onshore and LATAM nearshore pools. Judged from the opening's OWN title and the delivery fit Research already stamped on it
+# (derived from its location) -- nothing is inferred beyond those, and a role is never dropped, only ordered later.
+_TECHNICAL_TITLE = re.compile(
+    r"\b(?:engineers?|engineering|developers?|programmers?|architects?|devops|devsecops|sre|site reliability|"
+    r"scientists?|machine learning|mlops|cyber\s?security|security analysts?|sdet)\b", re.IGNORECASE)
+# A title that names a technical word but is a go-to-market or customer-facing job ("Developer Marketing Manager",
+# "Customer Solutions Engineer", "GTM Engineer, Revenue Operations") is not what a technology search is about.
+_NON_TECHNICAL_TITLE = re.compile(
+    r"\b(?:marketing|sales|account (?:executive|manager)|business development|sdr|content|brand|customer|recruit(?:er|ing)|"
+    r"talent|partnerships?|communications|public relations|gtm|go[- ]to[- ]market|revenue|pre-?sales)\b", re.IGNORECASE)
+_OUTSIDE_CONFIRMED_POOLS = frozenset({"pakistan", "other"})
+
+
+def _relevance(posting: dict[str, Any]) -> int:
+    """0: a technical opening in (or not known to be outside) the confirmed US / LATAM pools; 1: a technical opening that
+    Research placed outside them; 2: anything else. Only used to order roles that tie on the opening's own page."""
+    title = clean_text(posting.get("title"))
+    if not _TECHNICAL_TITLE.search(title) or _NON_TECHNICAL_TITLE.search(title):
+        return 2
+    fit = clean_text(posting.get("delivery_fit")).lower()
+    return 1 if fit in _OUTSIDE_CONFIRMED_POOLS else 0
+
+
+def _rank(posting: dict[str, Any], index: int) -> tuple[int, int, int, int, int]:
     return (0 if posting.get("url_kind") == "job" else 1,
+            _relevance(posting),
             0 if (posting.get("practice_area") or posting.get("practice_areas")) else 1,
             0 if clean_text(posting.get("description")) else 1,
             index)
@@ -339,6 +365,21 @@ def first_name(prospect: ImportedProspect) -> str:
     return token[:1].upper() + token[1:] if token.islower() else token
 
 
+def posting_pool(prospect: ImportedProspect) -> list[dict[str, Any]]:
+    """The openings the sheet may choose its roles from: everything Research handed over (``raw_prospect["postings"]``),
+    not just the first ten that import caches in ``open_reqs``. The import keeps the whole list on the record and caches
+    its first ten, so ranking only those would hide an engineering role that Research listed eleventh (OneTrust lists 106
+    openings, BeyondTrust 34). The full list is used only when it provably EXTENDS the cached one (same openings, same
+    order); anything else falls back to the cached list. Nothing is invented or re-labelled: these are Research's own
+    records, ranked and capped exactly as before."""
+    cached = [p for p in (prospect.open_reqs or []) if isinstance(p, dict)]
+    full = (prospect.raw_prospect or {}).get("postings")
+    if (isinstance(full, list) and len(full) > len(cached) and all(isinstance(p, dict) for p in full)
+            and [p for p in full[:len(cached)]] == cached):
+        return list(full)
+    return cached
+
+
 def build(prospect: ImportedProspect, *, max_roles: int = MAX_ROLES, now: Optional[datetime] = None) -> FactSheet:
     """The fact sheet for ``prospect``. Pure: the same prospect always gives the same sheet."""
     raw = prospect.raw_prospect or {}
@@ -374,7 +415,7 @@ def build(prospect: ImportedProspect, *, max_roles: int = MAX_ROLES, now: Option
         if size:
             add(f"Headcount: {size} employees", "company profile")
 
-    roles = build_roles(list(prospect.open_reqs or []), max_roles=max_roles, now=now)
+    roles = build_roles(posting_pool(prospect), max_roles=max_roles, now=now)
     sheet.roles = roles
     intel = (company_raw.get("research_outcomes") or {}).get("_job_intelligence") if isinstance(
         company_raw.get("research_outcomes"), dict) else None
@@ -398,6 +439,17 @@ def build(prospect: ImportedProspect, *, max_roles: int = MAX_ROLES, now: Option
     if fit:
         sheet.analyst_notes.append(f"What Research recorded about their fit: {fit}")
     return sheet
+
+
+def sheet_for(cfg: Any, prospect: ImportedProspect, *, now: Optional[datetime] = None) -> FactSheet:
+    """The fact sheet a draft for ``prospect`` is written from AND checked against: ``build`` with the configured number
+    of cited roles (``personalization.max_open_reqs_cited``). Drafting, revising and every quality check call this, so
+    they can never disagree about which roles and facts a draft may rest on."""
+    try:
+        cap = int((getattr(cfg, "personalization", None) or {}).get("max_open_reqs_cited", MAX_ROLES))
+    except (TypeError, ValueError):
+        cap = MAX_ROLES
+    return build(prospect, max_roles=cap, now=now)
 
 
 def fingerprint(sheet: FactSheet) -> str:

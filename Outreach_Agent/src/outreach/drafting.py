@@ -103,7 +103,8 @@ def _angle_line(angle: positioning.Angle) -> str:
     services = angle.services
     if services:
         return ("CSG angle: the relevant confirmed claims are " + ", ".join(c.id for c in angle.claims)
-                + ". Offer only these, in plain words.")
+                + ". Lead with these, in plain words. The other confirmed claims listed above may be named briefly where "
+                "they fit; nothing outside that list may be said about CSG.")
     return "CSG angle: use only the identity claim (" + ", ".join(angle.ids) + "); do not describe any service."
 
 
@@ -258,7 +259,7 @@ def draft(
     the reason in ``failure``."""
     signature = personalize._sender_signature(cfg)
     sibling_list = list(siblings)
-    sheet = context.build(prospect, max_roles=int(cfg.personalization.get("max_open_reqs_cited", context.MAX_ROLES)))
+    sheet = context.sheet_for(cfg, prospect)
     if not sheet.has_substance:
         return _template(prospect, signature, llm.LlmFailure(code="no_research_data", purpose="drafting"))
     guide = guide if guide is not None else positioning.load_or_empty()
@@ -287,12 +288,20 @@ def draft(
     subject, body, parsed = first
     chosen_styles = styles
     repaired = False
-    if report.needs_repair() and (cfg.personalization.get("quality") or {}).get("repair", True) is not False:
-        second_styles = choose_styles(sheet, position=len(sibling_list) + 1, avoid=styles) if report.repetition else styles
-        retry, retry_report, retry_failure = attempt(report.feedback(), second_styles)
-        # A failed repair attempt leaves the first draft exactly as it is.
-        if retry_failure is None and retry_report.score < report.score:
-            (subject, body, parsed), report, chosen_styles, repaired = retry, retry_report, second_styles, True
+    # Up to ``repair_attempts`` more tries while the draft still has something unresolved (an error, repeated wording,
+    # weak or generic writing). Every try is judged by the SAME checker and kept only if it scores strictly better, so
+    # nothing is ever accepted by loosening a rule; a failed attempt leaves the best draft so far exactly as it is.
+    quality_opts = cfg.personalization.get("quality") or {}
+    tries = 0 if quality_opts.get("repair", True) is False else max(0, min(3, int(draft_quality.settings(cfg)["repair_attempts"])))
+    for _ in range(tries):
+        if not report.needs_improvement():
+            break
+        next_styles = choose_styles(sheet, position=len(sibling_list) + 1, avoid=chosen_styles) if report.repetition else chosen_styles
+        retry, retry_report, retry_failure = attempt(report.improvement_feedback(), next_styles)
+        if retry_failure is not None:
+            break                                   # the model could not answer: keep what we have
+        if retry_report.score < report.score:
+            (subject, body, parsed), report, chosen_styles, repaired = retry, retry_report, next_styles, True
     return personalize.DraftedMessage(
         subject=subject, body=body, personalized_from=_source(prospect), quality=report,
         styles=chosen_styles, facts_used=parsed.facts_used, repaired=repaired)
@@ -356,7 +365,7 @@ def revise(
     would ADD an unsupported claim is never applied: the result then has ``applied=False``, the text unchanged and a
     ``note`` saying what could not be added."""
     signature = personalize._sender_signature(cfg)
-    sheet = context.build(prospect, max_roles=int(cfg.personalization.get("max_open_reqs_cited", context.MAX_ROLES)))
+    sheet = context.sheet_for(cfg, prospect)
     guide = guide if guide is not None else positioning.load_or_empty()
     sibling_list = list(siblings)
     before = draft_quality.evaluate(cfg, prospect, current_subject, current_body, sheet=sheet, guide=guide,

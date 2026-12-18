@@ -4425,6 +4425,125 @@ button.ghost:hover:not(:disabled) {
   text-overflow: ellipsis;
 }
 
+/* Minimized run overlay: a thin bar along the bottom edge. Purely visual --
+   the job monitor lives in App.tsx and is untouched by minimizing. */
+.run-overlay-card {
+  position: relative;
+}
+
+.run-overlay-min-btn {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--text-dim);
+  border-radius: var(--radius-sm, 6px);
+  cursor: pointer;
+}
+
+.run-overlay-min-btn:hover {
+  background: var(--surface-2, rgba(0, 0, 0, 0.05));
+  color: var(--text);
+}
+
+.run-overlay-flip {
+  transform: rotate(180deg);
+}
+
+.run-overlay-mini-wrap {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 200;
+  pointer-events: none;
+  display: flex;
+  justify-content: center;
+}
+
+.run-overlay-mini {
+  pointer-events: auto;
+  position: relative;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: min(560px, 100vw);
+  height: 30px;
+  padding: 0 6px 0 14px;
+  font-size: 12px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-bottom: 0;
+  border-radius: 10px 10px 0 0;
+  box-shadow: 0 -4px 14px rgba(26, 31, 54, 0.1);
+}
+
+.run-overlay-mini-fill {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  height: 3px;
+  background: linear-gradient(90deg, #5145e8, #8b5cf6);
+  transition: width 0.5s ease;
+}
+
+.run-overlay-mini--done .run-overlay-mini-fill { background: var(--tier-a); }
+.run-overlay-mini--error .run-overlay-mini-fill { background: var(--danger, #d64545); }
+.run-overlay-mini--warn .run-overlay-mini-fill { background: #d9a031; }
+
+.run-overlay-mini-label {
+  font-weight: 700;
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.run-overlay-mini-status {
+  font-weight: 600;
+  color: var(--accent, #5145e8);
+  white-space: nowrap;
+}
+
+.run-overlay-mini--done .run-overlay-mini-status { color: var(--tier-a); }
+.run-overlay-mini--error .run-overlay-mini-status { color: var(--danger, #d64545); }
+
+.run-overlay-mini-error {
+  flex: 1;
+  min-width: 0;
+  color: var(--text-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.run-overlay-mini-label + .run-overlay-mini-status { margin-right: auto; }
+.run-overlay-mini-error { margin-right: auto; }
+
+.run-overlay-mini-btn {
+  height: 22px;
+  padding: 0 8px;
+  display: inline-flex;
+  align-items: center;
+  font-size: 11.5px;
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--text-dim);
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.run-overlay-mini-btn:hover {
+  background: var(--surface-2, rgba(0, 0, 0, 0.05));
+  color: var(--text);
+}
+
 /* -------------------------------------------------------------------- */
 /* analytics                                                             */
 /* -------------------------------------------------------------------- */

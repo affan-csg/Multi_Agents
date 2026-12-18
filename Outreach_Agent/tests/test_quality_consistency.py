@@ -204,7 +204,7 @@ def test_a_missing_guide_is_reported_too(tmp_path):
 
 def test_the_packaged_guide_loads_cleanly_and_is_not_an_error():
     status = positioning.status()
-    assert status == {"ok": True, "error": None, "confirmed_claims": 1, "claims": status["claims"]}
+    assert status == {"ok": True, "error": None, "confirmed_claims": 6, "claims": status["claims"]}
     assert positioning.load_or_empty().error == ""
     assert positioning.Positioning.empty().error == ""                     # deliberately empty is not a failure
 

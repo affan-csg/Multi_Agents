@@ -17,7 +17,7 @@ from outreach.models import ImportedProspect
 CFG = load_config()
 SIG = "Affan Jan\nCareer Source Group LLC\nAlpharetta, Georgia\nhttps://careersourcegroup.com/"
 NOW = datetime(2026, 12, 18, tzinfo=timezone.utc)
-GUIDE = positioning.load()                                   # the packaged guide: only the identity claim is confirmed
+GUIDE = positioning.load()                                   # the packaged guide: identity + five confirmed capabilities
 
 POSTINGS = [
     {"title": "Senior Platform Engineer", "location": "Austin, TX", "employment_type": "Full-time", "url_kind": "job",
@@ -179,7 +179,8 @@ def test_a_template_draft_is_judged_on_format_only():
     ("There are no open roles right now.", "unsupported_hiring_claim", ""),
     ("We guarantee a shortlist.", "banned_claim", "guarantee"),
     ("We've helped dozens of logistics firms.", "banned_claim", "We've helped"),
-    ("We offer nearshore teams in LATAM.", "unconfirmed_service", "nearshore"),
+    ("We offer offshore teams in Pakistan.", "unconfirmed_service", "CSG delivers talent from Pakistan"),
+    ("We also run executive search for CTOs.", "unconfirmed_service", "CSG runs executive search"),
     ("Our research gave Northwind a Tier A score.", "internal_jargon", "Tier A"),
 ])
 def test_unsupported_claims_are_errors(sentence, code, detail):

@@ -92,6 +92,7 @@ def test_research_data_path_not_used_when_pain_summary_already_succeeds(monkeypa
     data prompt must never even be tried -- pain_summary/recommended_angle is
     the richer, preferred source."""
     cfg = load_config()
+    cfg.personalization["quality"] = {"repair_attempts": 0}      # this is about WHICH prompt tier runs, not retries
     prospect = ImportedProspect(
         research_domain="acme.com", name="Acme", contact_name="Jane",
         pain_summary="hiring urgently for ML roles",

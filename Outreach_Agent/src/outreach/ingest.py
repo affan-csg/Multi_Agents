@@ -22,10 +22,10 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
-from . import db, draft_review
+from . import context, db, draft_review
 from . import manual_contact
 from . import recipients
-from .config import Config
+from .config import Config, load_config
 from .db import SupabaseConn
 from .models import Campaign, ImportedProspect, OutreachItem
 from .personalize import _sender_signature, draft_message
@@ -130,18 +130,21 @@ def import_prospects_detailed(
 
     imported = []
     for detail in details:
-        imported.append(_refresh_prospect(conn, detail, run_id))
+        imported.append(_refresh_prospect(conn, detail, run_id, cfg))
     # A company Research reports with no usable address is imported like any other (an address that disappeared
     # from a cached one takes its unsent drafts out of ``pending``, see ``_follow_recipient``).
     for detail in without_contact:
         domain = (detail.get("company") or {}).get("domain")
         if domain and db.get_prospect(conn, domain) is not None:
-            _refresh_prospect(conn, detail, run_id)
+            _refresh_prospect(conn, detail, run_id, cfg)
     return imported, excluded, blocked
 
 
-def _refresh_prospect(conn: SupabaseConn, detail: dict[str, Any], run_id: str) -> ImportedProspect:
-    """Cache what Research says now about one company and bring its unsent items in line."""
+def _refresh_prospect(conn: SupabaseConn, detail: dict[str, Any], run_id: str,
+                      cfg: Optional[Config] = None) -> ImportedProspect:
+    """Cache what Research says now about one company and bring its unsent items in line: the recipient follows the
+    contacts (``_follow_recipient``) and the stored text is re-checked against what is now known
+    (``_revalidate_draft``). The text itself is never rewritten here."""
     domain = detail["company"]["domain"]
     previous = db.get_prospect(conn, domain)
     # Contacts a person typed in (``manual_contact``) are Outreach's own: Research knows nothing of them, so a
@@ -159,7 +162,50 @@ def _refresh_prospect(conn: SupabaseConn, detail: dict[str, Any], run_id: str) -
     db.upsert_prospect(conn, p)
     for item in unsent:
         _follow_recipient(conn, item, previous, p)
+        _revalidate_draft(conn, cfg, item, previous, p)
     return p
+
+
+def _revalidate_draft(conn: SupabaseConn, cfg: Optional[Config], before: OutreachItem,
+                      previous: Optional[ImportedProspect], now: ImportedProspect) -> None:
+    """After a re-import, make sure an unsent email is not kept on stale grounds.
+
+    When the facts a draft may rest on changed (the company's description, roles, locations or technologies: the fact
+    sheet's content) or the person it is written to changed, the stored text is checked again against the NEW research
+    and the result recorded (``source: "reimport"``). A ``pending`` card whose re-check finds a NEW unresolved problem
+    (an error, repeated wording, weak or generic writing it did not have before) goes back to ``needs_review`` with the
+    reason: what a person approved was written for facts that no longer hold. If the re-check cannot be run at all the
+    same happens, because outdated text is never kept silently. Deterministic: no model call, and the subject and body are
+    never touched; the card is still approved or changed only by a person. A card nothing relevant changed for is not
+    re-checked, so a refresh costs nothing when nothing moved."""
+    try:
+        item = db.get_item(conn, before.item_id)
+        if item is None or item.stage not in ("needs_review", "pending") or not ((item.subject or "").strip() and (item.body or "").strip()):
+            return
+        cfg = cfg if cfg is not None else load_config()
+        same_facts = previous is not None and context.fingerprint(context.sheet_for(cfg, previous)) \
+            == context.fingerprint(context.sheet_for(cfg, now))
+        same_person = recipients.same_address(before.to_email, item.to_email) and bool(before.to_email) == bool(item.to_email)
+        if same_facts and same_person:
+            return
+        recorded = draft_quality.quality_by_item(conn, [item.item_id]).get(item.item_id)
+        known = {i.get("code") for i in draft_quality.unresolved_in((recorded or {}).get("issues") or [])}
+        report = draft_quality.check_and_record(conn, cfg, item, now, item.subject, item.body, source="reimport")
+        new_problems = sorted({i.code for i in report.unresolved()} - known)
+        if item.stage == "pending" and new_problems:
+            db.set_stage(conn, item.item_id, "needs_review", actor="system", detail={
+                "reason": "the company's research or recipient changed and the approved draft no longer passes its check; "
+                          "read it, then approve it again",
+                "draft_quality": new_problems, "previous_recipient": before.to_email})
+    except Exception as exc:  # the text could not be re-checked: never keep it silently
+        try:
+            current = db.get_item(conn, before.item_id)
+            if current is not None and current.stage == "pending":
+                db.set_stage(conn, current.item_id, "needs_review", actor="system", detail={
+                    "reason": f"the company's research changed and the draft could not be re-checked ({type(exc).__name__}); "
+                              "read it, then approve it again", "previous_recipient": before.to_email})
+        except Exception:  # pragma: no cover - the refresh itself must still finish
+            pass
 
 
 def _follow_recipient(
@@ -490,15 +536,35 @@ def _create_items(
             # Why this item got the generic template (no key, quota, auth, outage, no research ...). Recorded
             # beside the item; it changes no stage and approves nothing -- the item waits in Manual Review.
             draft_review.record_draft_failure(conn, item.item_id, draft.failure, source="campaign_creation")
-        elif getattr(draft, "quality", None) is not None:
-            # The automatic quality check of this draft (information only: it changes no stage, approves nothing).
-            draft_quality.record(conn, item.item_id, draft.quality, source="campaign_creation",
+        # EVERY draft is checked and the result kept, whichever way it was written: the v2 pipeline brings its own
+        # report (it already used it to retry); the generic template (judged for format only) and the v1 pipeline do not,
+        # so they are checked here. Information for the card; it changes no stage and approves nothing.
+        report = getattr(draft, "quality", None)
+        if report is not None:
+            draft_quality.record(conn, item.item_id, report, source="campaign_creation",
                                  repaired=bool(getattr(draft, "repaired", False)),
                                  **_style_fields(getattr(draft, "styles", None)))
+        else:
+            try:
+                draft_quality.check_and_record(conn, cfg, item, p, draft.subject, draft.body, source="campaign_creation")
+            except Exception:  # pragma: no cover - a check must never block a campaign or lose a draft
+                pass
+        if draft.personalized_from != "template_only":
             siblings.append(draft_quality.Sibling(label=p.name or p.research_domain, subject=draft.subject,
                                                   body=draft.body, item_id=item.item_id))
         if on_progress is not None:
             on_progress(done, len(prospects), p.research_domain)
+
+    # The campaign as a whole: each new draft is judged against EVERY other draft (a draft written first never saw
+    # the ones after it), one that the campaign made unresolved is improved and re-checked, and results recorded under
+    # older rules are refreshed. Appends audit events and may rewrite only these new, never-edited, model-written
+    # drafts; it approves nothing and moves nothing. Never blocks creation.
+    try:
+        from . import quality_gate
+        quality_gate.settle_campaign(conn, cfg, campaign.campaign_id, item_ids=[i.item_id for i in created])
+        draft_quality.refresh_stale(conn, cfg, campaign.campaign_id, apply=True)
+    except Exception:  # pragma: no cover - quality bookkeeping must never block a campaign
+        pass
     return created
 
 

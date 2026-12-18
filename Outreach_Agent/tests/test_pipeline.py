@@ -9,6 +9,11 @@ from outreach.config import load_config
 from outreach.models import Campaign, ImportedProspect, OutreachItem
 
 
+# A card as creation stores it: the text a person reviewed. (A card with NO stored text is never sent: see
+# test_quality_gate_paths.py.)
+STORED_EMAIL = dict(subject="Hiring at Acme", body="Hi Jane,\n\nAcme is hiring.\n\nBest,\nAffan Jan")
+
+
 def _setup_campaign(conn, *, dry_run: bool = True):
     cfg = load_config()
     cfg.raw["sending"]["dry_run"] = dry_run
@@ -22,7 +27,7 @@ def test_send_campaign_marks_items_sent_in_dry_run(conn):
         research_domain="acme.com", name="Acme", contact_email="jane@acme.com", contact_name="Jane",
         raw_prospect={"contacts": [{"email": "jane@acme.com", "verification": "valid"}]},
     ))
-    db.create_item(conn, OutreachItem(item_id="i1", campaign_id="c1", research_domain="acme.com"))
+    db.create_item(conn, OutreachItem(item_id="i1", campaign_id="c1", research_domain="acme.com", **STORED_EMAIL))
 
     stats = pipeline.send_campaign(conn, cfg, "c1")
 
@@ -69,7 +74,7 @@ def test_send_campaign_never_sets_waiting_replied_or_booked(conn):
         research_domain="acme.com", contact_email="jane@acme.com",
         raw_prospect={"contacts": [{"email": "jane@acme.com", "verification": "valid"}]},
     ))
-    db.create_item(conn, OutreachItem(item_id="i1", campaign_id="c1", research_domain="acme.com"))
+    db.create_item(conn, OutreachItem(item_id="i1", campaign_id="c1", research_domain="acme.com", **STORED_EMAIL))
 
     pipeline.send_campaign(conn, cfg, "c1")
 

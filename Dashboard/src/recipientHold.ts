@@ -10,6 +10,7 @@ export type HoldReason =
   | "recipient_changed"
   | "weak_research"
   | "generic_draft"
+  | "draft_quality"
   | "awaiting_approval";
 
 export type RecipientStatus = "valid" | "unverified" | "missing";
@@ -23,6 +24,7 @@ export const HOLD_LABEL: Record<HoldReason, string> = {
   recipient_changed: "Recipient changed",
   weak_research: "Weak research",
   generic_draft: "Generic draft",
+  draft_quality: "Draft needs fixes",
   awaiting_approval: "Awaiting approval",
 };
 
@@ -42,6 +44,8 @@ export const HOLD_EXPLANATION: Record<HoldReason, string> = {
   weak_research: "The research behind this draft is thin or weakly sourced. Read it before approving.",
   generic_draft:
     "This is the generic fallback template: personalizing it failed. Re-draft it, edit it, or approve it as it is.",
+  draft_quality:
+    "The automatic check still finds a problem after the draft was improved and re-checked: an unsupported claim, wording that repeats another email in the campaign, or writing that is generic or says little about this company. Open the draft check for the exact reasons, then re-draft or edit it. You can still approve it if you judge it is fine.",
   awaiting_approval: "This draft is waiting for a person to approve it.",
 };
 

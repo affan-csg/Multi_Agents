@@ -92,8 +92,11 @@ def test_only_confirmed_csg_claims_are_shown_to_the_model(monkeypatch):
     draft()
     csg = m.prompts[0].split("# WHAT YOU MAY SAY ABOUT CSG")[1].split("# The plan")[0]
     assert "csg_identity: CSG (Career Source Group) is a US talent delivery firm" in csg
-    for unconfirmed in ("nearshore", "Latin America", "Pakistan", "contract-to-hire", "executive search", "embedded",
-                        "recruiting-as-a-service", "DevOps roles", "cybersecurity"):
+    for confirmed in ("csg_identity", "model_direct_hire", "model_contract", "model_contract_to_hire",
+                      "delivery_us_onshore", "delivery_latam_nearshore"):
+        assert f"{confirmed}:" in csg, confirmed
+    for unconfirmed in ("Pakistan", "offshore", "executive search", "embedded", "recruiting-as-a-service", "DevOps roles",
+                        "cybersecurity"):
         assert unconfirmed.lower() not in csg.lower(), unconfirmed
     assert "Nothing else about CSG may be stated" in csg
 
@@ -246,8 +249,17 @@ def test_an_unparseable_repair_keeps_the_first_draft(monkeypatch):
 def test_a_draft_that_still_has_problems_is_returned_with_them_attached(monkeypatch):
     m = Model(monkeypatch, BAD, BAD)
     d = draft()
-    assert len(m.prompts) == 2                                  # never a third call
+    assert len(m.prompts) == 3                                  # the first draft + ``repair_attempts`` (2) retries, never more
     assert d.quality.errors and d.personalized_from == "research_data" and d.failure is None
+
+
+def test_the_number_of_retries_is_configurable_and_bounded(monkeypatch):
+    for configured, expected in ((0, 1), (1, 2), (3, 4), (9, 4)):           # a runaway setting is capped at three retries
+        cfg = load_config()
+        cfg.personalization["quality"] = {"repair_attempts": configured}
+        m = Model(monkeypatch, BAD, BAD, BAD, BAD, BAD)
+        draft(cfg)
+        assert len(m.prompts) == expected, configured
 
 
 def test_a_clean_draft_costs_one_call(monkeypatch):
@@ -256,11 +268,28 @@ def test_a_clean_draft_costs_one_call(monkeypatch):
     assert len(m.prompts) == 1
 
 
-def test_warnings_alone_do_not_spend_a_second_call(monkeypatch):
-    warn = answer(body=MIDDLE + " I hope this finds you well.")
-    m = Model(monkeypatch, warn)
+def test_a_warning_that_is_only_a_matter_of_degree_does_not_spend_another_call(monkeypatch):
+    asks = answer(body=MIDDLE + " Would you be open to a call? Could we set up a chat? Let me know either way.")
+    m = Model(monkeypatch, asks)
     d = draft()
-    assert len(m.prompts) == 1 and d.quality.warnings and not d.quality.errors
+    assert len(m.prompts) == 1 and d.quality.warnings and not d.quality.errors and not d.quality.needs_improvement()
+
+
+def test_a_stock_opener_earns_a_retry_and_a_better_second_answer_is_kept(monkeypatch):
+    stock = answer(body="I'm reaching out about hiring. " + MIDDLE)
+    m = Model(monkeypatch, stock, answer())
+    d = draft()
+    assert len(m.prompts) == 2 and d.repaired is True and not d.quality.needs_improvement()
+    assert "reaching out" in m.prompts[1].lower() and "stock" in m.prompts[1].lower() or "template" in m.prompts[1].lower()
+
+
+def test_a_retry_that_is_not_better_is_never_kept(monkeypatch):
+    stock = answer(body="I'm reaching out about hiring. " + MIDDLE)
+    worse = answer(body=MIDDLE + " We guarantee a shortlist.")
+    m = Model(monkeypatch, stock, worse, worse)
+    d = draft()
+    assert d.body.startswith("Hi Dana,") and "guarantee" not in d.body and d.quality.has("generic_language")
+    assert len(m.prompts) == 3
 
 
 def test_the_repair_can_be_switched_off(monkeypatch):
@@ -411,7 +440,8 @@ def test_a_revision_uses_the_fact_sheet_the_confirmed_claims_and_the_known_issue
                                current_body=stale, instruction="make it warmer")
     prompt = m.prompts[0]
     assert "R1. Senior Platform Engineer" in prompt and "csg_identity: CSG (Career Source Group)" in prompt
-    assert "nearshore" not in prompt.lower() and "make it warmer" in prompt
+    assert "pakistan" not in prompt.lower() and "executive search" not in prompt.lower() and "make it warmer" in prompt
+    assert "delivery_latam_nearshore:" in prompt and "model_direct_hire:" in prompt   # the confirmed capabilities reach a revision
     assert "Stock phrases make the email read like a template" in prompt           # the existing draft's own issue
     assert "Make ONLY the change" in prompt or "smallest edit" in prompt
 

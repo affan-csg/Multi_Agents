@@ -8,12 +8,17 @@
 # reported as an error by the quality check if a draft mentions it anyway.
 #
 # Nothing here was invented. Every entry below is copied from wording that already
-# exists in this repository, and says where (`source`). Only the first entry is
-# confirmed: it is the one-line description the production email prompt and the
-# sender signature have always used. Everything else describes CSG's services,
-# engagement models and delivery pools as they appear in Research's qualification
-# prompt (an internal analyst brief, not approved outward wording) or in the old
-# outreach prompt (no source found), so each one waits for a person to confirm it.
+# exists in this repository, and says where (`source`). Six entries are confirmed:
+#   * the identity line: the one-line description the production email prompt and
+#     the sender signature have always used;
+#   * five capabilities the business owner confirmed on 2026-12-18: direct-hire,
+#     contract staffing, contract-to-hire, US onshore talent sourcing and LATAM
+#     nearshore talent sourcing.
+# Everything else describes CSG's services, engagement models and delivery pools as
+# they appear in Research's qualification prompt (an internal analyst brief, not
+# approved outward wording) or in the old outreach prompt (no source found), so each
+# one waits for a person to confirm it. That includes every practice area, the
+# Pakistan offshore pool and the three `legacy_` entries.
 #
 # To switch a claim on: set `status: confirmed` and keep `source` honest. For a
 # `proof_point` (a client, a result, a number) `source` must say where a person can
@@ -104,43 +109,45 @@ claims:
     use_when: {practice_areas: ["Cybersecurity/GRC"], keywords: ["security engineer", "cybersecurity", "grc", "compliance analyst"]}
     mentions: ["cybersecurity", "grc"]
 
-  # --- engagement models (Research prompts/qualify.md): not yet confirmed ---
+  # --- engagement models: contract, contract-to-hire and direct hire are confirmed ---
   - id: model_contract
     kind: engagement_model
-    status: needs_confirmation
-    text: "CSG places contract talent"
-    source: "Research_Agent/prompts/qualify.md (internal analyst brief)"
+    status: confirmed
+    text: "CSG provides contract staffing"
+    source: "Confirmed by the business owner, 2026-12-18; the model is listed in Research_Agent/prompts/qualify.md"
     use_when: {keywords: ["contract", "contractor", "temporary"]}
     mentions: ["contract staffing", "contract talent", "contract role"]
   - id: model_contract_to_hire
     kind: engagement_model
-    status: needs_confirmation
-    text: "CSG places contract-to-hire talent"
-    source: "Research_Agent/prompts/qualify.md (internal analyst brief)"
+    status: confirmed
+    text: "CSG provides contract-to-hire recruitment"
+    source: "Confirmed by the business owner, 2026-12-18; the model is listed in Research_Agent/prompts/qualify.md"
     use_when: {keywords: ["contract to hire", "contract-to-hire"]}
     mentions: ["contract-to-hire", "contract to hire"]
   - id: model_direct_hire
     kind: engagement_model
-    status: needs_confirmation
-    text: "CSG places direct-hire (permanent) talent"
-    source: "Research_Agent/prompts/qualify.md (internal analyst brief)"
+    status: confirmed
+    text: "CSG provides direct-hire (permanent) recruitment"
+    source: "Confirmed by the business owner, 2026-12-18; the model is listed in Research_Agent/prompts/qualify.md"
     use_when: {keywords: ["full-time", "full time", "permanent"]}
     mentions: ["direct hire", "direct-hire", "permanent placement"]
 
-  # --- delivery pools (Research prompts/qualify.md): not yet confirmed ------
+  # --- delivery pools: US onshore and LATAM nearshore are confirmed; Pakistan is not ---
+  # Research stamps each opening's `delivery_fit` as "US", "LATAM", "Pakistan" or "Other", so the two
+  # confirmed pools list "us" / "latam" (matched case-insensitively) beside the longer names.
   - id: delivery_us_onshore
     kind: delivery
-    status: needs_confirmation
-    text: "CSG delivers talent from the US"
-    source: "Research_Agent/prompts/qualify.md (internal analyst brief)"
-    use_when: {delivery_fit: ["us_onshore", "onshore"]}
+    status: confirmed
+    text: "CSG sources onshore talent in the US"
+    source: "Confirmed by the business owner, 2026-12-18; the pool is listed in Research_Agent/prompts/qualify.md"
+    use_when: {delivery_fit: ["us", "us_onshore", "onshore"]}
     mentions: ["onshore"]
   - id: delivery_latam_nearshore
     kind: delivery
-    status: needs_confirmation
-    text: "CSG delivers talent from Latin America (nearshore)"
-    source: "Research_Agent/prompts/qualify.md (internal analyst brief)"
-    use_when: {delivery_fit: ["latam_nearshore", "nearshore"]}
+    status: confirmed
+    text: "CSG sources nearshore talent in Latin America (LATAM)"
+    source: "Confirmed by the business owner, 2026-12-18; the pool is listed in Research_Agent/prompts/qualify.md"
+    use_when: {delivery_fit: ["latam", "latam_nearshore", "nearshore"]}
     mentions: ["nearshore", "latam", "latin america"]
   - id: delivery_pakistan_offshore
     kind: delivery
@@ -181,8 +188,10 @@ never_claim:
   - {id: guarantee, pattern: "\\bguarantee[sd]?\\b", reason: "CSG does not promise outcomes"}
   - {id: past_results, pattern: "\\bwe(?:'ve| have)\\s+(?:helped|placed|delivered|filled|built|worked with|supported)\\b|\\bwe\\s+(?:helped|placed|filled)\\b", reason: "no confirmed track record to cite"}
   # "placed" and a bare "placement(s)" (a count or a track record to boast of). A hyphenated compound such as
-  # "placement-free" or "pre-placement" says nothing about CSG's results and is left alone.
-  - {id: placement_counts, pattern: "\\bplaced\\b|(?<![\\w-])placements?\\b(?![-\\w])", reason: "no confirmed placement figures"}
+  # "placement-free" or "pre-placement" says nothing about CSG's results and is left alone. "permanent placement" and
+  # "direct placement" are the ordinary names of the direct-hire model (confirmed), so the SINGULAR after "permanent"
+  # or "direct" is allowed; every plural ("placements") and every other use stays banned.
+  - {id: placement_counts, pattern: "\\bplaced\\b|(?<![\\w-])(?:placements|(?<!permanent )(?<!direct )placement)(?![-\\w])", reason: "no confirmed placement figures"}
   - {id: client_names, pattern: "\\b(?:trusted by|our clients(?: include)?|clients (?:such as|like|include)|companies like yours (?:we|that we))\\b", reason: "no confirmed client references"}
   # Years CSG claims for ITSELF ("we have 15 years", "20+ years", "10 years of experience", "decades of ..."). A span of time
   # about something else -- "the role has been open for 2 years" -- is not a claim about CSG (the draft quality check

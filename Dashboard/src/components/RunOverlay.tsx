@@ -7,6 +7,7 @@ export interface GenericJobSnapshot {
   done: number;
   total: number;
   current_domain: string | null;
+  error?: string | null;
 }
 
 const KIND_LABEL: Record<string, string> = {
@@ -55,17 +56,84 @@ function currentlyRunningLabel(job: GenericJobSnapshot): string | null {
   return null;
 }
 
-export function RunOverlay({ job, onResume }: { job: GenericJobSnapshot; onResume?: () => void }) {
-  const pct = job.total > 0 ? Math.round((job.done / job.total) * 100) : job.status === "pending" ? 0 : 100;
+// Short status word for the minimized bar (the full card is only shown while
+// a job is pending/running; the bar can also outlive it to show how it ended).
+function statusText(job: GenericJobSnapshot, pct: number): string {
+  switch (job.status) {
+    case "done": return "Completed";
+    case "error": return "Failed";
+    case "cancelled": return "Cancelled";
+    case "quota_blocked": return "Paused by Gemini quota";
+    case "pending": return "Starting…";
+    default: return `${pct}%`;
+  }
+}
+
+export function RunOverlay({ job, onResume, minimized = false, onToggleMinimized }: {
+  job: GenericJobSnapshot;
+  onResume?: () => void;
+  // Minimize is opt-in: without onToggleMinimized the card has no button (Outreach's own overlays).
+  minimized?: boolean;
+  onToggleMinimized?: () => void;
+}) {
+  const finished = job.status === "done" || job.status === "error" || job.status === "cancelled" || job.status === "quota_blocked";
+  const pct = job.total > 0 ? Math.min(100, Math.round((job.done / job.total) * 100)) : job.status === "pending" ? 0 : 100;
   const circumference = 2 * Math.PI * 26;
   const offset = circumference * (1 - pct / 100);
 
   const stepIndex = job.status === "pending" ? 0 : pct >= 100 ? 3 : pct > 0 ? 1 + Math.floor((pct / 100) * 2) : 0;
   const runningLabel = currentlyRunningLabel(job);
 
+  if (minimized && onToggleMinimized) {
+    const label = KIND_LABEL[job.kind] || job.kind;
+    const tone = job.status === "error" ? "error" : job.status === "done" ? "done" : finished ? "warn" : "active";
+    const fill = finished && tone !== "done" ? pct : finished ? 100 : pct;
+    return (
+      <div className="run-overlay-mini-wrap">
+        <div
+          className={`run-overlay-mini run-overlay-mini--${tone}`}
+          role="status"
+          aria-live="polite"
+          title={job.status === "error" && job.error ? job.error : undefined}
+        >
+          <span className="run-overlay-mini-fill" style={{ width: `${fill}%` }} />
+          <span className="run-overlay-mini-label">{label}</span>
+          <span className="run-overlay-mini-status">
+            {statusText(job, pct)}
+            {job.status === "running" && job.total > 0 ? ` · ${job.done}/${job.total}` : ""}
+          </span>
+          {job.status === "error" && job.error && <span className="run-overlay-mini-error">{job.error}</span>}
+          {job.status === "quota_blocked" && onResume && (
+            <button type="button" className="run-overlay-mini-btn" onClick={onResume}>Resume</button>
+          )}
+          <button
+            type="button"
+            className="run-overlay-mini-btn"
+            onClick={onToggleMinimized}
+            aria-label={finished ? "Dismiss research status" : "Expand research progress"}
+            title={finished ? "Dismiss" : "Expand"}
+          >
+            {finished ? <Icon name="close" size={13} /> : <Icon name="chevronDown" size={14} className="run-overlay-flip" />}
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="run-overlay-wrap">
       <div className="run-overlay-card">
+        {onToggleMinimized && (
+          <button
+            type="button"
+            className="run-overlay-min-btn"
+            onClick={onToggleMinimized}
+            aria-label="Minimize research progress"
+            title="Minimize — research keeps running"
+          >
+            <Icon name="chevronDown" size={16} />
+          </button>
+        )}
         <div className="run-overlay-ring">
           <svg width="64" height="64" viewBox="0 0 64 64">
             <circle cx="32" cy="32" r="26" fill="none" stroke="var(--border)" strokeWidth="6" />
