@@ -6,8 +6,10 @@ the file lists what already exists in the repository, marked as waiting for a pe
 
 * ``load()`` reads and VALIDATES the file (unique ids, known statuses, a verifiable source on every
   confirmed proof point, compilable ``never_claim`` patterns). A broken guide raises ``PositioningError``;
-  callers fall back to ``Positioning.empty()``, which confirms nothing, so a broken file makes emails say
-  *less* about CSG, never more.
+  ``load_or_empty()`` then falls back to an empty guide that confirms nothing, so a broken file makes emails say
+  *less* about CSG, never more -- but never silently: the empty guide carries the reason in ``error``, the failure is
+  logged, every draft check reports ``positioning_unavailable`` and ``status()`` (``GET /positioning/status``, the
+  Dashboard's banner) says what is wrong with the file.
 * ``select_angle`` is deterministic: given a fact sheet it picks which confirmed service claims are
   relevant (practice area, role keywords, delivery fit). With no confirmed service it returns the identity
   claim alone.
@@ -19,6 +21,7 @@ Never calls a model and never touches the database or the network.
 
 from __future__ import annotations
 
+import logging
 import re
 import threading
 from dataclasses import dataclass, field
@@ -28,6 +31,8 @@ from typing import Any, Iterable, Optional
 import yaml
 
 from .config import asset_path
+
+logger = logging.getLogger(__name__)
 
 CONFIRMED = "confirmed"
 STATUSES = frozenset({"confirmed", "needs_confirmation", "disabled"})
@@ -81,6 +86,9 @@ class Positioning:
     claims: tuple[Claim, ...] = ()
     never: tuple[NeverClaim, ...] = ()
     style: dict[str, Any] = field(default_factory=dict)
+    # Why this guide is empty although a file was meant to be read ("" for a guide that loaded, and for one that was
+    # deliberately empty). Never part of equality: it only explains.
+    error: str = field(default="", compare=False)
 
     @classmethod
     def empty(cls) -> "Positioning":
@@ -252,12 +260,30 @@ def load(path: Optional[Path] = None) -> Positioning:
     return guide
 
 
+_LOGGED: set[str] = set()
+
+
 def load_or_empty(path: Optional[Path] = None) -> Positioning:
-    """``load`` that never raises: a broken or missing guide confirms nothing."""
+    """``load`` that never raises: a broken or missing guide confirms nothing, and says why (``Positioning.error``).
+
+    The reason is also logged once per distinct problem, so a malformed file is found in the logs and on the
+    Dashboard rather than showing up only as emails that say nothing about CSG."""
     try:
         return load(path)
-    except PositioningError:
-        return Positioning.empty()
+    except PositioningError as exc:
+        message = str(exc)
+        if message not in _LOGGED:
+            _LOGGED.add(message)
+            logger.error("CSG positioning guide is unusable, so NO CSG claim is confirmed and drafts say only that CSG "
+                         "is a recruiting firm: %s", message)
+        return Positioning(error=message)
+
+
+def status(path: Optional[Path] = None) -> dict[str, Any]:
+    """Whether the guide loads, for the Dashboard: ``{"ok", "error", "confirmed_claims", "claims"}``. Reads only."""
+    guide = load_or_empty(path)
+    return {"ok": not guide.error, "error": guide.error or None, "confirmed_claims": len(guide.confirmed()),
+            "claims": len(guide.claims)}
 
 
 def confirmed_ids(guide: Positioning, ids: Iterable[str]) -> list[str]:

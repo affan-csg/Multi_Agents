@@ -24,7 +24,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 from .automation.routes import router as automation_router
-from . import (db, draft_quality, draft_review, export_excel, ingest, llm, manual_contact, personalize, pipeline, prospect_delete,
+from . import (db, draft_quality, draft_review, export_excel, ingest, llm, manual_contact, personalize, pipeline, positioning, prospect_delete,
                recipient_change, recipients)
 from .calendly import db as calendly_db
 from .calendly.routes import router as calendly_router
@@ -218,6 +218,10 @@ class ImportRequest(BaseModel):
     # The Research run's Top-N selection. When given, exactly these companies
     # are imported and no other, so the cap is applied once, by Research.
     domains: Optional[list[str]] = None
+    # The campaign the imported companies belong to. Given, every eligible company the import brings in also gets a
+    # Manual Review card in THAT campaign (a person names it: nothing is ever assigned to a campaign by guess).
+    # Omitted, the import only fills the prospect cache, as it always did.
+    campaign_id: Optional[str] = None
 
 
 class CampaignCreateRequest(BaseModel):
@@ -228,6 +232,16 @@ class CampaignCreateRequest(BaseModel):
     tiers: Optional[list[str]] = None
     # The same selection: only these cached prospects are prepared.
     domains: Optional[list[str]] = None
+
+
+class AddProspectsRequest(BaseModel):
+    """Which cached prospects to put into the campaign named in the URL: exactly these ``domains``, or every cached
+    prospect imported from ``run_id``. One of the two is required, so nothing is added by default."""
+    domains: Optional[list[str]] = None
+    run_id: Optional[str] = None
+    tiers: Optional[list[str]] = None
+    # Also add companies another campaign has already contacted (they are otherwise held back and reported).
+    confirm_engaged: bool = False
 
 
 class SetStageRequest(BaseModel):
@@ -301,14 +315,36 @@ def _run_import_job(job: Job, req: ImportRequest) -> None:
             conn, cfg, req.run_id, tiers=req.tiers, min_score=req.min_score, limit=req.limit,
             domains=req.domains,
         )
-        job.status = "done"
         job.result = {
             "imported": len(imported),
             "domains": [p.research_domain for p in imported],
             "excluded_no_contact": excluded,
             # Tier-matching companies the run's recorded Top-N selection does not include.
             "blocked_outside_top_n": blocked,
+            "campaign_id": req.campaign_id,
         }
+        if req.campaign_id:
+            # The import itself is done and kept. Putting the companies into the named campaign is a second step
+            # that reports its own outcome (and can be repeated: a company that already has a card is left alone),
+            # so a failure here never loses or undoes the import.
+            job.campaign_id = req.campaign_id
+            job.total, job.done = len(imported), 0
+            job.publish()
+
+            def progress(done: int, total: int, domain: str) -> None:
+                job.done, job.total, job.current_domain = done, total, domain
+                job.publish()
+
+            try:
+                job.result["campaign"] = ingest.add_prospects_to_campaign(
+                    conn, cfg, req.campaign_id, domains=[p.research_domain for p in imported], tiers=req.tiers,
+                    on_progress=progress)
+            except ingest.AddProspectsError as exc:
+                job.result["campaign_error"] = str(exc)
+            except Exception as exc:
+                logger.exception("could not add the imported prospects to campaign %s", req.campaign_id)
+                job.result["campaign_error"] = f"{type(exc).__name__}: {exc}"
+        job.status = "done"
         job.publish()
     except ResearchClientError as exc:
         job.status = "error"
@@ -382,7 +418,17 @@ def delete_research_run(run_id: str) -> dict[str, Any]:
 
 @app.post("/import")
 def start_import(req: ImportRequest, idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key")) -> dict[str, Any]:
-    job = _new_job(kind="import", payload=req.model_dump(), idempotency_key=idempotency_key)
+    if req.campaign_id:
+        # Refuse an unknown (or the synthetic test) campaign before anything is imported or queued.
+        conn = db.connect()
+        try:
+            try:
+                ingest._campaign_for_adding(conn, req.campaign_id)
+            except ingest.AddProspectsError as exc:
+                raise HTTPException(exc.status, str(exc))
+        finally:
+            conn.close()
+    job = _new_job(kind="import", payload=req.model_dump(), campaign_id=req.campaign_id, idempotency_key=idempotency_key)
     if job.start_allowed:
         _MAIN_LOOP.run_in_executor(None, _run_import_job, job, req)
     return {"job_id": job.job_id}
@@ -480,6 +526,56 @@ def create_campaign(req: CampaignCreateRequest) -> dict[str, Any]:
                 {"domain": i.research_domain} for i in items if not i.to_email
             ],
         }
+    finally:
+        conn.close()
+
+
+def _plan_view(plan: ingest.AddPlan) -> dict[str, Any]:
+    """Every company in a plan with its status, for the "Add prospects" list. Reads only."""
+    rows: list[dict[str, Any]] = []
+    for p in plan.addable:
+        rows.append({"domain": p.research_domain, "name": p.name or p.research_domain, "tier": p.tier, "score": p.score,
+                     "contact_email": p.contact_email, "region": p.region, "status": "addable",
+                     "other_campaigns": plan.elsewhere.get(p.research_domain, []),
+                     "engaged_elsewhere": plan.engaged_elsewhere(p.research_domain)})
+    for status, group in (("already_in_campaign", plan.already_in_campaign), ("not_eligible", plan.not_eligible)):
+        rows += [{**r, "status": status} for r in group]
+    return {"campaign_id": plan.campaign.campaign_id, "campaign_name": plan.campaign.name or plan.campaign.campaign_id,
+            "prospects": rows}
+
+
+@app.get("/campaigns/{campaign_id}/addable-prospects")
+def addable_prospects(campaign_id: str, run_id: Optional[str] = None) -> dict[str, Any]:
+    """The cached prospects (of one run, or all of them) sorted by what adding them to THIS campaign would do:
+    ``addable`` (would become a Manual Review card; ``other_campaigns`` lists the company's cards elsewhere and
+    ``engaged_elsewhere`` says whether another campaign already contacted it), ``already_in_campaign`` or
+    ``not_eligible`` (with the reason). Reads only: nothing is written, drafted or sent."""
+    conn = db.connect()
+    try:
+        try:
+            plan = ingest.plan_add_to_campaign(conn, load_config(), campaign_id, run_id=run_id, all_cached=not run_id)
+        except ingest.AddProspectsError as exc:
+            raise HTTPException(exc.status, str(exc))
+        return _plan_view(plan)
+    finally:
+        conn.close()
+
+
+@app.post("/campaigns/{campaign_id}/prospects")
+def add_prospects(campaign_id: str, req: AddProspectsRequest) -> dict[str, Any]:
+    """Put cached prospects into this (existing) campaign as Manual Review cards. Each eligible company that has no
+    card here gets one; a company that already has one is left exactly as it is, and one not selected by Research or of
+    a tier that is not qualified is reported, not added. A company that also has cards in other campaigns is added
+    (each card has its own recipient and draft) with those cards listed, unless another campaign already contacted
+    it: that needs ``confirm_engaged``. Repeating the call adds nothing twice. Nothing is approved, moved to Pending or sent."""
+    conn = db.connect()
+    try:
+        try:
+            return ingest.add_prospects_to_campaign(
+                conn, load_config(), campaign_id, domains=req.domains, run_id=req.run_id, tiers=req.tiers,
+                confirm_engaged=req.confirm_engaged)
+        except ingest.AddProspectsError as exc:
+            raise HTTPException(exc.status, str(exc))
     finally:
         conn.close()
 
@@ -1174,6 +1270,19 @@ def _record_quality(conn: Any, cfg: Any, item_id: str, prospect: Any, draft: Any
         logger.exception("could not record the draft quality check for %s", item_id)
 
 
+def _recheck_quality(conn: Any, item: Any, prospect: Any, *, source: str) -> Optional[dict[str, Any]]:
+    """Run the automatic quality check on the draft now stored on ``item`` and return the recorded result (the same
+    shape the board reads), or the most recent earlier one when the check cannot run. Deterministic: no model, no
+    network; information only. Used wherever the text OR the person it is addressed to changed without a redraft."""
+    try:
+        if item is not None and prospect is not None and item.stage in ("needs_review", "pending") \
+                and (item.subject or "").strip() and (item.body or "").strip():
+            draft_quality.check_and_record(conn, load_config(), item, prospect, item.subject, item.body, source=source)
+    except Exception:  # pragma: no cover - bookkeeping must never fail the change that triggered it
+        logger.exception("could not record the draft quality check for %s", getattr(item, "item_id", "?"))
+    return draft_quality.quality_by_item(conn, [item.item_id]).get(item.item_id) if item is not None else None
+
+
 def _redraft_context(conn: Any, item: Any) -> tuple[Any, Any]:
     """(styles to avoid, previous draft) for a redraft: the opening/ask styles recorded for the draft being replaced
     and its text, so the new one reads differently. (None, None) when nothing was recorded or there is no real draft."""
@@ -1277,11 +1386,36 @@ def add_manual_contact(item_id: str, req: ManualContactRequest) -> dict[str, Any
             item = db.get_item(conn, item_id)
         events = db.list_events(conn, item_id) if item.personalized_from in draft_review.EDITED_SOURCES else []
         moves = db.pending_moves_by_item(conn, [item_id]).get(item_id) if item.stage == "pending" else None
+        if settled is None and (result.get("selected") or result.get("greeting_updated")):
+            # The contact became the recipient and the greeting followed it, with no new text: check the draft as it now
+            # stands. (Typed text is checked by ``_store_typed_draft``.)
+            _recheck_quality(conn, item, prospect, source="recipient_change")
         return {**result, **(settled.as_dict() if settled else {}), "stage": item.stage, "to_email": item.to_email,
                 "subject": item.subject, "body": item.body, "personalized_from": item.personalized_from,
+                "draft_quality": draft_quality.quality_by_item(conn, [item_id]).get(item_id),
                 **_recipient_view(item, prospect, moves, events)}
     finally:
         conn.close()
+
+
+@app.post("/campaigns/{campaign_id}/check-drafts")
+def check_campaign_drafts(campaign_id: str) -> dict[str, Any]:
+    """Run the automatic quality check on every unsent draft of the campaign that has none recorded (drafts made before
+    the check existed). No model call; nothing about an item changes; drafts already checked are left alone."""
+    conn = db.connect()
+    try:
+        if not db.get_campaign(conn, campaign_id):
+            raise HTTPException(404, f"{campaign_id} not found")
+        return draft_quality.check_unchecked(conn, load_config(), campaign_id)
+    finally:
+        conn.close()
+
+
+@app.get("/positioning/status")
+def positioning_status() -> dict[str, Any]:
+    """Whether the CSG positioning guide (``config/csg_positioning.yaml``) loads. When it does not, no claim about CSG is
+    confirmed and drafts say only that CSG is a recruiting firm; this is how that is made visible."""
+    return positioning.status()
 
 
 @app.post("/items/{item_id}/recheck")
@@ -1444,13 +1578,18 @@ def redraft_item(item_id: str) -> dict[str, Any]:
             pass  # learning write failure must never break the redraft response
         stage = _place_after_redraft(conn, item, prospect, draft.personalized_from, draft.subject, draft.body)
         _record_quality(conn, cfg, item_id, prospect, draft, source="redraft")
+        fresh = db.get_item(conn, item_id)
+        moves = db.pending_moves_by_item(conn, [item_id]).get(item_id) if fresh.stage == "pending" else None
         return {
             "subject": draft.subject, "body": draft.body, "personalized_from": draft.personalized_from,
             "to_email": recipients.address(prospect),
             "stage": stage,
             "draft_failure": _failure_detail(draft),
             "kept_existing_draft": False,
+            # What the card shows beside the new text -- the check of THIS text and why the item is (still) held --
+            # so the board is right the moment the redraft returns, without a reload.
             "draft_quality": draft_quality.quality_by_item(conn, [item_id]).get(item_id),
+            **_recipient_view(fresh, prospect, moves, db.list_events(conn, item_id)),
         }
     finally:
         conn.close()
@@ -1622,10 +1761,14 @@ def change_item_recipient(item_id: str, req: RecipientRequest) -> dict[str, Any]
             raise HTTPException(exc.status, str(exc))
         item = db.get_item(conn, item_id)
         prospect = db.get_prospect(conn, item.research_domain) if item else None
+        # The greeting (and so the text the check read) may have changed with the person: check the draft as it now
+        # stands, so the chip and the warnings never describe the email that was addressed to the previous recipient.
+        quality = _recheck_quality(conn, item, prospect, source="recipient_change") if item else None
         events = db.list_events(conn, item_id) if item else []
         return {**result, "to_email": item.to_email if item else None,
                 "subject": item.subject if item else None, "body": item.body if item else None,
                 "stage": item.stage if item else result.get("stage"),
+                "draft_quality": quality,
                 **(_recipient_view(item, prospect, None, events) if item else {})}
     finally:
         conn.close()

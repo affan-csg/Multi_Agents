@@ -6,14 +6,20 @@ Two-step, matching the ICP brief's "select the configured top prospects":
 2. `create_campaign_from_prospects()` -- pick the configured top-N *already
    cached* prospects and create pending outreach_items for them.
 
+3. `add_prospects_to_campaign()` -- put cached prospects into an EXISTING
+   campaign the caller names (Manual Review cards, nothing approved or sent).
+
 Kept separate so re-importing (refreshing stale research data) never
-implicitly creates a new campaign, and a campaign can be built from prospects
-imported in an earlier step without re-hitting the Research API.
+implicitly creates a new campaign or a campaign card -- an import only fills
+the prospect cache unless it is started with a campaign_id -- and a campaign
+can be built from prospects imported in an earlier step without re-hitting the
+Research API.
 """
 
 from __future__ import annotations
 
 import uuid
+from dataclasses import dataclass, field
 from typing import Any, Optional
 
 from . import db, draft_review
@@ -268,6 +274,172 @@ def create_campaign_from_prospects(
         )
         db.create_campaign(conn, campaign)
 
+    _create_items(conn, cfg, campaign, top)
+
+    return campaign, excluded
+
+
+# --- adding cached prospects to an EXISTING campaign --------------------------------------------------------
+#
+# An import only fills the local prospect cache (``import_prospects``); it has never made a campaign item. A
+# campaign card exists only because ``_create_items`` made one, and that happens at campaign creation or here.
+# ``add_prospects_to_campaign`` is the explicit step "put these cached companies into THAT campaign": the caller
+# names the campaign (nothing is ever assigned to a campaign by guess), every company is judged by the same
+# rules as campaign creation, and the answer says what happened to each one.
+
+NOT_ADVANCED = "not_advanced"
+TIER_NOT_QUALIFIED = "tier_not_qualified"
+_REASON_TEXT = {
+    NOT_ADVANCED: "Research did not select this company for outreach (it is not in a run's recorded Top-N "
+                  "selection). Import its run again to refresh it.",
+    TIER_NOT_QUALIFIED: "Its tier is not one of the qualified tiers ({tiers}).",
+}
+
+
+class AddProspectsError(ValueError):
+    """A request that cannot be carried out at all (unknown campaign, synthetic test campaign, nothing named)."""
+
+    def __init__(self, message: str, status: int = 400) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+@dataclass
+class AddPlan:
+    """What adding prospects to a campaign would do, worked out without writing anything."""
+    campaign: Campaign
+    addable: list[ImportedProspect] = field(default_factory=list)
+    already_in_campaign: list[dict[str, Any]] = field(default_factory=list)
+    not_eligible: list[dict[str, Any]] = field(default_factory=list)
+    not_imported: list[dict[str, Any]] = field(default_factory=list)
+    # domain -> the company's cards in OTHER campaigns (a company may be in several; see ``_elsewhere``)
+    elsewhere: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+
+    def engaged_elsewhere(self, domain: str) -> bool:
+        """True when another campaign has already contacted (or lost) this company: a new card would write to it again."""
+        return any(o["engaged"] for o in self.elsewhere.get(domain, []))
+
+
+# A company may sit in several campaigns (uniqueness is per campaign), each card with its own recipient and draft. A
+# card in another campaign is only a reason for care when that campaign already reached the company.
+ENGAGED_STAGES = frozenset({"sent", "waiting", "replied", "booked", "not_interested"})
+
+
+def _row(p: ImportedProspect, **extra: Any) -> dict[str, Any]:
+    return {"domain": p.research_domain, "name": p.name or p.research_domain, **extra}
+
+
+def _campaign_for_adding(conn: SupabaseConn, campaign_id: str) -> Campaign:
+    campaign = db.get_campaign(conn, campaign_id) if campaign_id else None
+    if campaign is None:
+        raise AddProspectsError(f"campaign {campaign_id!r} not found", 404)
+    if (campaign.selection or {}).get("test"):
+        raise AddProspectsError("the synthetic Test Campaign only holds its own fixtures; real prospects cannot be added to it")
+    return campaign
+
+
+def plan_add_to_campaign(
+    conn: SupabaseConn, cfg: Config, campaign_id: str, *, domains: Optional[list[str]] = None,
+    run_id: Optional[str] = None, all_cached: bool = False, tiers: Optional[list[str]] = None,
+) -> AddPlan:
+    """Sort cached prospects into: ``addable`` (would get a new Manual Review item), ``already_in_campaign``
+    (this campaign already has a card for the company, in any stage -- never touched), ``not_eligible``
+    (not selected by Research, or not a qualified tier) and ``not_imported`` (named but not in the cache).
+    A company that also has cards in OTHER campaigns is still addable: they are listed in ``plan.elsewhere`` (and
+    ``plan.engaged_elsewhere`` says whether one of them already reached the company).
+
+    Scope: the named ``domains``, else every cached prospect of ``run_id``, else (``all_cached``) the whole
+    cache -- one of them is required, so nothing is added by default. Reads only."""
+    campaign = _campaign_for_adding(conn, campaign_id)
+    tiers = [t.upper() for t in (tiers or cfg.qualified_tiers)]
+    plan = AddPlan(campaign=campaign)
+    if domains is not None:
+        wanted = list(dict.fromkeys(d.strip().lower() for d in domains if d and d.strip()))
+        cached = db.prospects_by_domain(conn, wanted)
+        prospects = [cached[d] for d in wanted if d in cached]
+        plan.not_imported = [{"domain": d, "name": d} for d in wanted if d not in cached]
+    elif run_id:
+        prospects = db.list_prospects(conn, run_id=run_id)
+    elif all_cached:
+        prospects = db.list_prospects(conn)
+    else:
+        raise AddProspectsError("name the companies to add (domains) or the research run to take them from (run_id)")
+
+    existing: dict[str, list[OutreachItem]] = {}
+    for item in db.items_for_domains(conn, [p.research_domain for p in prospects]):
+        existing.setdefault(item.research_domain, []).append(item)
+    other_names = {c.campaign_id: (c.name or c.campaign_id) for c in db.list_campaigns(conn)} if existing else {}
+
+    for p in prospects:
+        items = existing.get(p.research_domain, [])
+        here = next((i for i in items if i.campaign_id == campaign.campaign_id), None)
+        others = [{"campaign_id": i.campaign_id, "campaign_name": other_names.get(i.campaign_id, i.campaign_id),
+                   "stage": i.stage, "engaged": i.stage in ENGAGED_STAGES}
+                  for i in items if i.campaign_id != campaign.campaign_id]
+        if here is not None:
+            plan.already_in_campaign.append(_row(p, stage=here.stage, item_id=here.item_id, other_campaigns=others))
+        elif (p.tier or "").upper() not in tiers:
+            plan.not_eligible.append(_row(p, reason=TIER_NOT_QUALIFIED, message=_REASON_TEXT[TIER_NOT_QUALIFIED].format(
+                tiers=", ".join(tiers))))
+        elif not p.advanced:
+            plan.not_eligible.append(_row(p, reason=NOT_ADVANCED, message=_REASON_TEXT[NOT_ADVANCED]))
+        else:
+            plan.addable.append(p)
+            if others:
+                plan.elsewhere[p.research_domain] = others
+    plan.addable.sort(key=lambda p: p.score or 0, reverse=True)
+    return plan
+
+
+def add_prospects_to_campaign(
+    conn: SupabaseConn, cfg: Config, campaign_id: str, *, domains: Optional[list[str]] = None,
+    run_id: Optional[str] = None, tiers: Optional[list[str]] = None, confirm_engaged: bool = False,
+    on_progress: Optional[Callable[[int, int, str], None]] = None,
+) -> dict[str, Any]:
+    """Create a Manual Review card in ``campaign_id`` for each ELIGIBLE cached prospect that has none, and report
+    every company's outcome (``added`` / ``already_in_campaign`` / ``engaged_elsewhere`` / ``not_eligible`` /
+    ``not_imported``).
+
+    A company may be in several campaigns, each card with its own recipient and draft, so a card in another campaign
+    does not stop the add; every added row lists those other cards (``other_campaigns``). The exception is a company
+    another campaign has ALREADY contacted (sent, answered, booked, declined, waiting): a new card would write to it
+    again, so unless the caller confirms (``confirm_engaged``, which the Dashboard sends only for companies a person
+    ticked) it is held back and reported under ``engaged_elsewhere``.
+
+    Safe to repeat: a company that already has a card in this campaign is left exactly as it is (stage, draft,
+    recipient, history), so a second call adds nothing. It never touches an existing item, never overwrites a
+    campaign's own recipient, never approves, never moves anything to ``pending`` and never sends. Like campaign
+    creation it needs Research's recorded Top-N selection (``p.advanced``) and a qualified tier: nothing else
+    becomes a card."""
+    plan = plan_add_to_campaign(conn, cfg, campaign_id, domains=domains, run_id=run_id, tiers=tiers)
+    held = [] if confirm_engaged else [p for p in plan.addable if plan.engaged_elsewhere(p.research_domain)]
+    to_add = [p for p in plan.addable if p not in held]
+    created = _create_items(conn, cfg, plan.campaign, to_add, on_progress=on_progress) if to_add else []
+    by_domain = {p.research_domain: p for p in to_add}
+    return {
+        "campaign_id": plan.campaign.campaign_id,
+        "campaign_name": plan.campaign.name or plan.campaign.campaign_id,
+        "added": [_row(by_domain[i.research_domain], item_id=i.item_id, stage=i.stage, to_email=i.to_email,
+                       other_campaigns=plan.elsewhere.get(i.research_domain, []))
+                  for i in created],
+        "engaged_elsewhere": [_row(p, other_campaigns=plan.elsewhere[p.research_domain]) for p in held],
+        "awaiting_contact": [i.research_domain for i in created if not i.to_email],
+        "already_in_campaign": plan.already_in_campaign,
+        "not_eligible": plan.not_eligible,
+        "not_imported": plan.not_imported,
+    }
+
+
+def _create_items(
+    conn: SupabaseConn, cfg: Config, campaign: Campaign, prospects: list[ImportedProspect], *,
+    on_progress: Optional[Callable[[int, int, str], None]] = None,
+) -> list[OutreachItem]:
+    """Draft and store one ``needs_review`` item per prospect in ``campaign``; returns the items created.
+
+    The one place a campaign item is made from a cached prospect (campaign creation and "add prospects to an
+    existing campaign" both come through here). It never approves, never moves an item to ``pending`` and never
+    sends: every item waits in Manual Review for a person. Callers decide WHO is eligible and make sure no item
+    exists for the company in this campaign; this only creates."""
     # Fetch guidance from the Feedback Learning Agent and the Campaign-Level
     # Optimization layer before drafting -- both optional, both wrapped in
     # try/except so a failure in either can never block campaign creation.
@@ -293,19 +465,19 @@ def create_campaign_from_prospects(
     except Exception:  # pragma: no cover - repetition control must never block campaign creation
         siblings = []
 
-    for p in top:
+    created: list[OutreachItem] = []
+    for done, p in enumerate(prospects, start=1):
         draft = draft_message(cfg, p, learning_context=combined_context, siblings=siblings)
         # Every new item waits in Manual Review for a person's approval, whatever it looks like. What else may
         # hold it is shown on the card (``api._recipient_view``): no contact yet ("Contact needed"), an address
         # Hunter has not confirmed, nothing to personalize from (a 'template_only' draft means every tier of
         # draft_message failed, see personalize.py), research Research does not stand behind, or a recipient
         # whose role is unrelated to hiring; with none of those it reads "Awaiting approval".
-        stage = "needs_review"
         item = OutreachItem(
             item_id=str(uuid.uuid4()),
             campaign_id=campaign.campaign_id,
             research_domain=p.research_domain,
-            stage=stage,
+            stage="needs_review",
             channel=campaign.channel,
             subject=draft.subject,
             body=draft.body,
@@ -313,6 +485,7 @@ def create_campaign_from_prospects(
             to_email=recipients.address(p),
         )
         db.create_item(conn, item)
+        created.append(item)
         if getattr(draft, "failure", None):
             # Why this item got the generic template (no key, quota, auth, outage, no research ...). Recorded
             # beside the item; it changes no stage and approves nothing -- the item waits in Manual Review.
@@ -324,8 +497,9 @@ def create_campaign_from_prospects(
                                  **_style_fields(getattr(draft, "styles", None)))
             siblings.append(draft_quality.Sibling(label=p.name or p.research_domain, subject=draft.subject,
                                                   body=draft.body, item_id=item.item_id))
-
-    return campaign, excluded
+        if on_progress is not None:
+            on_progress(done, len(prospects), p.research_domain)
+    return created
 
 
 def _style_fields(styles: Any) -> dict[str, str]:

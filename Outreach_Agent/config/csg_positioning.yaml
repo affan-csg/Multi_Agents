@@ -180,9 +180,14 @@ claims:
 never_claim:
   - {id: guarantee, pattern: "\\bguarantee[sd]?\\b", reason: "CSG does not promise outcomes"}
   - {id: past_results, pattern: "\\bwe(?:'ve| have)\\s+(?:helped|placed|delivered|filled|built|worked with|supported)\\b|\\bwe\\s+(?:helped|placed|filled)\\b", reason: "no confirmed track record to cite"}
-  - {id: placement_counts, pattern: "\\b(?:placed|placements?)\\b", reason: "no confirmed placement figures"}
+  # "placed" and a bare "placement(s)" (a count or a track record to boast of). A hyphenated compound such as
+  # "placement-free" or "pre-placement" says nothing about CSG's results and is left alone.
+  - {id: placement_counts, pattern: "\\bplaced\\b|(?<![\\w-])placements?\\b(?![-\\w])", reason: "no confirmed placement figures"}
   - {id: client_names, pattern: "\\b(?:trusted by|our clients(?: include)?|clients (?:such as|like|include)|companies like yours (?:we|that we))\\b", reason: "no confirmed client references"}
-  - {id: years_in_business, pattern: "\\b(?:over |more than |nearly )?\\d+\\+?\\s+years\\b|\\bdecades? of\\b", reason: "no confirmed years in business or experience"}
+  # Years CSG claims for ITSELF ("we have 15 years", "20+ years", "10 years of experience", "decades of ..."). A span of time
+  # about something else -- "the role has been open for 2 years" -- is not a claim about CSG (the draft quality check
+  # still requires such a span to match the company's recorded posting age).
+  - {id: years_in_business, pattern: "\\b(?:we|csg|our\\s+(?:team|firm|company|agency))(?:['’]ve|['’]re|\\s+have|\\s+has|\\s+had|\\s+are)?\\s+(?:been\\s+)?(?:[a-z-]+\\s+){0,3}?\\d+\\+?\\s+years\\b|\\b\\d+\\+?\\s+years\\b,?\\s+(?:we['’]ve|we\\s+have|csg\\b|in\\s+(?:the\\s+)?(?:industry|business|staffing|recruiting|recruitment|talent|market)|of\\s+(?:experience|expertise|history|recruiting|staffing))|\\bwith\\s+(?:over\\s+|more than\\s+|nearly\\s+|almost\\s+)?\\d+\\+?\\s+years\\b|\\b\\d+\\+\\s+years\\b|\\bdecades? of\\b", reason: "no confirmed years in business or experience"}
   - {id: speed_claim, pattern: "\\b(?:fastest|time[- ]to[- ](?:hire|fill)|in (?:just |only )?(?:\\d+|a few|two|three|five|ten) (?:days|weeks|hours)|within (?:\\d+|a few) (?:days|weeks|hours))\\b", reason: "no confirmed speed or time-to-fill figures"}
   - {id: vetting_claim, pattern: "\\b(?:pre-?vetted|rigorously vetted|thoroughly vetted|hand-?picked)\\b", reason: "no confirmed screening process to describe"}
   - {id: cost_claim, pattern: "\\b(?:save|saves|saving|reduce|reduces|cut)\\s+(?:you\\s+)?(?:up to\\s+)?(?:\\$?\\d|costs?\\b)", reason: "no confirmed cost savings"}

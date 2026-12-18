@@ -323,6 +323,14 @@ def domains_with_existing_items(conn: SupabaseConn, domains: list[str]) -> set[s
     return {r["research_domain"] for r in rows if r.get("stage") != "failed"}
 
 
+def items_for_domains(conn: SupabaseConn, domains: list[str]) -> list[OutreachItem]:
+    """Every campaign item (any campaign, any stage) of these companies. Read only."""
+    if not domains:
+        return []
+    rows = conn.select("outreach_items", research_domain=f"in.({','.join(domains)})")
+    return [OutreachItem(**r) for r in rows]
+
+
 def get_item(conn: SupabaseConn, item_id: str) -> Optional[OutreachItem]:
     rows = conn.select("outreach_items", item_id=f"eq.{item_id}", limit=1)
     return OutreachItem(**rows[0]) if rows else None

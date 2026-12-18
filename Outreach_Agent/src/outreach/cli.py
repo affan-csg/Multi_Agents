@@ -103,6 +103,55 @@ def campaign_create(
         conn.close()
 
 
+@campaign_app.command("add-prospects")
+def campaign_add_prospects(
+    campaign_id: str = typer.Argument(..., help="The existing campaign the companies should belong to"),
+    domain: list[str] = typer.Option(None, "--domain", "-d", help="A cached company (repeat for several)"),
+    run_id: Optional[str] = typer.Option(None, "--run-id", help="Every cached prospect imported from this run"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Only show what would be added; write and draft nothing"),
+    confirm_engaged: bool = typer.Option(False, "--confirm-engaged", help="Also add companies another campaign already contacted"),
+    config: Optional[Path] = typer.Option(None, "--config", "-c"),
+) -> None:
+    """Put cached prospects into an existing campaign as Manual Review cards (nothing is approved or sent).
+
+    A company that already has a card in the campaign is left exactly as it is, so this is safe to repeat."""
+    cfg = _cfg(config)
+    conn = db.connect()
+    try:
+        try:
+            if dry_run:
+                plan = ingest.plan_add_to_campaign(conn, cfg, campaign_id, domains=list(domain) if domain else None,
+                                                   run_id=run_id)
+                held = [] if confirm_engaged else [p for p in plan.addable if plan.engaged_elsewhere(p.research_domain)]
+                report = {"added": [{"domain": p.research_domain, "name": p.name or p.research_domain,
+                                     "other_campaigns": plan.elsewhere.get(p.research_domain, [])}
+                                    for p in plan.addable if p not in held],
+                          "engaged_elsewhere": [{"domain": p.research_domain, "name": p.name or p.research_domain,
+                                                 "other_campaigns": plan.elsewhere[p.research_domain]} for p in held],
+                          "already_in_campaign": plan.already_in_campaign,
+                          "not_eligible": plan.not_eligible, "not_imported": plan.not_imported}
+            else:
+                report = ingest.add_prospects_to_campaign(conn, cfg, campaign_id, domains=list(domain) if domain else None,
+                                                          run_id=run_id, confirm_engaged=confirm_engaged)
+        except ingest.AddProspectsError as exc:
+            console.print(f"[red]{exc}[/red]")
+            raise typer.Exit(1)
+        verb = "would add" if dry_run else "added"
+        console.print(f"[green]{verb}[/green] {len(report['added'])} to campaign {campaign_id}")
+        for r in report["added"]:
+            also = ", ".join(f"{o['campaign_name']} ({o['stage']})" for o in r.get("other_campaigns") or [])
+            console.print(f"  {r['domain']:<32} {r['name']}" + (f"   also in: {also}" if also else ""))
+        for key, label in (("already_in_campaign", "already has a card here"),
+                           ("engaged_elsewhere", "held back: another campaign already contacted it (--confirm-engaged)"),
+                           ("not_eligible", "not eligible"), ("not_imported", "not in the prospect cache")):
+            for r in report[key]:
+                note = r.get("message") or r.get("stage") or ", ".join(
+                    f"{o['campaign_name']} ({o['stage']})" for o in r.get("other_campaigns") or []) or ""
+                console.print(f"[yellow]{label}[/yellow] {r['domain']:<32} {note}")
+    finally:
+        conn.close()
+
+
 @campaign_app.command("send")
 def campaign_send(
     campaign_id: str = typer.Argument(...),

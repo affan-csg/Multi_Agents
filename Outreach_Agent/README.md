@@ -100,6 +100,25 @@ checks it again before every email). Companies Research already holds that earli
 address are recovered the same way as any later contact: import the run again (Research is only read, nothing is
 researched again) and use **Add prospects** on the campaign (`tests/test_manual_contact.py`).
 
+**Importing prospects into a campaign.** An import (`POST /import`, Prospects page) only fills the local prospect
+cache: a campaign card exists only because something created an `outreach_items` row. To put cached companies into a
+campaign you name, use any of: the Prospects page's **Add to campaign** choice (an import started with `campaign_id`
+adds each eligible imported company in the same job; the page never picks a campaign for you and an import waits until
+you choose a campaign or "Import only"), the campaign's **Add prospects** button (`GET /campaigns/{id}/addable-prospects`
+lists every cached company with what adding it would do; `POST /campaigns/{id}/prospects` with `domains` or `run_id`
+adds them), or `outreach campaign add-prospects CAMPAIGN_ID --domain x.com [--dry-run]`. Eligibility is the one rule of
+campaign creation (Research's recorded Top-N selection, `p.advanced`, and a qualified tier). Every added company is a
+Manual Review card; nothing is approved, moved to Pending or sent. A company that already has a card in that campaign
+(any stage) is left exactly as it is. Uniqueness is per campaign (`UNIQUE (campaign_id, research_domain)`), so a company
+may be in several campaigns, each card with its own recipient and draft: a card elsewhere is listed on the added row
+(`other_campaigns`) and changes nothing, except that a company another campaign has already contacted (sent, waiting,
+replied, booked, declined) is held back (`engaged_elsewhere`) unless confirmed (`confirm_engaged`; the Dashboard sends it
+only for companies a person ticked, and never pre-ticks them). The answer lists `added`, `already_in_campaign`,
+`engaged_elsewhere`, `not_eligible` (with the reason) and `not_imported`, so repeating the call adds nothing
+(`tests/test_add_prospects_to_campaign.py`). Note that campaign creation from a run (`create_campaign_from_prospects`)
+still skips any company that has a live card in any campaign; only the explicit add-prospects step crosses campaigns. The campaign's own `research_run_id` is not changed or
+required to match.
+
 **Exporting a campaign to Excel.** On the Dashboard's Campaigns page the kebab menu of each campaign has **Export to
 Excel** (`GET /campaigns/{id}/export/excel`, `outreach/export_excel.py`). One row per company and contact of that
 campaign, built when the option is chosen and never stored: company, domain, contact name, email and job title,

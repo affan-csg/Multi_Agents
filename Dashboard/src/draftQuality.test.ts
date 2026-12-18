@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
-  QUALITY_FOOTNOTE, qualityChip, qualityLines, qualitySummary, reviseNotice, type DraftQuality,
+  QUALITY_FOOTNOTE, isUnchecked, qualityChip, qualityLines, qualitySummary, reviseNotice, uncheckedSummary, type DraftQuality,
 } from "./draftQuality";
-import { cardPatch } from "./draftEdit";
+import { cardPatch, redraftPatch } from "./draftEdit";
 import type { DraftEditOutcome } from "./agents/outreach";
 
 const clean: DraftQuality = { ok: true, errors: 0, warnings: 0, issues: [] };
@@ -93,5 +93,46 @@ describe("cardPatch and the check", () => {
   });
   it("leaves the card's check alone when the server sent none", () => {
     expect("draft_quality" in cardPatch(base, draft)).toBe(false);
+  });
+});
+
+describe("drafts with no recorded check", () => {
+  const unsent = { stage: "needs_review", subject: "Hello", body: "Hi there" };
+  it("is a draft someone could read that has no check", () => {
+    expect(isUnchecked(unsent)).toBe(true);
+    expect(isUnchecked({ ...unsent, draft_quality: clean })).toBe(false);
+    expect(isUnchecked({ ...unsent, stage: "sent" })).toBe(false);
+    expect(isUnchecked({ stage: "needs_review", subject: "", body: "" })).toBe(false);
+  });
+  it("is said once for the campaign", () => {
+    expect(uncheckedSummary([unsent, { ...unsent, draft_quality: clean }])).toBe("1 draft has not been checked yet");
+    expect(uncheckedSummary([unsent, unsent])).toBe("2 drafts have not been checked yet");
+    expect(uncheckedSummary([{ ...unsent, draft_quality: clean }])).toBeNull();
+  });
+});
+
+describe("redraftPatch: the card repaints from what a redraft answers", () => {
+  const base = { subject: "New", body: "New body", personalized_from: "research_data", stage: "needs_review" };
+  it("takes the check of the NEW text and the card's current hold reasons", () => {
+    const patch = redraftPatch({
+      ...base, draft_quality: mixed, hold_reasons: ["awaiting_approval"], recipient: "p@a.com", recipient_status: "valid",
+      verification: "valid", recipient_approved: false, send_blocked: false, to_email: "p@a.com",
+    });
+    expect(patch.draft_quality).toBe(mixed);                      // the chip is no longer the old draft's
+    expect(patch.hold_reasons).toEqual(["awaiting_approval"]);
+    expect(patch).toMatchObject({ subject: "New", body: "New body", recipient: "p@a.com", to_email: "p@a.com" });
+    expect(patch).toHaveProperty("draft_failure", null);
+  });
+  it("replaces a stale chip even when the new text is clean", () => {
+    expect(redraftPatch({ ...base, draft_quality: clean }).draft_quality).toBe(clean);
+  });
+  it("keeps the previous check and holds when a failed redraft kept the previous email", () => {
+    const patch = redraftPatch({ ...base, kept_existing_draft: true, draft_quality: clean, hold_reasons: ["needs_contact"] });
+    expect(patch).not.toHaveProperty("draft_quality");
+    expect(patch).not.toHaveProperty("hold_reasons");
+    expect(patch).not.toHaveProperty("draft_failure");
+  });
+  it("leaves the check alone when the server sent none", () => {
+    expect(redraftPatch(base)).not.toHaveProperty("draft_quality");
   });
 });

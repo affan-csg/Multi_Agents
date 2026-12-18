@@ -583,6 +583,83 @@ export interface ImportRequest {
   tiers?: string[];
   min_score?: number | null;
   limit?: number | null;
+  /** The campaign the imported companies belong to: each eligible one also gets a Manual Review card in it. Omitted,
+   *  the import only fills the prospect cache. A person always names it; nothing is assigned by guess. */
+  campaign_id?: string | null;
+}
+
+export interface OtherCampaignCard {
+  campaign_id: string;
+  campaign_name: string;
+  stage: string;
+  /** That campaign already reached the company (sent, answered, booked, declined, waiting). */
+  engaged: boolean;
+}
+
+/** One company in an add-prospects report. */
+export interface AddProspectsRow {
+  domain: string;
+  name: string;
+  stage?: string;
+  item_id?: string;
+  campaign_id?: string;
+  campaign_name?: string;
+  /** The company's cards in OTHER campaigns (a company may be in several; each card has its own recipient). */
+  other_campaigns?: OtherCampaignCard[];
+  reason?: "not_advanced" | "tier_not_qualified";
+  message?: string;
+  to_email?: string | null;
+}
+
+/** What putting cached prospects into a campaign did, company by company. Nothing here is ever approved or sent. */
+export interface AddProspectsReport {
+  campaign_id: string;
+  campaign_name: string;
+  added: AddProspectsRow[];
+  /** Added companies that have no recipient yet ("Contact needed"). */
+  awaiting_contact: string[];
+  /** The campaign already had a card for these: left exactly as they were. */
+  already_in_campaign: AddProspectsRow[];
+  /** Another campaign already contacted these: held back unless the person confirms (`confirm_engaged`). */
+  engaged_elsewhere: AddProspectsRow[];
+  not_eligible: AddProspectsRow[];
+  /** Named, but not in the prospect cache. */
+  not_imported: AddProspectsRow[];
+}
+
+export type AddableStatus = "addable" | "already_in_campaign" | "not_eligible";
+
+/** Every cached prospect sorted by what adding it to one campaign would do (read only). */
+export interface AddableProspects {
+  campaign_id: string;
+  campaign_name: string;
+  prospects: Array<{
+    domain: string; name: string; status: AddableStatus; tier?: string | null; score?: number | null;
+    contact_email?: string | null; region?: string | null;
+    stage?: string; reason?: string; message?: string;
+    other_campaigns?: OtherCampaignCard[]; engaged_elsewhere?: boolean;
+  }>;
+}
+
+/** The result of an import job (`JobSnapshot.result`). */
+export interface ImportJobResult {
+  imported?: number;
+  domains?: string[];
+  excluded_no_contact?: ExcludedProspect[];
+  blocked_outside_top_n?: { domain: string }[];
+  campaign_id?: string | null;
+  /** Present when the import was started with a campaign. */
+  campaign?: AddProspectsReport;
+  /** Adding to the campaign failed after the import succeeded: the prospects are cached; add them from the campaign. */
+  campaign_error?: string;
+}
+
+/** Whether the CSG positioning guide loads (`GET /positioning/status`). */
+export interface PositioningStatus {
+  ok: boolean;
+  error: string | null;
+  confirmed_claims: number;
+  claims: number;
 }
 
 export interface CampaignCreateRequest {
@@ -674,6 +751,29 @@ export const outreachApi = {
 
   listCampaigns: () => req<Campaign[]>("/campaigns"),
 
+  /** Cached prospects sorted by what adding them to THIS campaign would do. Reads only. */
+  addableProspects: (campaignId: string, runId?: string) =>
+    req<AddableProspects>(
+      `/campaigns/${encodeURIComponent(campaignId)}/addable-prospects${runId ? `?run_id=${encodeURIComponent(runId)}` : ""}`),
+
+  /** Put cached prospects into an existing campaign as Manual Review cards (exactly these domains, or a run's).
+   *  Repeating it adds nothing twice; nothing is approved, moved to Pending or sent. */
+  addProspectsToCampaign: (
+    campaignId: string,
+    body: { domains?: string[]; run_id?: string; tiers?: string[]; confirm_engaged?: boolean },
+  ) =>
+    req<AddProspectsReport>(`/campaigns/${encodeURIComponent(campaignId)}/prospects`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  /** Check every unsent draft that has no recorded check (drafts made before the check existed). No model call. */
+  checkCampaignDrafts: (campaignId: string) =>
+    req<{ checked: number; already_checked: number; skipped: number }>(
+      `/campaigns/${encodeURIComponent(campaignId)}/check-drafts`, { method: "POST" }),
+
+  positioningStatus: () => req<PositioningStatus>("/positioning/status"),
+
   analytics: (campaignId: string) =>
     req<OutreachAnalytics>(`/analytics?campaign_id=${encodeURIComponent(campaignId)}`),
 
@@ -746,7 +846,10 @@ export const outreachApi = {
   recheckItem: (itemId: string) =>
     req<MessagePreview & DraftEditOutcome>(`/items/${itemId}/recheck`, { method: "POST" }),
 
-  redraftItem: (itemId: string) => req<MessagePreview & { stage: Stage }>(`/items/${itemId}/redraft`, { method: "POST" }),
+  redraftItem: (itemId: string) =>
+    req<MessagePreview & { stage: Stage } & Partial<Pick<DraftEditOutcome,
+      "to_email" | "recipient" | "recipient_status" | "verification" | "recipient_approved" | "send_blocked" | "hold_reasons"
+    >>>(`/items/${itemId}/redraft`, { method: "POST" }),
 
   approveItem: (itemId: string) => req<{ status: string }>(`/items/${itemId}/approve`, { method: "POST" }),
 

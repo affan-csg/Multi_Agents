@@ -80,6 +80,9 @@ class Fact:
     id: str
     text: str
     source: str                # where Outreach got it: "company profile", "research description", "job postings"
+    # False for a fact that is only context (the region): it may be mentioned beside a real fact but is not, on
+    # its own, anything a personalized email can be written from (see ``FactSheet.has_substance``).
+    substantive: bool = True
 
 
 @dataclass(frozen=True)
@@ -120,8 +123,11 @@ class FactSheet:
 
     @property
     def has_substance(self) -> bool:
-        """True when there is at least one fact or role to write from."""
-        return bool(self.facts or self.roles or self.analyst_notes)
+        """True when there is something real to write a personalized email from: a substantive company fact (what
+        it does, its industry, a sourced profile field, its job postings), an open role, or Research's analyst
+        notes (its qualification, or why the scoring tool shortlisted it). A region alone is NOT enough -- it says
+        where a company is, not what to write to it about -- and neither is a bare tier or score."""
+        return bool(any(f.substantive for f in self.facts) or self.roles or self.analyst_notes)
 
     def support_text(self) -> str:
         """Everything a claim in a draft may rest on: facts and roles (never the analyst notes)."""
@@ -282,6 +288,35 @@ def _sourced(value: Any) -> Optional[str]:
     return clean_text(shown)[:160] or None
 
 
+# One line of Research's score explanation: "+8 Hiring: 14 open reqs, 9 in the last 30 days".
+_SCORE_LINE = re.compile(r"^\s*[+-]?\d+(?:\.\d+)?\s+(?P<dimension>[^:]{2,40}):\s*(?P<detail>.+?)\s*$")
+_SCORE_NOISE = re.compile(r"\b(?:unavailable|unscorable|scaled|rescale[ds]?|cap(?:ped)?|completeness|tier|score[sd]?|"
+                          r"scoring|points?)\b", re.IGNORECASE)
+MAX_FIT_REASONS = 4
+
+
+def score_reasons(score: Any) -> str:
+    """The reasons Research gave for a company's score, as one plain line, or "" when it recorded none that say anything
+    about the company. The points, the tier and the scoring mechanics ("unavailable ...", "scaled 1.4x", "Data
+    Completeness") are never kept -- only what was observed ("Hiring: 14 open reqs"), and only from lines that earned
+    points. The text is interpretation for the analyst notes, not a fact the draft may state."""
+    lines = (score or {}).get("explanation") if isinstance(score, dict) else None
+    if isinstance(lines, str):
+        lines = [lines]
+    kept: list[str] = []
+    for line in lines if isinstance(lines, list) else []:
+        m = _SCORE_LINE.match(clean_text(line))
+        if not m or clean_text(line).lstrip().startswith("-") or m.group("dimension").strip().lower() == "data completeness":
+            continue
+        detail = m.group("detail").strip()
+        if not detail or _SCORE_NOISE.search(detail):
+            continue
+        kept.append(f"{m.group('dimension').strip()}: {detail}")
+        if len(kept) >= MAX_FIT_REASONS:
+            break
+    return "; ".join(kept)[:400]
+
+
 def contact_role(prospect: ImportedProspect) -> str:
     fit = recipients.suitability(prospect)
     category = getattr(fit, "category", "unknown") if fit else "unknown"
@@ -314,10 +349,10 @@ def build(prospect: ImportedProspect, *, max_roles: int = MAX_ROLES, now: Option
         contact_first_name=first_name(prospect), contact_role=contact_role(prospect),
         hiring_signal=prospect.hiring_signal, weak_research=weak)
 
-    def add(text: Optional[str], source: str) -> None:
+    def add(text: Optional[str], source: str, substantive: bool = True) -> None:
         text = (text or "").strip()
         if text and text.lower() not in {f.text.lower() for f in sheet.facts}:
-            sheet.facts.append(Fact(f"F{len(sheet.facts) + 1}", text, source))
+            sheet.facts.append(Fact(f"F{len(sheet.facts) + 1}", text, source, substantive))
 
     description = clean_text(prospect.description)
     if description:
@@ -327,7 +362,7 @@ def build(prospect: ImportedProspect, *, max_roles: int = MAX_ROLES, now: Option
     if prospect.industry:
         add(f"Industry: {clean_text(prospect.industry)}", "company profile")
     if prospect.region:
-        add(f"Region: {clean_text(prospect.region)}", "company profile")
+        add(f"Region: {clean_text(prospect.region)}", "company profile", substantive=False)
     if not weak:
         category = _sourced(company_raw.get("business_category"))
         hq = _sourced(company_raw.get("headquarters"))
@@ -356,6 +391,12 @@ def build(prospect: ImportedProspect, *, max_roles: int = MAX_ROLES, now: Option
         value = clean_text(value)
         if value:
             sheet.analyst_notes.append(f"{label}: {value[:400]}")
+    # Research's own scoring reasons (deterministic scoring output, not a model's guess) are what the earlier
+    # drafting pipeline already treated as enough to personalize from. They are shown as an analyst note, never as a
+    # fact: the draft may not quote them, and nothing in them counts as support for a claim in the email.
+    fit = score_reasons(raw.get("score"))
+    if fit:
+        sheet.analyst_notes.append(f"What Research recorded about their fit: {fit}")
     return sheet
 
 

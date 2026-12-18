@@ -12,6 +12,7 @@ import {
   type JobSnapshot,
   type MessagePreview,
   type OutreachItem,
+  type PositioningStatus,
   type ManualContactResult,
   type RecipientChangeResult,
   type ReplyIntent,
@@ -25,14 +26,18 @@ import {
   HOLD_EXPLANATION, HOLD_LABEL, bulkRedraftSummary, describeSendResult, holdExplanation, holdSummary, keptDraftNotice,
   pendingNote, sendBlockSummary,
 } from "../../recipientHold";
-import { QUALITY_FOOTNOTE, qualityChip, qualityLines, qualitySummary, reviseNotice } from "../../draftQuality";
+import {
+  QUALITY_FOOTNOTE, isUnchecked, qualityChip, qualityLines, qualitySummary, reviseNotice, uncheckedSummary,
+} from "../../draftQuality";
+import { AddProspectsModal } from "../../components/AddProspectsModal";
+import { addSummary } from "../../addProspects";
 import { ConfirmModal } from "../../components/ConfirmModal";
 import { ChangeRecipientModal } from "../../components/ChangeRecipientModal";
 import { AddContactModal } from "../../components/AddContactModal";
 import { ContactManagerModal } from "../../components/ContactManagerModal";
 import { needsContact } from "../../manualContact";
 import { verificationLabel } from "../../components/RecipientContacts";
-import { cardPatch, editOutcomeText, isError as editNeedsWork } from "../../draftEdit";
+import { cardPatch, editOutcomeText, isError as editNeedsWork, redraftPatch } from "../../draftEdit";
 import { routeToPath } from "../../router";
 import { UNCONFIRMED_JOBS_HINT } from "../../jobDiscovery";
 
@@ -188,6 +193,11 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
   // The company's contact manager, opened for one campaign email (choose its recipient, add contacts, set the default).
   const [managingContactsFor, setManagingContactsFor] = useState<OutreachItem | null>(null);
   const [adding, setAdding] = useState(false);
+  // "Add prospects": pick cached companies and put them into THIS campaign as Manual Review cards.
+  const [addProspectsOpen, setAddProspectsOpen] = useState(false);
+  const [checkingDrafts, setCheckingDrafts] = useState(false);
+  // Whether the CSG positioning guide loads. A broken guide confirms nothing, so drafts say less -- never silently.
+  const { data: positioningStatus } = useCachedFetch<PositioningStatus>("positioning-status", () => outreachApi.positioningStatus());
 
   const [campaignScheduleOpen, setCampaignScheduleOpen] = useState(false);
   const [campaignScheduleValue, setCampaignScheduleValue] = useState("");
@@ -483,6 +493,7 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
   const pendingItems = items.filter((i) => i.stage === "pending");
   const holdBanner = holdSummary(items);
   const qualityBanner = qualitySummary(items);
+  const uncheckedBanner = uncheckedSummary(items);
   const sendBlockBanner = sendBlockSummary(items);
   const genericPendingCount = items.filter(
     (i) => (i.stage === "pending" || i.stage === "needs_review") && i.personalized_from === "template_only",
@@ -702,16 +713,12 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
       setPreview(redrafted);
       // A failed re-draft keeps the previous email: say so and why, and leave the card's own reason alone.
       if (redrafted.kept_existing_draft) setReviseError(keptDraftNotice(redrafted.draft_failure));
-      const draftFailure = redrafted.kept_existing_draft ? undefined : (redrafted.draft_failure ?? null);
-      setSelected((cur) =>
-        cur ? { ...cur, subject: redrafted.subject, body: redrafted.body, personalized_from: redrafted.personalized_from, stage: redrafted.stage, ...(draftFailure === undefined ? {} : { draft_failure: draftFailure }) } : cur,
-      );
+      // The card, the open drawer and the board all take what the server says about the NEW text: the draft, the
+      // automatic check of it (the chip), and why the card is still held -- not only the subject and body.
+      const fields = redraftPatch(redrafted);
+      setSelected((cur) => (cur ? { ...cur, ...fields } : cur));
       patch<OutreachItem[]>(`campaign-items:${campaignId}`, (cur) =>
-        (cur ?? []).map((i) =>
-          i.item_id === selected.item_id
-            ? { ...i, subject: redrafted.subject, body: redrafted.body, personalized_from: redrafted.personalized_from, stage: redrafted.stage as Stage, ...(draftFailure === undefined ? {} : { draft_failure: draftFailure }) }
-            : i,
-        ),
+        (cur ?? []).map((i) => (i.item_id === selected.item_id ? { ...i, ...fields } : i)),
       );
       invalidate(`campaign-items:${campaignId}`);
       invalidate("outreach-analytics");
@@ -744,7 +751,7 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
     const keys: (keyof OutreachItem)[] = [
       "stage", "to_email", "subject", "body", "personalized_from", "recipient", "recipient_status", "verification",
       "recipient_approved", "send_blocked", "hold_reasons", "recipient_name", "recipient_position",
-      "recipient_suitable", "recipient_why", "recipient_chosen_by_person",
+      "recipient_suitable", "recipient_why", "recipient_chosen_by_person", "draft_quality",
     ];
     const fields = Object.fromEntries(keys.filter((k) => k in result).map((k) => [k, result[k]])) as Partial<OutreachItem>;
     setSelected((cur) => (cur && cur.item_id === result.item_id ? { ...cur, ...fields } : cur));
@@ -808,6 +815,32 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
       setAdding(false);
+    }
+  }
+
+  // Companies a person picked from the cache now have a Manual Review card here. Nothing was approved or sent.
+  function handleProspectsAdded(report: Parameters<typeof addSummary>[0]) {
+    invalidate(`campaign-items:${campaignId}`);
+    invalidate("prospects");
+    invalidate("campaigns");
+    invalidate("outreach-analytics");
+    setBulkRedraftResult(addSummary(report).lines.join(" "));
+  }
+
+  // Drafts made before the automatic check existed: check them now (no model call; nothing about a card changes).
+  async function handleCheckDrafts() {
+    setCheckingDrafts(true);
+    setError(null);
+    try {
+      const res = await outreachApi.checkCampaignDrafts(campaignId);
+      invalidate(`campaign-items:${campaignId}`);
+      setBulkRedraftResult(
+        res.checked ? `Checked ${res.checked} draft${res.checked === 1 ? "" : "s"}. Nothing about any card changed.`
+          : "Every unsent draft already has a check.");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setCheckingDrafts(false);
     }
   }
 
@@ -922,6 +955,14 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
             <Icon name="mail" size={15} />
             {checking ? "Checking…" : "Check replies"}
           </button>
+
+          {campaign && (
+            <button type="button" className="ghost" onClick={() => setAddProspectsOpen(true)}
+                    title="Put prospects you have imported into this campaign as Manual Review cards. Nothing is approved or sent.">
+              <Icon name="plus" size={15} />
+              Add prospects
+            </button>
+          )}
 
           <button type="button" className="mint" onClick={handleSend} disabled={busy || pendingCount === 0}>
             <Icon name="send" size={15} />
@@ -1186,6 +1227,27 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
           <span>{holdBanner}. Open a card in the Needs Review column to see what it needs.</span>
         </div>
       )}
+      {positioningStatus && !positioningStatus.ok && (
+        <div className="schedule-banner" role="alert" data-testid="positioning-error">
+          <Icon name="info" size={14} />
+          <span>
+            The CSG positioning guide could not be loaded, so no claim about CSG is confirmed and new drafts say only that CSG is
+            a recruiting firm. Fix <code>config/csg_positioning.yaml</code>: {(positioningStatus.error ?? "").replace(/\s+/g, " ").trim()}
+          </span>
+        </div>
+      )}
+      {uncheckedBanner && (
+        <div className="schedule-banner">
+          <Icon name="info" size={14} />
+          <span>
+            {uncheckedBanner} (written before the automatic check existed).{" "}
+            <button type="button" className="ghost" onClick={handleCheckDrafts} disabled={checkingDrafts}>
+              {checkingDrafts ? "Checking…" : "Check them now"}
+            </button>{" "}
+            It makes no model call and changes nothing about a card.
+          </span>
+        </div>
+      )}
       {qualityBanner && (
         <div className="schedule-banner">
           <Icon name="info" size={14} />
@@ -1316,6 +1378,14 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
                             {item.hold_reasons.map((reason) => (
                               <span className="kanban-hold-chip" key={reason}>{HOLD_LABEL[reason]}</span>
                             ))}
+                          </div>
+                        )}
+                        {isUnchecked(item) && (
+                          <div className="kanban-card-holds">
+                            <span className="kanban-hold-chip"
+                                  title="This draft has no automatic check yet. Use “Check them now” above the board.">
+                              Draft check: not checked yet
+                            </span>
                           </div>
                         )}
                         {(item.stage === "needs_review" || item.stage === "pending") && (() => {
@@ -1461,6 +1531,17 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
                 </div>
               );
             })()}
+            {isUnchecked(selected) && (
+              <div className="drawer-panel" data-testid="draft-quality">
+                <h4 className="drawer-subsection-title">Draft check <span className="kanban-hold-chip"> not checked yet</span></h4>
+                <p className="hint">This email was written before the automatic check existed.</p>
+                <div className="action-row">
+                  <button type="button" onClick={handleCheckDrafts} disabled={checkingDrafts}>
+                    {checkingDrafts ? "Checking…" : "Check now"}
+                  </button>
+                </div>
+              </div>
+            )}
             {previewLoading && <p className="hint">Drafting…</p>}
             {previewError && <p className="error-text">Couldn't draft a message: {previewError}</p>}
             {reviseError && !editOpen && <p className="error-text">{reviseError}</p>}
@@ -2078,6 +2159,15 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
           </div>
         );
       })()}
+
+      {addProspectsOpen && (
+        <AddProspectsModal
+          campaignId={campaignId}
+          campaignName={displayName || campaignId}
+          onClose={() => setAddProspectsOpen(false)}
+          onAdded={handleProspectsAdded}
+        />
+      )}
 
       {addingContactFor && (
         <AddContactModal

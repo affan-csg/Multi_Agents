@@ -38,6 +38,18 @@ export function qualityChip(q?: DraftQuality | null): { label: string; tone: Qua
   return { label: parts.join(", "), tone: q.errors ? "error" : "warn" };
 }
 
+/** An unsent draft with an email but no recorded check (made before the check existed, or the record was lost). */
+export function isUnchecked(item: { stage: string; subject?: string | null; body?: string | null; draft_quality?: DraftQuality | null }): boolean {
+  return (item.stage === "needs_review" || item.stage === "pending") && !item.draft_quality
+    && Boolean((item.subject ?? "").trim()) && Boolean((item.body ?? "").trim());
+}
+
+/** "3 drafts have not been checked yet", or null when every unsent draft has a check. */
+export function uncheckedSummary(items: { stage: string; subject?: string | null; body?: string | null; draft_quality?: DraftQuality | null }[]): string | null {
+  const n = items.filter(isUnchecked).length;
+  return n ? `${n} draft${n === 1 ? " has" : "s have"} not been checked yet` : null;
+}
+
 /** One readable line per issue, errors first: "Error: The email says ... (guarantee)". */
 export function qualityLines(q?: DraftQuality | null): string[] {
   if (!q) return [];

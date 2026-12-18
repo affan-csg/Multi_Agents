@@ -26,6 +26,29 @@ export function cardPatch(
   };
 }
 
+/** The card fields a redraft answers with. A redraft that failed and kept the previous email changes nothing about the
+ *  text, so it carries neither a new check nor new hold reasons; a real one carries the check of the NEW text and why the
+ *  card is (still) held, so the chip and the hold chips repaint without a reload. */
+export function redraftPatch(r: {
+  subject: string; body: string; personalized_from: string; stage: string; kept_existing_draft?: boolean;
+  draft_failure?: unknown; draft_quality?: DraftEditOutcome["draft_quality"];
+  to_email?: string | null; recipient?: string | null; recipient_status?: DraftEditOutcome["recipient_status"];
+  verification?: string | null; recipient_approved?: boolean; send_blocked?: boolean; hold_reasons?: DraftEditOutcome["hold_reasons"];
+}): Partial<OutreachItem> {
+  const fresh = !r.kept_existing_draft;
+  const failure = r.kept_existing_draft ? undefined : (r.draft_failure ?? null);
+  return {
+    subject: r.subject, body: r.body, personalized_from: r.personalized_from, stage: r.stage as OutreachItem["stage"],
+    ...(failure === undefined ? {} : { draft_failure: failure as OutreachItem["draft_failure"] }),
+    ...(fresh && r.draft_quality !== undefined ? { draft_quality: r.draft_quality } : {}),
+    ...(fresh && r.hold_reasons !== undefined ? {
+      hold_reasons: r.hold_reasons, recipient: r.recipient, recipient_status: r.recipient_status,
+      verification: r.verification, recipient_approved: r.recipient_approved, send_blocked: r.send_blocked,
+      ...(r.to_email === undefined ? {} : { to_email: r.to_email }),
+    } : {}),
+  };
+}
+
 function labels(reasons: string[]): string {
   return reasons.map((r) => HOLD_LABEL[r as HoldReason] ?? r.replace(/_/g, " ")).join(", ");
 }

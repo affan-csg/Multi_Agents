@@ -33,7 +33,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from typing import Any, Iterable, Optional
 
-from . import db, draft_review, positioning as positioning_mod
+from . import db, draft_review, positioning as positioning_mod, recipients
 from .config import Config
 from . import context as context_mod
 from .context import FactSheet, technologies_in
@@ -93,6 +93,8 @@ MESSAGES: dict[str, str] = {
     "repetitive_opening": "The opening sentence closely matches another draft in this campaign.",
     "repetitive_subject": "The subject line matches other drafts in this campaign.",
     "repetitive_cta": "The closing ask matches several other drafts in this campaign.",
+    "positioning_unavailable": "The CSG positioning guide could not be loaded, so no claim about CSG is confirmed and this "
+                               "check cannot tell an approved claim from an unapproved one.",
 }
 CATEGORY: dict[str, str] = {
     **{c: "format" for c in ("missing_subject", "subject_multiline", "subject_too_long", "leftover_label",
@@ -105,6 +107,7 @@ CATEGORY: dict[str, str] = {
                              "unconfirmed_claim_id")},
     **{c: "language" for c in ("internal_jargon", "generic_language", "internal_repetition", "multiple_asks")},
     **{c: "repetition" for c in ("repetitive_body", "repetitive_opening", "repetitive_subject", "repetitive_cta")},
+    "positioning_unavailable": "configuration",
 }
 REPETITION_CODES = frozenset(c for c, k in CATEGORY.items() if k == "repetition")
 
@@ -211,6 +214,9 @@ _NUMBER = re.compile(
     r"(?<![A-Za-z0-9])(?:US)?\$?\s?\d[\d,]*(?:\.\d+)?\s?(?:%|percent\b|k\b|m\b|bn\b|million\b|billion\b|x\b)?(?![A-Za-z0-9])",
     re.IGNORECASE)
 _DURATION_AFTER = re.compile(r"^\s*[- ]?(?:minutes?|mins?|min)\b", re.IGNORECASE)
+# "2 years", "6 months", "3 weeks", "108 days" right after a number: a span of time, checked against how long the
+# company's roles have been open (``_age_spans``) instead of being waved through as a lone digit.
+_UNIT_AFTER = re.compile(r"^\s*[- ]?(years?|months?|weeks?|days?)\b", re.IGNORECASE)
 _HIRING_NEGATION = re.compile(
     r"\b(?:aren'?t|are not|isn'?t|is not|not currently|no longer|not actively|stopped)\s+(?:currently\s+|actively\s+)?"
     r"(?:hiring|recruiting)\b|\bno (?:open|current|active) (?:roles|positions|openings|jobs|requisitions)\b|"
@@ -272,6 +278,22 @@ def _norm_number(token: str) -> str:
 
 
 norm_number = _norm_number
+
+
+def _age_spans(sheet: Optional[FactSheet]) -> set[tuple[int, str]]:
+    """The (number, unit) spans the company's recorded roles support: how long each has been open, in days and --
+    rounded either way -- in the larger units ("open about 730 days" supports "2 years" and "24 months")."""
+    out: set[tuple[int, str]] = set()
+    for role in (sheet.roles if sheet is not None else []):
+        days = role.age_days
+        if not days:
+            continue
+        out.add((days, "day"))
+        for unit, size in (("week", 7), ("month", 30.4), ("year", 365)):
+            if days >= size:
+                value = days / size
+                out |= {(int(value), unit), (int(round(value)), unit)}
+    return out
 
 
 def split_email(body: str, signature: str) -> tuple[str, str, str]:
@@ -336,6 +358,10 @@ def evaluate(
     def add(code: str, severity: str, detail: str = "") -> None:
         if not any(i.code == code and i.detail == detail for i in issues):
             issues.append(Issue(code, severity, detail))
+
+    # -- configuration: a guide that failed to load confirms nothing -- visible on every draft, never silent
+    if guide.error:
+        add("positioning_unavailable", WARNING, guide.error[:160])
 
     # -- subject
     if len(_words(subject_text)) < 2:
@@ -406,11 +432,24 @@ def evaluate(
     full_text = f"{subject_text}\n{core}"
     if sheet is not None and not is_template:
         supported_numbers = {_norm_number(m.group(0)) for m in _NUMBER.finditer(support)}
+        age_spans = _age_spans(sheet)
         for m in _NUMBER.finditer(full_text):
             raw = m.group(0).strip()
             after = full_text[m.end():m.end() + 12]
             if _DURATION_AFTER.match(after) or re.match(r"^[- ]?(?:minute|min)\b", after, re.IGNORECASE):
                 continue                                   # a call length ("15-minute call") is a request, not a claim
+            span = _UNIT_AFTER.match(after)
+            if span and re.fullmatch(r"\d{1,4}", raw):
+                unit = span.group(1).lower().rstrip("s")
+                if (int(raw), unit) in age_spans:
+                    continue                               # how long a recorded role has been open ("open for 2 years")
+                if re.fullmatch(r"\d", raw):
+                    # A lone digit with a unit is a span of time, not "a digit that counts nothing": unless the
+                    # research states that span, it is a claim like any other number.
+                    stated = re.search(r"(?<![\w.])" + raw + r"\s*[- ]?" + unit + r"s?\b", support, re.IGNORECASE)
+                    if not stated:
+                        add("unsupported_number", ERROR, f"{raw} {unit}" + ("" if raw == "1" else "s"))
+                    continue
             if re.fullmatch(r"\d", raw) and not re.search(r"\b" + raw + r"\s+(?:open\s+)?(?:roles?|positions?|openings?)",
                                                           full_text, re.IGNORECASE):
                 continue                                   # a lone digit that counts nothing ("1:1")
@@ -618,6 +657,33 @@ def siblings_for(conn: Any, campaign_id: str, *, exclude_item_id: Optional[str] 
                     item_id=it.item_id) for it in items]
 
 
+def check_unchecked(conn: Any, cfg: Config, campaign_id: str) -> dict[str, Any]:
+    """Give every unsent draft of a campaign that has NO recorded check one (drafts made before the check existed, or
+    whose record was lost). Deterministic and read-mostly: it never calls a model, never changes an item and never
+    touches a draft that already has a recorded check. The campaign is read once, not once per draft.
+
+    Returns ``{"checked": n, "already_checked": n, "skipped": n}`` (``skipped``: no cached company to check against)."""
+    items = db.list_items(conn, campaign_id=campaign_id)
+    unsent = [i for i in items if i.stage in ("needs_review", "pending") and (i.subject or "").strip()
+              and (i.body or "").strip()]
+    recorded = quality_by_item(conn, [i.item_id for i in unsent])
+    todo = [i for i in unsent if not recorded.get(i.item_id)]
+    prospects = db.prospects_by_domain(conn, sorted({i.research_domain for i in todo}))
+    everyone = siblings_for(conn, campaign_id)
+    checked = skipped = 0
+    for item in todo:
+        prospect = recipients.for_item(prospects.get(item.research_domain), item)
+        if prospect is None:
+            skipped += 1
+            continue
+        report = evaluate(cfg, prospect, item.subject, item.body, sheet=context_mod.build(prospect),
+                          siblings=[s for s in everyone if s.item_id != item.item_id],
+                          is_template=item.personalized_from == "template_only")
+        record(conn, item.item_id, report, source="backfill")
+        checked += 1
+    return {"checked": checked, "already_checked": len(unsent) - len(todo), "skipped": skipped}
+
+
 def record(conn: Any, item_id: str, report: QualityReport, *, source: str, **extra: Any) -> None:
     """Keep ``report`` on the item's audit trail (a ``draft_checked`` event). Informational only: it changes no
     stage and approves nothing. A failure to record is swallowed (the draft must not be lost to bookkeeping)."""
@@ -648,7 +714,11 @@ def check_and_record(conn: Any, cfg: Config, item: Any, prospect: Optional[Impor
                      body: Optional[str], *, source: str, **extra: Any) -> QualityReport:
     """Check the text now stored on ``item`` against its company's fact sheet, the confirmed positioning claims and the
     campaign's other drafts, and keep the result beside the item. For every way a draft changes after creation (a
-    redraft, a revision, a typed save, a re-check). Never moves the item and never calls a model."""
+    redraft, a revision, a typed save, a re-check, a change of recipient). Never moves the item and never calls a model.
+
+    The company is always read as THIS item sees it (``recipients.for_item``): the greeting is judged against the person
+    the item is written to, not the company's default contact, whichever caller passed the prospect."""
+    prospect = recipients.for_item(prospect, item) if prospect is not None else None
     sheet = context_mod.build(prospect) if prospect is not None else None
     siblings = siblings_for(conn, item.campaign_id, exclude_item_id=item.item_id)
     report = evaluate(cfg, prospect, subject, body, sheet=sheet, siblings=siblings,

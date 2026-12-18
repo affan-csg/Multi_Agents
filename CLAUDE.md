@@ -55,7 +55,7 @@ Outreach_Agent/
 ├── src/outreach/
 │   ├── api.py              # Core FastAPI routes (import, campaigns, items, bookings, jobs); includes the routers below
 │   ├── cli.py              # Typer CLI (import-prospects, campaign/item/conversation/calendly/automation subcommands)
-│   ├── ingest.py           # Prospect import + campaign creation
+│   ├── ingest.py           # Prospect import (cache only) + campaign creation + add_prospects_to_campaign (POST /campaigns/{id}/prospects, or an import with campaign_id): Manual Review cards in a campaign the person names, reports added/already/other-campaign/not-eligible
 │   ├── personalize.py      # Email drafting/revision entry point (v1 tiers: qualify data -> cached research -> template; failures carry a reason); dispatches to drafting.py for pipeline v2 (default)
 │   ├── drafting.py         # Pipeline v2: fact sheet -> confirmed CSG claims -> code-chosen opening/ask style -> structured output (greeting + signature added by code) -> quality check -> ONE repair; revise never adds an unsupported claim
 │   ├── context.py          # Fact sheet F1..Fn / roles R1..R3 built only from the cached prospect (no Research call); analyst notes are "do not quote"

@@ -226,12 +226,15 @@ def test_the_only_code_that_moves_an_item_to_pending_is_the_persons_approval():
 # --- new items always start in Manual Review ------------------------------------------------------------------
 
 def test_campaign_creation_never_chooses_pending():
-    """The one place that builds items for a real campaign has no way to pick `pending` any more."""
+    """The one place that builds items for a real campaign has no way to pick `pending` any more. Items are made by
+    ``ingest._create_items`` -- the single builder behind campaign creation AND "add prospects to a campaign"."""
     import inspect
     from outreach import ingest
-    source = inspect.getsource(ingest.create_campaign_from_prospects)
-    assert not re.search(r'stage\s*=.*"pending"', source), "campaign creation must not create a pending item"
-    assert 'stage = "needs_review"' in source
+    for fn in (ingest.create_campaign_from_prospects, ingest.add_prospects_to_campaign, ingest._create_items):
+        assert not re.search(r'stage\s*=.*"pending"', inspect.getsource(fn)), f"{fn.__name__} must not create a pending item"
+    assert 'stage="needs_review"' in inspect.getsource(ingest._create_items)
+    assert "OutreachItem(" not in inspect.getsource(ingest.create_campaign_from_prospects)   # it only goes through the builder
+    assert "OutreachItem(" not in inspect.getsource(ingest.add_prospects_to_campaign)
 
 
 # --- an approved email that is edited needs approving again ---------------------------------------------------

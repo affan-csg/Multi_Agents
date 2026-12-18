@@ -2,7 +2,10 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { useCachedFetch } from "../../hooks/useCachedFetch";
 import type { SortingState } from "@tanstack/react-table";
 import { researchApi, type RunSummary } from "../../agents/research";
-import { outreachApi, type ExcludedProspect, type ImportedProspect, type JobSnapshot, type ProspectDeletePlan } from "../../agents/outreach";
+import {
+  outreachApi, type Campaign, type ImportedProspect, type ImportJobResult, type JobSnapshot, type ProspectDeletePlan,
+} from "../../agents/outreach";
+import { CACHE_ONLY, NO_CAMPAIGN_CHOSEN, canStartImport, importCampaignId, importSummary } from "../../addProspects";
 import { EmptyState, Icon, StatCard } from "../../components/ui";
 import { ProspectsTable } from "../../components/ProspectsTable";
 import { RunOverlay } from "../../components/RunOverlay";
@@ -44,7 +47,12 @@ export function Prospects() {
   const [sorting, setSorting] = useState<SortingState>([{ id: "score", desc: true }]);
   const [activeJob, setActiveJob] = useState<JobSnapshot | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [importResult, setImportResult] = useState<{ tone: "success" | "warning"; message: string } | null>(null);
+  const [importResult, setImportResult] = useState<{ tone: "success" | "warning" | "neutral"; lines: string[] } | null>(null);
+  // Where the imported companies go. Never defaulted: a person says "this campaign" or "just cache them".
+  const [campaignChoice, setCampaignChoice] = useState<string>(NO_CAMPAIGN_CHOSEN);
+  const { data: campaignsData } = useCachedFetch<Campaign[]>("campaigns", () => outreachApi.listCampaigns());
+  // The synthetic Test Campaign only holds its own fixtures; real prospects are never added to it.
+  const campaigns = (campaignsData ?? []).filter((c) => !c.selection?.test);
 
   const [tierFilter, setTierFilter] = useState<Set<string>>(new Set());
   const [contactFilter, setContactFilter] = useState<ContactFilter>("all");
@@ -119,13 +127,14 @@ export function Prospects() {
   }), [allProspects]);
 
   async function handleImport() {
-    if (!selectedRun) return;
+    if (!canStartImport(selectedRun, campaignChoice)) return;
     setError(null);
     setImportResult(null);
     const selectedTiers = tiers.split(",").map((t) => t.trim().toUpperCase()).filter(Boolean);
     const runLabel = runs.find((r) => r.run_id === selectedRun)?.label || selectedRun;
     try {
-      const { job_id } = await outreachApi.startImport({ run_id: selectedRun, tiers: selectedTiers });
+      const campaignId = importCampaignId(campaignChoice);
+      const { job_id } = await outreachApi.startImport({ run_id: selectedRun, tiers: selectedTiers, campaign_id: campaignId });
       setActiveJob({
         job_id, kind: "import", campaign_id: null, status: "pending",
         done: 0, total: 0, current_domain: null, result: null, error: null,
@@ -138,33 +147,17 @@ export function Prospects() {
           if (snap.status === "error") {
             setError(snap.error || "Import failed for an unknown reason.");
           } else {
-            const result = snap.result as {
-              imported?: number; excluded_no_contact?: ExcludedProspect[]; blocked_outside_top_n?: { domain: string }[];
-            } | null;
-            const imported = result?.imported ?? 0;
-            const excluded = result?.excluded_no_contact ?? [];
-            const blocked = result?.blocked_outside_top_n ?? [];
-            const blockedNote = blocked.length
-              ? ` ${blocked.length} company${blocked.length === 1 ? "" : "ies"} outside this run's Top-N selection ` +
-                `${blocked.length === 1 ? "was" : "were"} not imported (${blocked.slice(0, 5).map((b) => b.domain).join(", ")}` +
-                `${blocked.length > 5 ? ", …" : ""}).`
-              : "";
-            const excludedNote = blockedNote + (excluded.length
-              ? ` ${excluded.length} not added (Research did not hand them over): ${excluded.map((e) => e.name).join(", ")}.`
-              : "");
-            if (imported === 0) {
-              setImportResult({
-                tone: "warning",
-                message: `No prospects imported from "${runLabel}" for tier(s) ${selectedTiers.join(", ") || "(none)"}. `
-                  + "Either no companies in this run scored in those tiers, or none of the matching companies were selected "
-                  + "for Outreach by the run's Top N (a missing contact email does not matter)."
-                  + excludedNote,
-              });
-            } else {
-              setImportResult({
-                tone: excluded.length || blocked.length ? "warning" : "success",
-                message: `Imported ${imported} prospect${imported === 1 ? "" : "s"} from "${runLabel}".` + excludedNote,
-              });
+            const result = snap.result as ImportJobResult | null;
+            const summary = importSummary(runLabel, result);
+            if ((result?.imported ?? 0) === 0) {
+              summary.lines.push(
+                `Either no companies in this run scored in tier(s) ${selectedTiers.join(", ") || "(none)"}, or none of the matching ` +
+                "companies were selected for Outreach by the run's Top N (a missing contact email does not matter).");
+            }
+            setImportResult(summary);
+            if (result?.campaign) {
+              // Cards now exist: every list that shows them is refreshed.
+              for (const key of ["campaigns", "campaign-items", "outreach-analytics"]) invalidate(key);
             }
           }
           setTimeout(() => setActiveJob((cur) => (cur?.job_id === job_id ? null : cur)), 4000);
@@ -273,14 +266,39 @@ export function Prospects() {
             <label>Tiers to import</label>
             <input value={tiers} onChange={(e) => setTiers(e.target.value)} placeholder="A,B" />
           </div>
+          <div className="field-group">
+            <label>Add to campaign</label>
+            <select
+              value={campaignChoice}
+              onChange={(e) => { setCampaignChoice(e.target.value); setImportResult(null); setError(null); }}
+              aria-label="Campaign for the imported prospects"
+            >
+              <option value={NO_CAMPAIGN_CHOSEN}>Choose where these go…</option>
+              <option value={CACHE_ONLY}>Import only — add them to a campaign later</option>
+              {campaigns.map((c) => (
+                <option key={c.campaign_id} value={c.campaign_id}>{c.name || c.campaign_id}</option>
+              ))}
+            </select>
+          </div>
         </div>
+        <p className="hint">
+          {campaignChoice === NO_CAMPAIGN_CHOSEN && "Choose a campaign, or import only. Nothing is assigned to a campaign by default."}
+          {campaignChoice === CACHE_ONLY && "The companies are cached here only. Open a campaign and use “Add prospects” to put them in."}
+          {campaignChoice !== NO_CAMPAIGN_CHOSEN && campaignChoice !== CACHE_ONLY &&
+            "Every eligible company becomes a card in this campaign's Manual Review. Nothing is approved or sent; a company that already has a card there is left as it is."}
+        </p>
         {error && <p className="error-text">{error}</p>}
         {!error && importResult && (
-          <p className={importResult.tone === "success" ? "success-text" : "warning-text"}>{importResult.message}</p>
+          <div role="status">
+            {importResult.lines.map((line) => (
+              <p key={line} className={importResult.tone === "success" ? "success-text" : "warning-text"}>{line}</p>
+            ))}
+          </div>
         )}
-        <button type="button" className="primary" onClick={handleImport} disabled={busy || !selectedRun}>
+        <button type="button" className="primary" onClick={handleImport} disabled={busy || !canStartImport(selectedRun, campaignChoice)}>
           <Icon name="refresh" size={15} />
-          {busy ? "Importing…" : "Import qualified prospects"}
+          {busy ? "Importing…" : campaignChoice === CACHE_ONLY || campaignChoice === NO_CAMPAIGN_CHOSEN
+            ? "Import qualified prospects" : "Import and add to campaign"}
         </button>
       </div>
 
