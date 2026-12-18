@@ -67,13 +67,13 @@ def import_prospects_cmd(
         )
         console.print(f"[green]imported[/green] {len(imported)} prospect(s) from run {run_id}")
         for p in imported:
-            console.print(f"  {p.tier or '?':<2} {p.score or 0:>5.1f}  {p.research_domain:<30} {p.contact_email or '(no contact)'}")
+            console.print(f"  {p.tier or '?':<2} {p.score or 0:>5.1f}  {p.research_domain:<30} {p.contact_email or '(contact needed)'}")
         if blocked:
             console.print(f"[yellow]{len(blocked)} tier-matching compan{'y' if len(blocked) == 1 else 'ies'} "
                           "outside the run's recorded Top-N selection were not imported[/yellow]")
         for e in excluded:
-            console.print(f"[yellow]no contacts found[/yellow] for {e['name']} ({e['domain']}, Tier {e['tier']}) "
-                          "-- not added to prospects")
+            console.print(f"[yellow]not ready[/yellow] {e['name']} ({e['domain']}, Tier {e['tier']}) "
+                          "-- Research did not hand it over; not added to prospects")
     finally:
         conn.close()
 
@@ -98,8 +98,7 @@ def campaign_create(
         console.print(f"[green]created campaign[/green] {campaign.campaign_id}  \"{campaign.name}\"  "
                       f"({len(items)} prospect(s) selected)")
         for e in excluded:
-            console.print(f"[yellow]no contacts found[/yellow] for {e['name']} ({e['domain']}, Tier {e['tier']}) "
-                          "-- not added to campaign")
+            console.print(f"[yellow]not added[/yellow] {e['name']} ({e['domain']}, Tier {e['tier']}) -- not added to campaign")
     finally:
         conn.close()
 

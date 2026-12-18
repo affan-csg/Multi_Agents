@@ -55,13 +55,21 @@ def test_contacts_alone_never_make_a_company_ready(postings):
 @pytest.mark.parametrize("change,code", [
     ({"score": None}, "not_scored_in_run"),
     ({"qualification": None}, "not_qualified_in_run"),
-    ({"contacts": []}, "no_contact_email"),
     ({"score": {**SCORE, "disqualified": True}}, "disqualified"),
     ({"score": {**SCORE, "metrics": {"lineage": {"status": snapshots.MISSING}}}}, "score_lineage_missing"),
 ])
 def test_each_missing_requirement_blocks_with_its_reason(postings, change, code):
     got = _decide(**change)
     assert not got.ready and code in _codes(got)
+
+
+def test_a_missing_contact_is_a_note_never_a_block(postings):
+    """Research, scoring and qualification do not depend on Hunter having found an address: a company with no
+    contact is ready for Outreach (where it waits in Manual Review as "Contact needed"), with the note beside it."""
+    got = _decide(contacts=[])
+    assert got.ready and got.reasons == []
+    assert "no_contact_email" in {a["code"] for a in got.advisories}
+    assert got.review_required is False       # a missing contact is not weak research
 
 
 @pytest.mark.parametrize("change,code", [

@@ -17,7 +17,6 @@ from typing import Any, Optional
 
 import httpx
 
-from . import recipients
 from .config import Config
 
 
@@ -39,16 +38,6 @@ def advances(detail: dict[str, Any]) -> bool:
     if isinstance(handoff, dict) and "ready" in handoff:
         return bool(handoff["ready"])
     return bool(detail.get("outreach_ready"))
-
-
-def _no_contact_on_record(detail: dict[str, Any]) -> bool:
-    """True when the company really has no usable contact, as opposed to Research withholding
-    the contacts it has (held for review, or a selection that could not be read)."""
-    handoff = detail.get("handoff")
-    codes = [r.get("code") for r in (handoff or {}).get("reasons") or []] if isinstance(handoff, dict) else []
-    if "no_contact_email" in codes:
-        return True
-    return not codes and not detail.get("handoff_blocked")
 
 
 class ResearchClient:
@@ -109,7 +98,8 @@ class ResearchClient:
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """Top prospects ready for outreach: scored companies in the wanted
         tiers, enriched with full detail (contacts, pain_summary), filtered to
-        those Research hands over when require_contact_email is set: a company
+        those Research hands over when require_contact_email is set (the name is
+        historical: a missing contact email never excludes a company): a company
         in the run's Top-N selection always, any other only with every
         readiness check passed (see `advances`). `domains`, when given, is that
         selection: nothing outside it is read or imported. Ranking is Research's own score, descending -- Outreach never
@@ -123,8 +113,8 @@ class ResearchClient:
         a way past the cap.
 
         Returns `(prospects, excluded)` -- `excluded` is every tier-matching
-        company Research did not hand over (a non-A/B company lacking a contact
-        email, or a company the run only matched), as `{"domain", "name",
+        company Research did not hand over (a company that is not ready for a
+        reason other than a missing contact, or one the run only matched), as `{"domain", "name",
         "tier"}`, so the caller can tell the user exactly who was left out and
         why, instead of the exclusion happening silently.
         """
@@ -148,27 +138,24 @@ class ResearchClient:
         rows = [r for r in rows if r["domain"] in selected and (requested is None or r["domain"] in requested)]
         rows.sort(key=lambda r: r.get("score", 0), reverse=True)
         if limit:
-            rows = rows[: limit * 2]  # over-fetch since some may lack a contact; trimmed below
+            rows = rows[: limit * 2]  # over-fetch since some may not be handed over; trimmed below
 
         out: list[dict[str, Any]] = []
         excluded: list[dict[str, Any]] = []
-        # Details of the companies Research reports with no usable address, for the
-        # caller to bring a previously cached prospect in line.
+        # Kept for callers that read it: a company with no contact is imported like any other now, so none
+        # is ever left out for that reason (and `excluded` no longer means "needs a contact").
         self.without_contact: list[dict[str, Any]] = []
         for r in rows:
             detail = self.company_detail(run_id, r["domain"])
-            # No usable address, no import -- whatever `require_contact_email` says and
-            # whatever Research's readiness flag says.
-            unreachable = not recipients.usable_contacts(detail.get("contacts") or [])
-            if unreachable or (require_contact_email and not advances(detail)):
+            # Whether Research hands the company over is Research's decision; a missing contact email is not
+            # part of it (the company waits in Manual Review as "Contact needed").
+            if require_contact_email and not advances(detail):
                 company = detail.get("company") or {}
                 excluded.append({
                     "domain": r["domain"],
                     "name": company.get("name") or r["domain"],
                     "tier": r.get("tier"),
                 })
-                if unreachable and _no_contact_on_record(detail):
-                    self.without_contact.append(detail)
                 continue
             out.append(detail)
             if limit and len(out) >= limit:

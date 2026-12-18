@@ -17,6 +17,7 @@ import uuid
 from typing import Any, Optional
 
 from . import db
+from . import manual_contact
 from . import recipients
 from .config import Config
 from .db import SupabaseConn
@@ -94,12 +95,15 @@ def import_prospects_detailed(
     imported, whether or not `domains` is passed: the selection is read from
     Research (`ResearchClient.advancement`), never computed here, and a run
     without one is refused with a ResearchClientError. `domains`, when given,
-    can only narrow it. They are imported with or without a contact email yet;
-    Outreach applies no cap or selection of its own. `blocked` lists the run's
-    tier-matching companies outside the selection (not read, not imported);
-    `excluded` is every selected company Research did not hand over (see
+    can only narrow it. They are imported with or without a contact email yet:
+    a company's research, score and qualification never depend on Hunter
+    having found an address. Outreach applies no cap or selection of its own.
+    `blocked` lists the run's tier-matching companies outside the selection
+    (not read, not imported); `excluded` is every selected company Research
+    did not hand over for a reason other than a missing contact (see
     ResearchClient.qualified_prospects). A selected company without a contact
-    is handled by `create_campaign_from_prospects`.
+    becomes a campaign item in Manual Review ("Contact needed"), see
+    `create_campaign_from_prospects`.
     """
     tiers = tiers or cfg.qualified_tiers
     sel = cfg.selection
@@ -120,8 +124,8 @@ def import_prospects_detailed(
     imported = []
     for detail in details:
         imported.append(_refresh_prospect(conn, detail, run_id))
-    # A company Research now reports with no usable address is not imported. One cached
-    # earlier loses the address here too, and its unsent drafts stop being sendable.
+    # A company Research reports with no usable address is imported like any other (an address that disappeared
+    # from a cached one takes its unsent drafts out of ``pending``, see ``_follow_recipient``).
     for detail in without_contact:
         domain = (detail.get("company") or {}).get("domain")
         if domain and db.get_prospect(conn, domain) is not None:
@@ -133,13 +137,16 @@ def _refresh_prospect(conn: SupabaseConn, detail: dict[str, Any], run_id: str) -
     """Cache what Research says now about one company and bring its unsent items in line."""
     domain = detail["company"]["domain"]
     previous = db.get_prospect(conn, domain)
+    # Contacts a person typed in (``manual_contact``) are Outreach's own: Research knows nothing of them, so a
+    # refresh adds them back to what Research says instead of dropping them.
+    detail = manual_contact.merge_into_detail(detail, previous)
     unsent = db.unsent_items_for_domain(conn, domain)
     # A person's choice of recipient (``recipient_change``) outranks both the ranking and the address an item
     # was drafted to: a refresh from Research never swaps the person back.
     override = (previous.raw_prospect or {}).get("recipient_override") if previous else None
     override = override if isinstance(override, dict) and override.get("email") else None
     keep = (override or {}).get("email") or next((i.to_email for i in unsent if i.to_email), None)
-    p = _to_imported_prospect(detail, run_id, keep=keep)
+    p = manual_contact.keep_in(_to_imported_prospect(detail, run_id, keep=keep), previous)
     if override and recipients.same_address(p.contact_email, override["email"]):
         p.raw_prospect = {**(p.raw_prospect or {}), "recipient_override": override}
     db.upsert_prospect(conn, p)
@@ -151,20 +158,31 @@ def _refresh_prospect(conn: SupabaseConn, detail: dict[str, Any], run_id: str) -
 def _follow_recipient(
     conn: SupabaseConn, item: OutreachItem, previous: Optional[ImportedProspect], now: ImportedProspect,
 ) -> None:
-    """Keep an unsent item's recipient true after a re-import. An address that disappeared or
-    changed, or that Hunter no longer confirms, takes a ``pending`` item back to
+    """Keep an unsent item's recipient true after a re-import.
+
+    An item keeps the person it is written to while that person is still one of the company's usable contacts:
+    the company's default contact and other campaigns' recipients never move it. Only an item with no recipient of
+    its own, or whose person is gone (the address disappeared or Hunter now rejects it), follows the company's
+    default; that, or an address that Hunter no longer confirms, takes a ``pending`` item back to
     ``needs_review``: what was ready, or approved, was a different recipient."""
+    own = item.to_email
+    contact = next((c for c in recipients.known_contacts(now) if recipients.same_address(c.get("email"), own)), None) \
+        if own else None
+    if contact is not None and recipients.usable(contact.get("email"), contact.get("verification")):
+        was_valid = previous is not None and recipients.is_confirmed(recipients.verification_of(previous, own))
+        if item.stage == "pending" and was_valid and not recipients.is_confirmed(contact.get("verification")):
+            db.set_stage(conn, item.item_id, "needs_review", actor="system",
+                         detail={"reason": "the recipient is no longer verified", "previous_recipient": own})
+        return
+
     new = recipients.address(now)
-    changed = bool(item.to_email) != bool(new) or (new is not None and not recipients.same_address(item.to_email, new))
-    downgraded = (not changed and previous is not None and recipients.status(previous) == recipients.VALID
-                  and recipients.status(now) == recipients.UNVERIFIED)
+    changed = bool(own) != bool(new) or (new is not None and not recipients.same_address(own, new))
     if changed:
         db.update_item_fields(conn, item.item_id, to_email=new)
-    if item.stage == "pending" and (changed or downgraded):
-        reason = ("the recipient has no usable contact email any more" if new is None
-                  else "the recipient changed" if changed else "the recipient is no longer verified")
+    if item.stage == "pending" and changed:
+        reason = ("the recipient has no usable contact email any more" if new is None else "the recipient changed")
         db.set_stage(conn, item.item_id, "needs_review", actor="system",
-                     detail={"reason": reason, "previous_recipient": item.to_email})
+                     detail={"reason": reason, "previous_recipient": own})
 
 
 def create_campaign_from_prospects(
@@ -173,26 +191,28 @@ def create_campaign_from_prospects(
     tiers: Optional[list[str]] = None, campaign_id: Optional[str] = None,
     domains: Optional[list[str]] = None,
 ) -> tuple[Campaign, list[dict[str, Any]]]:
-    """Select the configured top-N contactable, already-cached prospects and
-    create outreach_items for them. Returns `(campaign, excluded)`.
+    """Select the configured top-N already-cached prospects and create
+    outreach_items for them. Returns `(campaign, excluded)`.
 
-    A company with no usable contact email (``recipients``) never gets an item, whatever its
-    tier, score, qualification or place in a run's Top N; it is listed in `excluded`.
+    A company with no usable contact email still gets its item: it is created in
+    ``needs_review`` with no recipient ("Contact needed") and can neither be
+    approved nor sent until a contact is found or a person adds one
+    (``manual_contact``). Whether a company is prepared never depends on Hunter
+    having found an address. `excluded` is therefore always empty now; it stays in
+    the return value (and the API's ``excluded_no_contact``) for callers that read it.
 
     The Research run's Top-N selection decides who may be prepared: only a
     prospect Research advanced (`p.advanced`) is considered, and `domains`, when
     given, restricts the campaign to those cached prospects; `limit` (a
     send-budget ceiling) is not applied on top of that selection unless it is
-    passed explicitly. An item starts `pending` only with a verified (`valid`)
-    address, a personalized draft and research Research stands behind. An
-    unverified address, weak research (`needs_evidence_review`) or a generic
-    draft holds it in `needs_review` for a person.
+    passed explicitly. **Every new item starts in `needs_review` (Manual
+    Review)**, whatever its address, research or draft: a verified (`valid`)
+    address, a personalized draft and research Research stands behind only
+    mean nothing else holds it, and the card then says "Awaiting approval".
+    Only a person's explicit approval (`POST /items/{id}/approve`) moves an
+    item to `pending`; nothing in this module ever does.
 
-    `excluded` lists every tier-matching prospect with no usable contact email,
-    as `{"domain", "name", "tier"}`, so the caller can report it plainly instead
-    of the company just silently not appearing.
-
-    Ranking within the contactable pool is the *cached* score descending
+    Ranking within the pool is the *cached* score descending
     (Research's ranking is reused verbatim; this agent never re-scores).
     """
     sel = cfg.selection
@@ -207,7 +227,6 @@ def create_campaign_from_prospects(
     # import). A company cached any other way -- before the selection existed, or
     # outside it -- is never inferred to be authorized by its tier. (The synthetic
     # test campaign is built by `create_test_campaign`, not through here.)
-    tier_matching = prospects
     prospects = [p for p in prospects if p.advanced]
     if domains is not None:
         wanted = set(domains)
@@ -217,17 +236,11 @@ def create_campaign_from_prospects(
 
     # Already has a (non-failed) item in some campaign: never queue it twice.
     already = db.domains_with_existing_items(conn, [p.research_domain for p in prospects])
-    contactable = [p for p in prospects
-                   if recipients.status(p) != recipients.MISSING and p.research_domain not in already]
-    # Reported to the caller: tier-matching prospects there is nobody to write to.
-    excluded = [
-        {"domain": p.research_domain, "name": p.name or p.research_domain, "tier": p.tier}
-        for p in tier_matching
-        if recipients.status(p) == recipients.MISSING and (domains is None or p.research_domain in set(domains))
-    ]
+    eligible = [p for p in prospects if p.research_domain not in already]
+    excluded: list[dict[str, Any]] = []      # a missing contact never leaves a company out any more
 
-    contactable.sort(key=lambda p: p.score or 0, reverse=True)
-    top = contactable[:limit]
+    eligible.sort(key=lambda p: p.score or 0, reverse=True)
+    top = eligible[:limit]
 
     if not top:
         # Nothing cached for this run/tier selection yet -- the Dashboard
@@ -236,10 +249,9 @@ def create_campaign_from_prospects(
         # direct API call; either way, a zero-item campaign is never useful
         # and would just have to be deleted and redone.
         raise ValueError(
-            f"no contactable cached prospects for research_run_id={research_run_id!r} tiers={tiers!r} -- "
-            "every matching prospect needs a contact with a usable email (see contacts.discover_run on "
-            "the Research Agent), none have been imported yet, or none were advanced by a run's recorded "
-            "Top-N selection (a prospect cached before that selection existed must be re-imported)"
+            f"no eligible cached prospects for research_run_id={research_run_id!r} tiers={tiers!r} -- "
+            "none have been imported yet, every one already has an item in a campaign, or none were advanced by "
+            "a run's recorded Top-N selection (a prospect cached before that selection existed must be re-imported)"
         )
 
     campaign = db.get_campaign(conn, campaign_id) if campaign_id else None
@@ -275,13 +287,12 @@ def create_campaign_from_prospects(
 
     for p in top:
         draft = draft_message(cfg, p, learning_context=combined_context)
-        # Everything in `top` has a usable address. What can still hold it back:
-        # nothing to personalize from (a 'template_only' draft means every tier
-        # of draft_message failed, see personalize.py), research Research does not
-        # stand behind, or an address Hunter has not confirmed.
-        stage = ("pending" if recipients.status(p) == recipients.VALID and not p.needs_evidence_review
-                 and not recipients.recipient_unsuitable(p)
-                 and draft.personalized_from != "template_only" else "needs_review")
+        # Every new item waits in Manual Review for a person's approval, whatever it looks like. What else may
+        # hold it is shown on the card (``api._recipient_view``): no contact yet ("Contact needed"), an address
+        # Hunter has not confirmed, nothing to personalize from (a 'template_only' draft means every tier of
+        # draft_message failed, see personalize.py), research Research does not stand behind, or a recipient
+        # whose role is unrelated to hiring; with none of those it reads "Awaiting approval".
+        stage = "needs_review"
         item = OutreachItem(
             item_id=str(uuid.uuid4()),
             campaign_id=campaign.campaign_id,
@@ -291,7 +302,7 @@ def create_campaign_from_prospects(
             subject=draft.subject,
             body=draft.body,
             personalized_from=draft.personalized_from,
-            to_email=p.contact_email,
+            to_email=recipients.address(p),
         )
         db.create_item(conn, item)
 

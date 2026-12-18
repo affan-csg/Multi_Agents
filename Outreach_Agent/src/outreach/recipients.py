@@ -215,6 +215,33 @@ def best_contact(contacts: Iterable[dict[str, Any]]) -> dict[str, Any]:
     return max(candidates, key=rank_key) if candidates else {}
 
 
+def known_contacts(prospect: Optional[ImportedProspect]) -> list[dict[str, Any]]:
+    """Every contact cached with the company: what Research stored plus the people typed in by hand."""
+    if prospect is None:
+        return []
+    return [c for c in (prospect.raw_prospect or {}).get("contacts") or [] if isinstance(c, dict) and c.get("email")]
+
+
+def for_item(prospect: Optional[ImportedProspect], item: Any) -> Optional[ImportedProspect]:
+    """The company as ONE campaign item sees it: the item's own recipient in place of the company's default.
+
+    A company has a default contact (what the Prospects page shows) and each campaign item has the person its email
+    is written to. They start the same and a person can make them differ, so choosing a recipient in one campaign
+    never changes who another campaign writes to. The item's own address counts only while it is still one of the
+    company's usable contacts; an item with none, or whose person is gone, follows the company default as before
+    (and the send-time check holds it if that is not who the draft was prepared for)."""
+    own = getattr(item, "to_email", None)
+    if prospect is None or not own or same_address(own, prospect.contact_email):
+        return prospect
+    contact = next((c for c in known_contacts(prospect) if same_address(c.get("email"), own)), None)
+    if contact is None or not usable(contact.get("email"), contact.get("verification")):
+        return prospect
+    name = " ".join(x for x in (contact.get("first_name"), contact.get("last_name")) if x) or None
+    return prospect.model_copy(update={
+        "contact_email": contact["email"], "contact_name": name, "contact_position": contact.get("position"),
+        "contact_linkedin_url": contact.get("linkedin_url")})
+
+
 def prospect_contact(prospect: Optional[ImportedProspect]) -> dict[str, Any]:
     """The cached contact the prospect is written to: the one with its address when Research sent it with the
     prospect (it carries department and seniority), else what the prospect itself records."""
@@ -250,7 +277,8 @@ def _verification_note(verification: Any, usable_: bool) -> str:
     return "address not confirmed: a person must approve it before it is sent"
 
 
-def describe_contacts(contacts: Iterable[dict[str, Any]], current_email: Optional[str] = None) -> list[dict[str, Any]]:
+def describe_contacts(contacts: Iterable[dict[str, Any]], current_email: Optional[str] = None,
+                      default_email: Optional[str] = None) -> list[dict[str, Any]]:
     """Every contact of a company, best recipient first, each with why it ranks where it does.
 
     ``recommended`` marks the person the ranking would pick on its own; ``current`` the one now on the item.
@@ -278,6 +306,12 @@ def describe_contacts(contacts: Iterable[dict[str, Any]], current_email: Optiona
             "confidence": contact.get("confidence"),
             "source": contact.get("source") or "hunter",
             "found_at": contact.get("found_at"),
+            "manual": contact.get("source") == "manual",
+            "source_detail": contact.get("source_detail"),
+            "notes": contact.get("notes"),
+            "added_at": contact.get("added_at"),
+            "added_by": contact.get("added_by"),
+            "default": same_address(contact.get("email"), default_email) if default_email else False,
             "usable": ok,
             "send_ready": ok and _norm(contact.get("verification")) == VALID,
             "relevance": r.score,
@@ -288,6 +322,11 @@ def describe_contacts(contacts: Iterable[dict[str, Any]], current_email: Optiona
             "current": same_address(contact.get("email"), current_email),
         })
     return out
+
+
+def is_confirmed(verification: Any) -> bool:
+    """Hunter itself confirmed the address (``valid``). Nothing a person types is ever this."""
+    return _norm(verification) == VALID
 
 
 def same_address(a: Optional[str], b: Optional[str]) -> bool:

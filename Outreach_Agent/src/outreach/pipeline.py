@@ -68,7 +68,9 @@ def send_campaign(
         if on_progress:
             on_progress(i, len(items), item.research_domain)
 
-        prospect = db.get_prospect(conn, item.research_domain)
+        # The company as THIS campaign's email sees it: the item's own recipient, not the company's default (a
+        # person may have chosen different people in different campaigns).
+        prospect = recipients.for_item(db.get_prospect(conn, item.research_domain), item)
         if prospect is None or not prospect.has_contact:
             db.mark_failed(conn, item.item_id, "no cached prospect or contact email")
             stats.skipped += 1

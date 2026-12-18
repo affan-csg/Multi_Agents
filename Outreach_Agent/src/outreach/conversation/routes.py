@@ -17,7 +17,7 @@ from typing import Any, Optional
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
-from .. import db
+from .. import db, recipients
 from ..channels import SendError
 from ..config import load_config
 from ..db import utcnow
@@ -246,7 +246,7 @@ def draft_reply(item_id: str) -> dict[str, Any]:
             raise HTTPException(400, "no recipient address to reply to")
 
         from . import responder
-        prospect = db.get_prospect(conn, item.research_domain)
+        prospect = recipients.for_item(db.get_prospect(conn, item.research_domain), item)
         composed = responder.compose_reply(
             cfg, item, prospect, messages, latest, latest.intent or "unclear",
         )
@@ -322,7 +322,7 @@ def revise_draft(message_id: str, req: ReviseDraftRequest) -> dict[str, Any]:
         if not latest_inbound:
             raise HTTPException(400, "no inbound reply on this item for context")
 
-        prospect = db.get_prospect(conn, item.research_domain)
+        prospect = recipients.for_item(db.get_prospect(conn, item.research_domain), item)
         learning_ctx = None
         try:
             from ..learning.context import get_learning_context_summary
@@ -385,7 +385,7 @@ def redraft_draft(message_id: str) -> dict[str, Any]:
         if not latest_inbound:
             raise HTTPException(400, "no inbound reply on this item to draft an answer to")
 
-        prospect = db.get_prospect(conn, item.research_domain)
+        prospect = recipients.for_item(db.get_prospect(conn, item.research_domain), item)
         learning_ctx = None
         try:
             from ..learning.context import get_learning_context_summary

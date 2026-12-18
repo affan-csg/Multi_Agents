@@ -123,7 +123,7 @@ def test_a_held_company_hands_outreach_no_address(monkeypatch, require_contact_e
     assert [b["domain"] for b in blocked] == [DOMAIN]
     assert ADDRESS not in json.dumps(conn.tables, default=str).lower()
 
-    with pytest.raises(ValueError, match="no contactable"):
+    with pytest.raises(ValueError, match="no eligible cached prospects"):
         ingest.create_campaign_from_prospects(conn, cfg, research_run_id="new-run", tiers=["A", "B"])
     assert not conn.tables.get("outreach_items")
 

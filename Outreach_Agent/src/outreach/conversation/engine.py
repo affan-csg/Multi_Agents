@@ -35,7 +35,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Optional
 
-from .. import db
+from .. import db, recipients
 from ..config import Config
 from ..db import SupabaseConn, utcnow
 from ..models import (
@@ -230,7 +230,7 @@ def _process_inbound(
         return
 
     composed = responder.compose_reply(
-        cfg, item, db.get_prospect(conn, item.research_domain),
+        cfg, item, recipients.for_item(db.get_prospect(conn, item.research_domain), item),
         thread + [message], message, intent,
     )
     if composed is None:
@@ -465,7 +465,7 @@ def _run_followup(
                 previous.append(m.body)
 
     composed = responder.compose_followup(
-        cfg, fresh, db.get_prospect(conn, fresh.research_domain),
+        cfg, fresh, recipients.for_item(db.get_prospect(conn, fresh.research_domain), fresh),
         followup_number=number, max_followups=followup.total_followups(fresh_settings),
         previous_followups=previous, conversation_history=_history_text(thread),
     )

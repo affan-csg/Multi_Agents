@@ -63,23 +63,21 @@ def _codes(rows):
 # --- the decision ---------------------------------------------------------------
 
 @pytest.mark.parametrize("tier", ["A", "B"])
-def test_tier_ab_without_a_contact_email_never_advances(tier):
-    """No usable address: selection, tier and qualification do not move it on."""
+def test_tier_ab_without_a_contact_email_still_advances(tier):
+    """No usable address: selection, tier and qualification are not about it, so the company advances to Outreach
+    (where it waits in Manual Review as "Contact needed") and the missing contact is only a note."""
     got = _decide(tier)
 
-    assert got.ready is False and got.advanced is False
-    assert _codes(got.reasons) == {"no_contact_email"} and got.selection == "recorded"
-    # the other findings stay visible; they are not what holds it
-    assert {"not_qualified_in_run", "research_evidence_weak"} <= _codes(got.advisories)
-    assert "no_contact_email" not in _codes(got.advisories)
+    assert got.ready is True and got.advanced is True and got.reasons == [] and got.selection == "recorded"
+    assert {"not_qualified_in_run", "research_evidence_weak", "no_contact_email"} <= _codes(got.advisories)
 
 
 @pytest.mark.parametrize("tier", ["A", "B"])
-def test_a_missing_contact_is_the_one_thing_that_holds_a_selected_company(tier):
+def test_a_missing_contact_does_not_hold_a_selected_company_and_one_found_later_leaves_no_note(tier):
     got = _decide(tier, company=_strong_company(), qualification=QUALIFICATION, contacts=[])
-    assert not got.ready and _codes(got.reasons) == {"no_contact_email"} and got.advisories == []
-    # found later: the same selection lets it through
-    assert _decide(tier, company=_strong_company(), qualification=QUALIFICATION, contacts=CONTACTS).advanced
+    assert got.ready and got.advanced and got.reasons == [] and _codes(got.advisories) == {"no_contact_email"}
+    found = _decide(tier, company=_strong_company(), qualification=QUALIFICATION, contacts=CONTACTS)
+    assert found.advanced and found.advisories == []
 
 
 @pytest.mark.parametrize("contact", [
@@ -89,7 +87,7 @@ def test_a_missing_contact_is_the_one_thing_that_holds_a_selected_company(tier):
 ])
 def test_an_unusable_address_is_the_same_as_none(contact):
     got = _decide("A", company=_strong_company(), qualification=QUALIFICATION, contacts=[contact])
-    assert not got.ready and _codes(got.reasons) == {"no_contact_email"}
+    assert got.ready and got.reasons == [] and _codes(got.advisories) == {"no_contact_email"}
 
 
 @pytest.mark.parametrize("verification", ["valid", "accept_all", "unknown", None])
@@ -137,8 +135,8 @@ def test_tier_ab_beyond_the_cap_does_not_advance(tier):
     """Not selected: the full readiness rule applies, whatever the tier."""
     got = _decide(tier, selected=False)
     assert got.ready is False and got.advanced is False
-    assert {"no_contact_email", "not_qualified_in_run"} <= _codes(got.reasons)
-    # Weak research stays visible as an advisory; it is not what holds the company.
+    assert "not_qualified_in_run" in _codes(got.reasons) and "no_contact_email" not in _codes(got.reasons)
+    # Weak research (and a missing contact) stay visible as advisories; they are not what holds the company.
     assert {"research_coverage_low", "research_evidence_weak"} <= _codes(got.advisories)
     assert not {"research_coverage_low", "research_evidence_weak"} & _codes(got.reasons)
     assert _decide(tier, company=_strong_company(), qualification=QUALIFICATION,
@@ -161,7 +159,7 @@ def test_a_fully_ready_tier_ab_company_carries_no_advisories():
 def test_lower_tiers_keep_the_full_readiness_rule(tier):
     got = _decide(tier)
     assert got.ready is False
-    assert {"no_contact_email", "not_qualified_in_run"} <= _codes(got.reasons)
+    assert "not_qualified_in_run" in _codes(got.reasons) and "no_contact_email" not in _codes(got.reasons)
     assert "research_evidence_weak" in _codes(got.advisories) and "research_evidence_weak" not in _codes(got.reasons)
     assert _decide(tier, company=_strong_company(), qualification=QUALIFICATION, contacts=CONTACTS).ready
 
@@ -199,7 +197,7 @@ def test_strong_research_with_a_contact_needs_no_review(tier):
 def test_a_missing_contact_or_qualification_alone_is_not_weak_research(tier):
     no_contact = _decide(tier, company=_strong_company(), qualification=QUALIFICATION, contacts=[])
     unqualified = _decide(tier, company=_strong_company(), qualification=None, contacts=CONTACTS)
-    assert not no_contact.ready and unqualified.ready
+    assert no_contact.ready and unqualified.ready          # neither holds a selected company
     assert no_contact.review_required is False and unqualified.review_required is False
 
 
@@ -232,7 +230,7 @@ def test_advancing_does_not_touch_the_stored_research_or_the_tier():
     got = handoff.decide(None, run_id="run-78", company=company, score_row=score,
                          qualification=None, contacts=[], selected=True)
 
-    assert not got.ready   # no address: held, and nothing about the research is rewritten
+    assert got.ready       # no address is no reason to hold it; and nothing about the research is rewritten
     assert json.dumps(company.model_dump(mode="json"), sort_keys=True, default=str) == before
     assert json.dumps(score, sort_keys=True) == score_before
     # the weak fact is still reported as weak, never relabelled as verified
@@ -240,6 +238,13 @@ def test_advancing_does_not_touch_the_stored_research_or_the_tier():
 
 
 # --- contacts leave with an advancing company --------------------------------------
+
+def test_a_selected_company_with_no_contact_is_released_with_nothing_to_hand_over():
+    released = handoff.release(None, run_id="run-78", company=_strong_company(), score_row=_score("B"),
+                               qualification=QUALIFICATION, contacts=[], selected=True)
+    assert released.decision.ready and released.decision.advanced
+    assert released.contacts == [] and released.blocked is None           # nothing is withheld, nothing invented
+
 
 def test_a_tier_a_company_releases_its_stored_contacts_despite_weak_evidence():
     released = handoff.release(None, run_id="run-78", company=_weak_company(), score_row=_score("A"),

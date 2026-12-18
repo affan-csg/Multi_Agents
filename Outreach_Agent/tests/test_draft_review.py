@@ -1,9 +1,10 @@
-"""A held draft whose personalization a person fixed leaves review -- and only then.
+"""Fixing a held draft is reported -- and never approves it.
 
 An item sits in ``needs_review`` for independent reasons (recipient, research, personalization). An edit
-(an instruction sent to /revise, text saved by hand, a re-check) settles only the last, through one rule
-(``draft_review``): a real, company-specific message, nothing else holding the item. Moving to ``pending``
-sends nothing; the final send gate stays as it was.
+(an instruction sent to /revise, text saved by hand, a re-check) is judged by one rule (``draft_review``): a
+real, company-specific message. The verdict and what else still holds the item are reported, but **the item
+never moves**: only a person's explicit approval (``POST /items/{id}/approve``) puts it in ``pending``.
+The final send gate stays as it was.
 """
 
 from __future__ import annotations
@@ -74,23 +75,26 @@ def _save(item_id: str, subject: str = PATHAI_SUBJECT, body: str = PATHAI_BODY) 
 
 # --- the PathAI case ---------------------------------------------------------------------------------
 
-def test_pathai_manual_edit_moves_the_held_draft_to_pending(conn, monkeypatch):
+def test_pathai_manual_edit_is_resolved_but_the_item_stays_in_review(conn, monkeypatch):
+    """The PathAI card: a hand-written, company-specific email on a Hunter-valid address with strong research.
+    Every hold is cleared and it still does NOT move: a person approves it."""
     sent = _sent(monkeypatch)
     item_id = _setup(conn, monkeypatch)
 
     result = _save(item_id)
 
-    assert result["stage"] == "pending" and result["promoted"] is True
-    assert result["personalization"] == "resolved"
-    assert result["hold_reasons"] == [] and result["send_blocked"] is False
+    assert result["stage"] == "needs_review" and result["promoted"] is False
+    assert result["personalization"] == "resolved" and result["still_held_for"] == []
+    assert result["send_blocked"] is False
     item = db.get_item(conn, item_id)
-    assert item.stage == "pending"
+    assert item.stage == "needs_review"
     assert (item.subject, item.body) == (PATHAI_SUBJECT, PATHAI_BODY)
     assert item.personalized_from == "manual_edit"
-    assert sent == []   # Pending is not sending
+    assert item.to_email == "dana@pathai.com"
+    assert sent == []
 
 
-def test_pathai_instruction_edit_through_revise_moves_it_too(conn, monkeypatch):
+def test_pathai_instruction_edit_through_revise_stays_in_review_too(conn, monkeypatch):
     sent = _sent(monkeypatch)
     item_id = _setup(conn, monkeypatch)
     monkeypatch.setattr(api.personalize, "revise_message", lambda cfg, p, **k: DraftedMessage(
@@ -98,30 +102,31 @@ def test_pathai_instruction_edit_through_revise_moves_it_too(conn, monkeypatch):
 
     result = api.revise_item(item_id, api.ReviseRequest(instruction="write it about their pathology work"))
 
-    assert result["stage"] == "pending" and result["promoted"] is True
-    assert db.get_item(conn, item_id).stage == "pending"
+    assert result["stage"] == "needs_review" and result["promoted"] is False
+    assert result["personalization"] == "resolved"
+    assert db.get_item(conn, item_id).stage == "needs_review"
     assert sent == []
 
 
-def test_the_move_is_in_the_audit_trail(conn, monkeypatch):
+def test_an_edit_leaves_no_stage_change_in_the_audit_trail(conn, monkeypatch):
     item_id = _setup(conn, monkeypatch)
     _save(item_id)
 
     events = db.list_events(conn, item_id)
-    moves = [e for e in events if e.event_type == "stage_change"]
-    assert [(e.from_stage, e.to_stage) for e in moves] == [("needs_review", "pending")]
-    assert moves[0].actor == "system"
-    assert moves[0].detail["reason"] == "personalization resolved by an edit"
-    assert moves[0].detail["trigger"] == "manual" and moves[0].detail["recipient"] == "dana@pathai.com"
+    assert [e for e in events if e.event_type == "stage_change"] == []
     edits = [e for e in events if e.event_type == draft_review.EDIT_EVENT]
     assert len(edits) == 1 and edits[0].detail["personalization"] == "resolved"
-    assert events.index(edits[0]) < events.index(moves[0])   # the edit, then the move it caused
+    assert edits[0].actor == "user" and edits[0].to_stage == "needs_review"
 
 
-def test_a_valid_edit_never_sends_and_the_final_gate_still_holds(conn, monkeypatch):
+def test_only_a_persons_approval_moves_it_and_the_final_gate_still_holds(conn, monkeypatch):
     sent = _sent(monkeypatch)
     item_id = _setup(conn, monkeypatch)
     _save(item_id)
+    assert db.get_item(conn, item_id).stage == "needs_review"
+    api.approve_item(item_id)                                   # the person's explicit approval
+    moves = [e for e in db.list_events(conn, item_id) if e.event_type == "stage_change"]
+    assert [(e.from_stage, e.to_stage, e.actor) for e in moves] == [("needs_review", "pending", "user")]
     assert db.get_item(conn, item_id).stage == "pending"
     # Hunter now says the address is invalid: the check before the email still refuses it.
     db.upsert_prospect(conn, _prospect(verification="invalid"))
@@ -283,19 +288,36 @@ def test_an_item_held_for_something_else_is_not_moved_by_any_edit(conn, monkeypa
     assert db.get_item(conn, item_id).stage == "needs_review"
 
 
-def test_an_edit_to_a_pending_item_keeps_it_pending_and_records_nothing_else(conn, monkeypatch):
+def test_an_edit_to_an_approved_pending_item_sends_it_back_to_review(conn, monkeypatch):
+    sent = _sent(monkeypatch)
     item_id = _setup(conn, monkeypatch, stage="pending", personalized_from="pain_summary", body=PATHAI_BODY,
                      subject=PATHAI_SUBJECT)
 
     result = _save(item_id, subject="A tighter subject about PathAI")
 
-    assert result["stage"] == "pending" and result["promoted"] is False
+    assert result["stage"] == "needs_review" and result["returned_to_review"] is True and result["promoted"] is False
+    item = db.get_item(conn, item_id)
+    assert item.stage == "needs_review" and item.subject == "A tighter subject about PathAI"
+    moves = [(e.from_stage, e.to_stage, e.actor, e.detail.get("edited_after_approval"))
+             for e in db.list_events(conn, item_id) if e.event_type == "stage_change"]
+    assert moves == [("pending", "needs_review", "system", True)]
+    pipeline.send_campaign(conn, load_config(), "camp1")
+    assert sent == []                                            # it needs approving again before it can go
+
+
+def test_saving_the_same_text_leaves_an_approved_item_pending(conn, monkeypatch):
+    item_id = _setup(conn, monkeypatch, stage="pending", personalized_from="pain_summary", body=PATHAI_BODY,
+                     subject=PATHAI_SUBJECT)
+
+    result = _save(item_id)                                      # identical subject and body
+
+    assert result["stage"] == "pending" and result["returned_to_review"] is False
     assert [e.event_type for e in db.list_events(conn, item_id)] == [draft_review.EDIT_EVENT]
 
 
 # --- a first failed edit, then a good one ------------------------------------------------------------
 
-def test_a_second_edit_that_fixes_it_moves_the_item(conn, monkeypatch):
+def test_a_second_edit_that_fixes_it_is_resolved_and_still_waits_for_approval(conn, monkeypatch):
     item_id = _setup(conn, monkeypatch)
     generic = personalize._fallback_template(_prospect(), SIGNATURE)
     first = _save(item_id, generic.subject, generic.body)
@@ -305,7 +327,9 @@ def test_a_second_edit_that_fixes_it_moves_the_item(conn, monkeypatch):
 
     second = _save(item_id)
 
-    assert second["stage"] == "pending" and second["promoted"] is True
+    assert second["stage"] == "needs_review" and second["promoted"] is False
+    assert second["personalization"] == "resolved"
+    assert db.get_item(conn, item_id).stage == "needs_review"
     edits = [e for e in db.list_events(conn, item_id) if e.event_type == draft_review.EDIT_EVENT]
     assert [e.detail["personalization"] for e in edits] == ["unresolved", "resolved"]
 
@@ -322,15 +346,16 @@ def test_an_edited_draft_is_not_overwritten_by_the_bulk_redraft(conn, monkeypatc
 
 # --- cards edited before this check existed ----------------------------------------------------------
 
-def test_a_card_a_person_already_fixed_moves_on_a_recheck(conn, monkeypatch):
+def test_a_card_a_person_already_fixed_is_reported_resolved_by_a_recheck_and_stays(conn, monkeypatch):
     """Like the PathAI card on the board today: edited by instruction, nothing was recorded."""
     sent = _sent(monkeypatch)
     item_id = _setup(conn, monkeypatch, personalized_from="revision", subject=PATHAI_SUBJECT, body=PATHAI_BODY)
 
     result = api.recheck_draft(item_id)
 
-    assert result["stage"] == "pending" and result["promoted"] is True
-    assert db.get_item(conn, item_id).stage == "pending"
+    assert result["stage"] == "needs_review" and result["promoted"] is False
+    assert result["personalization"] == "resolved"
+    assert db.get_item(conn, item_id).stage == "needs_review"
     assert (db.get_item(conn, item_id).subject, db.get_item(conn, item_id).body) == (PATHAI_SUBJECT, PATHAI_BODY)
     assert sent == []
 

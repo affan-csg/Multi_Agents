@@ -9,6 +9,7 @@ company is untouched in both, history that must stay is still there, and nothing
 from __future__ import annotations
 
 import importlib.util
+import sys
 from datetime import datetime
 from pathlib import Path
 
@@ -21,7 +22,11 @@ from csg.outreach_client import OutreachClient
 from outreach import api as outreach_api
 from outreach import db as outreach_db
 from outreach.models import Campaign, ImportedProspect, OutreachEvent, OutreachItem
-from test_delete_company import CascadingConn, seed
+
+# Research's own test helpers (its in-memory database with cascades, and the seed rows). This test lives in
+# Server/tests because it needs both agents installed; Research's CI installs only Research.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "Research_Agent" / "tests"))
+from test_delete_company import CascadingConn, seed  # noqa: E402
 
 NOW = datetime(2026, 12, 1, 12, 0, 0)
 

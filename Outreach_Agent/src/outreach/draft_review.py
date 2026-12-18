@@ -1,4 +1,4 @@
-"""After a person edits a held draft: is it really personalized now, and may it leave review?
+"""After a person edits a held draft: is it really personalized now, and what still holds it?
 
 One place for the rule, so every way of editing a draft (an instruction sent to /revise, text typed
 and saved by hand, a re-check of what is already there) behaves the same.
@@ -9,12 +9,18 @@ static fallback template, ``personalized_from == "template_only"``). An edit can
 
 * the edited message is checked (``check``): a real subject and body, no unresolved placeholder, not the
   fallback template with names filled in, and company-specific content taken from what Research knows;
-* only when the item was held for personalization, that check passes, and nothing else holds it, the
-  item moves to ``pending`` -- the same state campaign creation gives a draft that clears every gate;
-* any other reason keeps it in ``needs_review`` exactly as before.
+* the result is recorded and reported (``Settled``): whether personalization is resolved and which other
+  holds remain (``other_holds``), so a person can see what is left before deciding;
+* **the item never moves forward.** Saving, revising, re-checking or redrafting an email never approves it and
+  never moves it to ``pending``: only a person's explicit approval does (``POST /items/{id}/approve``, which
+  still requires a usable address and records which one was approved). An edit that clears every hold
+  leaves the item in ``needs_review``, ready for that approval;
+* **an approved email that is edited goes back.** An item already in ``pending`` whose subject or body is
+  changed by any of these routes returns to ``needs_review`` (``send_back_if_edited``) and needs approving
+  again: what was approved is not what would be sent. Saving the same text changes nothing.
 
-Moving to ``pending`` sends nothing: ``pipeline.send_campaign`` still repeats the recipient check for
-every item immediately before its email (``recipients.send_block``), and only a person starts a send.
+``pipeline.send_campaign`` still repeats the recipient check for every item immediately before its
+email (``recipients.send_block``), and only a person starts a send.
 """
 
 from __future__ import annotations
@@ -98,16 +104,19 @@ class Verdict:
 
 @dataclass
 class Settled:
-    """What an edit changed about the item's place, for the response and the Dashboard."""
+    """What an edit found out about the item, for the response and the Dashboard. ``promoted`` is always
+    False: an edit never moves an item (the field stays so older clients keep reading the same answer)."""
     stage: str
     promoted: bool = False
+    returned_to_review: bool = False             # an approved (pending) email was edited: it needs approving again
     personalization: str = "not_applicable"      # resolved | unresolved | not_applicable
     problems: list[str] = field(default_factory=list)
     still_held_for: list[str] = field(default_factory=list)
     specifics: list[str] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:
-        return {"stage": self.stage, "promoted": self.promoted, "personalization": self.personalization,
+        return {"stage": self.stage, "promoted": self.promoted, "returned_to_review": self.returned_to_review,
+                "personalization": self.personalization,
                 "problems": self.problems, "problem_messages": [PROBLEMS.get(p, p) for p in self.problems],
                 "still_held_for": self.still_held_for}
 
@@ -237,6 +246,7 @@ def other_holds(item: Any, prospect: Optional[ImportedProspect]) -> list[str]:
     """Every independent reason, besides personalization, the item must stay in review. Empty means nothing
     else holds it. Same reasons the board shows (``api._recipient_view``)."""
     holds: list[str] = []
+    prospect = recipients.for_item(prospect, item)
     reason = recipients.recipient_reason(prospect)
     if reason:
         holds.append(reason)
@@ -262,14 +272,38 @@ def _record_edit(conn: Any, item_id: str, *, source: str, personalization: str, 
     ))
 
 
+def send_back_if_edited(conn: Any, item: Any, *, subject: Optional[str], body: Optional[str], source: str) -> bool:
+    """Take an approved (``pending``, unsent) email back to ``needs_review`` when its subject or body is being
+    changed, so a person approves what will actually be sent. ``item`` is the item as it was BEFORE the edit.
+    Saving identical text is not an edit. The old approval stays in the history; a new one is needed (the
+    recipient and its verification are re-checked then). Returns whether it moved. Never sends."""
+    if getattr(item, "stage", None) != "pending" or getattr(item, "sent_at", None) is not None:
+        return False
+    same = (subject or "").strip() == (item.subject or "").strip() and (body or "").strip() == (item.body or "").strip()
+    if same:
+        return False
+    db.set_stage(conn, item.item_id, "needs_review", actor="system", detail={
+        "reason": "the approved email was edited; it needs approving again", "trigger": source,
+        "edited_after_approval": True})
+    return True
+
+
 def settle_after_edit(
     conn: Any, cfg: Config, item: Any, prospect: Optional[ImportedProspect], *,
     subject: Optional[str], body: Optional[str], source: str,
 ) -> Settled:
-    """Record an edit and, when it cleared the only reason the item was held, move it to ``pending``.
+    """Record an edit and say whether it cleared personalization and what else still holds the item.
+    The item is never moved to ``pending`` here, whatever the edit says (a person approves it); an
+    approved (``pending``) item whose text was changed goes back to ``needs_review``.
 
     ``item`` is the item as it was BEFORE the edit; the new ``subject``/``body`` are already stored (or, for
-    a re-check, are what is stored). Returns where the item is now. Never sends anything."""
+    a re-check, are what is stored). Never approves, never changes the stage and never sends anything."""
+    prospect = recipients.for_item(prospect, item)          # judged against this campaign's own recipient
+    if send_back_if_edited(conn, item, subject=subject, body=body, source=source):
+        holds = other_holds(item, prospect)
+        _record_edit(conn, item.item_id, source=source, personalization="not_applicable", problems=[],
+                     still_held_for=holds, stage="needs_review")
+        return Settled(stage="needs_review", returned_to_review=True, still_held_for=holds)
     events = db.list_events(conn, item.item_id)
     if not held_for_personalization(item, events):
         _record_edit(conn, item.item_id, source=source, personalization="not_applicable", problems=[],
@@ -287,14 +321,7 @@ def settle_after_edit(
     holds = other_holds(item, prospect)
     _record_edit(conn, item.item_id, source=source, personalization="resolved", problems=[],
                  still_held_for=holds, stage=item.stage)
-    if holds:
-        return Settled(stage=item.stage, personalization="resolved", still_held_for=holds,
-                       specifics=list(verdict.specifics))
-
-    recipient = recipients.address(prospect)
-    if not item.to_email:
-        db.update_item_fields(conn, item.item_id, to_email=recipient)
-    db.set_stage(conn, item.item_id, "pending", actor="system", detail={
-        "reason": "personalization resolved by an edit", "trigger": source, "recipient": recipient,
-        "specifics": list(verdict.specifics)})
-    return Settled(stage="pending", promoted=True, personalization="resolved", specifics=list(verdict.specifics))
+    # Nothing else holds it either: it stays in ``needs_review`` for a person to approve. No stage change, no
+    # recipient written, no ``pending`` -- a person's approval is the only way in.
+    return Settled(stage=item.stage, personalization="resolved", still_held_for=holds,
+                   specifics=list(verdict.specifics))

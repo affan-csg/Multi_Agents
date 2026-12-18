@@ -116,7 +116,7 @@ def test_a_valid_senior_recruiter_replaces_a_benefits_manager_on_import(world):
     prospect = db.get_prospect(world.conn, D)
     assert prospect.contact_email == VALID_RECRUITER["email"]
     assert prospect.contact_position == "Senior Recruiter"
-    assert world.campaign().stage == "pending"
+    assert world.campaign().stage == "needs_review"           # a person approves it; the address is only verified
 
 
 def test_every_recommendation_comes_with_a_reason():
@@ -135,8 +135,9 @@ def test_invalid_and_disposable_addresses_are_never_chosen_or_imported(world):
     dead = person("dead@acme.example", "Head of Talent Acquisition", verification="invalid")
     temp = person("temp@acme.example", "Head of Talent Acquisition", verification="disposable")
     imported, excluded = world.imports(dead, temp)
-    assert imported == [] and [e["domain"] for e in excluded] == [D]
-    assert db.get_prospect(world.conn, D) is None
+    # the company is still imported (no contact never stops it), but neither address is ever chosen
+    assert [p.research_domain for p in imported] == [D] and excluded == []
+    assert db.get_prospect(world.conn, D).contact_email is None
     assert recipients.best_contact([dead, temp]) == {}
 
 
@@ -157,7 +158,8 @@ def test_a_confirmed_address_of_an_unrelated_role_is_not_send_ready(world):
 
 def test_a_role_that_is_simply_unknown_is_not_called_unsuitable(world):
     world.imports(person("p@acme.example", None))
-    assert world.campaign().stage == "pending"
+    item = world.campaign()
+    assert item.stage == "needs_review" and "unsuitable_recipient" not in api.campaign_items(item.campaign_id)[0]["hold_reasons"]
 
 
 # --- 4 to 10: changing the recipient ------------------------------------------------------------------------
@@ -231,7 +233,8 @@ def test_a_recipient_change_never_promotes_or_sends(world):
 def test_a_valid_new_address_still_waits_for_a_person(world):
     world.imports(BENEFITS, VALID_RECRUITER, TA_DIRECTOR)
     item = world.campaign()
-    assert item.stage == "pending" and item.to_email == TA_DIRECTOR["email"]   # valid + suitable at import
+    assert item.stage == "needs_review" and item.to_email == TA_DIRECTOR["email"]   # valid + suitable at import
+    db.set_stage(world.conn, item.item_id, "pending", actor="user", detail={"recipient": TA_DIRECTOR["email"]})   # a person approved it
     recipient_change.change_recipient(world.conn, item.item_id, VALID_RECRUITER["email"], actor="user")
     after = db.get_item(world.conn, item.item_id)
     assert after.to_email == VALID_RECRUITER["email"]

@@ -5,8 +5,11 @@ existing campaign item agree on that person, without creating anything new:
 
 * only an unsent item (``needs_review`` or ``pending``) can change; the new address must be one of the contacts
   Research stored for the company, and one that can be written to at all;
-* the prospect keeps the choice (``raw_prospect["recipient_override"]``) so a later re-import does not undo it;
-* the item's address and the greeting follow; the draft as it was before is kept in the audit event;
+* the prospect keeps the choice (``raw_prospect["recipient_override"]``) so a later re-import does not undo it, and it
+  becomes the company's default contact (what the Prospects page shows). The record of who was chosen when is kept
+  (``raw_prospect["contact_history"]``);
+* the item's address and the greeting follow; the draft as it was before is kept in the audit event. No other
+  campaign's item changes: each item has its own recipient (``recipients.for_item``);
 * an approval belongs to one address, so the new recipient starts unapproved, and the item is always put
   into ``needs_review``. It is never moved to ``pending`` and nothing is sent: a person approves it afterwards,
   exactly as for any other held draft.
@@ -24,6 +27,8 @@ from .models import ImportedProspect, OutreachEvent, OutreachItem
 
 EVENT = "recipient_change"
 UNSENT = ("needs_review", "pending")
+HISTORY = "contact_history"
+HISTORY_LIMIT = 100
 
 
 class RecipientChangeError(Exception):
@@ -47,6 +52,32 @@ def cached_contacts(prospect: Optional[ImportedProspect]) -> list[dict[str, Any]
                  "position": prospect.contact_position, "linkedin_url": prospect.contact_linkedin_url,
                  "verification": None}]
     return []
+
+
+def record_history(raw: dict[str, Any], now: Any, actor: str, kind: str, **fields: Any) -> list[dict[str, Any]]:
+    """The company's record of contact changes with one more entry (nothing is ever removed from it)."""
+    entries = [h for h in (raw.get(HISTORY) or []) if isinstance(h, dict)]
+    entries.append({"at": db._iso(now), "by": actor, "kind": kind, **{k: v for k, v in fields.items() if v is not None}})
+    return entries[-HISTORY_LIMIT:]
+
+
+def make_default(prospect: ImportedProspect, chosen: dict[str, Any], now: Any, actor: str, *, kind: str,
+                 item: Optional[OutreachItem] = None, note: Optional[str] = None) -> ImportedProspect:
+    """The prospect with ``chosen`` as the company's default contact, the person's choice remembered so a re-import
+    keeps it, and the change recorded. Works on a copy; the caller stores it."""
+    out = prospect.model_copy(deep=True)
+    previous = out.contact_email
+    out.contact_email = chosen["email"]
+    out.contact_name = _full_name(chosen)
+    out.contact_position = chosen.get("position")
+    out.contact_linkedin_url = chosen.get("linkedin_url")
+    raw = dict(out.raw_prospect or {})
+    raw["recipient_override"] = {"email": chosen["email"], "previous_email": previous, "by": actor,
+                                 "at": db._iso(now), **({"note": note} if note else {})}
+    raw[HISTORY] = record_history(raw, now, actor, kind, email=chosen["email"], previous_email=previous,
+                                  item_id=item.item_id if item else None, campaign_id=item.campaign_id if item else None)
+    out.raw_prospect = raw
+    return out
 
 
 def swap_greeting(body: Optional[str], old_first: Optional[str], new_first: Optional[str]) -> tuple[Optional[str], bool]:
@@ -82,26 +113,21 @@ def change_recipient(conn: Any, item_id: str, email: str, *, actor: str = "user"
     if not recipients.usable(chosen.get("email"), chosen.get("verification")):
         raise RecipientChangeError("that address cannot be written to (it is invalid or disposable)")
 
-    previous_email = prospect.contact_email
+    # who this campaign's email was written to until now (its own recipient, else the company default)
+    seen = recipients.for_item(prospect, item)
+    previous_email = seen.contact_email if seen else None
     previous = next((c for c in contacts if recipients.same_address(c.get("email"), previous_email)), None) or {
-        "email": previous_email, "position": prospect.contact_position,
-        "first_name": (prospect.contact_name or "").split(" ")[0] or None}
+        "email": previous_email, "position": seen.contact_position if seen else None,
+        "first_name": ((seen.contact_name if seen else None) or "").split(" ")[0] or None}
     same = recipients.same_address(previous_email, chosen["email"]) and recipients.same_address(item.to_email, chosen["email"])
     if same:
         return {"changed": False, "item_id": item_id, "recipient": chosen["email"], "stage": item.stage,
                 "greeting_updated": False}
 
     now = db.utcnow()
-    # 1. the prospect: the new contact, and the person's choice so that a re-import keeps it
-    override = {"email": chosen["email"], "previous_email": previous_email, "by": actor, "at": db._iso(now),
-                **({"note": note} if note else {})}
-    changed_prospect = prospect.model_copy(deep=True)
-    changed_prospect.contact_email = chosen["email"]
-    changed_prospect.contact_name = _full_name(chosen)
-    changed_prospect.contact_position = chosen.get("position")
-    changed_prospect.contact_linkedin_url = chosen.get("linkedin_url")
-    changed_prospect.raw_prospect = {**(prospect.raw_prospect or {}), "recipient_override": override}
-    db.upsert_prospect(conn, changed_prospect)
+    # 1. the prospect: the choice becomes the company default too (the Prospects page shows it), kept across
+    #    re-imports and recorded; other campaigns' items keep their own recipients
+    db.upsert_prospect(conn, make_default(prospect, chosen, now, actor, kind="recipient_changed", item=item, note=note))
 
     # 2. the item: the address, and the greeting (the draft before is kept in the audit event)
     body, greeting_updated = swap_greeting(item.body, previous.get("first_name"), chosen.get("first_name"))

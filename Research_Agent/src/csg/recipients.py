@@ -1,7 +1,8 @@
 """Which stored contacts can be written to at all.
 
-A company with no usable address is kept in the research results, with its score, tier and run
-associations, but does not go on to Outreach until one is found (``handoff.decide``).
+A company with no usable address is kept in the research results with its score, tier and run
+associations and goes on to Outreach like any other selected company; there it waits in Manual Review as
+"Contact needed" until a contact is found or a person types one in (``handoff.decide`` notes it, never holds).
 
 Usable means an address of a plausible shape that the provider has not called dead. Whether it is
 *verified* is a separate question that Outreach answers: anything short of ``valid`` waits there for a

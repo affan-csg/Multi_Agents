@@ -45,19 +45,19 @@ def _items(conn):
 @pytest.mark.parametrize("tier", ["A", "B"])
 def test_an_unstamped_cached_prospect_cannot_enter_a_runless_campaign(conn, tier):
     _cache(conn, "old.example", tier, stamped=False)
-    with pytest.raises(ValueError, match="no contactable cached prospects"):
+    with pytest.raises(ValueError, match="no eligible cached prospects"):
         ingest.create_campaign_from_prospects(conn, load_config(), tiers=["A", "B"])
     assert db.list_items(conn) == [] and db.list_campaigns(conn) == []
 
 
-def test_only_the_stamped_prospects_enter_a_runless_campaign_and_stay_pending(conn):
+def test_only_the_stamped_prospects_enter_a_runless_campaign_and_wait_for_approval(conn):
     _cache(conn, "selected.example", "A", stamped=True, score=70)
     _cache(conn, "old-high.example", "A", stamped=False, score=99)       # outranks it, still not admitted
     _cache(conn, "old-b.example", "B", stamped=False, score=90)
     campaign, _ = ingest.create_campaign_from_prospects(conn, load_config(), tiers=["A", "B"])
     items = _items(conn)
     assert set(items) == {"selected.example"}
-    assert items["selected.example"].stage == "pending" and items["selected.example"].to_email == "pat@selected.example"
+    assert items["selected.example"].stage == "needs_review" and items["selected.example"].to_email == "pat@selected.example"
 
 
 def test_unstamped_prospects_are_not_admitted_by_naming_them_in_domains(conn):
@@ -67,12 +67,15 @@ def test_unstamped_prospects_are_not_admitted_by_naming_them_in_domains(conn):
     assert db.list_items(conn) == []
 
 
-def test_a_contactless_unstamped_prospect_is_reported_not_prepared(conn):
+def test_a_contactless_unstamped_prospect_is_not_prepared_but_a_contactless_stamped_one_is(conn):
     _cache(conn, "selected.example", "A", stamped=True)
+    _cache(conn, "selected-nocontact.example", "A", stamped=True, contact=False)
     _cache(conn, "old-nocontact.example", "A", stamped=False, contact=False)
     _, excluded = ingest.create_campaign_from_prospects(conn, load_config(), tiers=["A"])
-    assert set(_items(conn)) == {"selected.example"}
-    assert [e["domain"] for e in excluded] == ["old-nocontact.example"]
+    items = _items(conn)
+    assert set(items) == {"selected.example", "selected-nocontact.example"}      # the stamp decides, not the contact
+    assert items["selected-nocontact.example"].stage == "needs_review" and items["selected-nocontact.example"].to_email is None
+    assert excluded == []
 
 
 def test_the_stamp_is_not_inferred_from_tier_or_score(conn):
@@ -89,7 +92,7 @@ def test_the_api_refuses_a_runless_campaign_over_unstamped_cached_prospects(conn
     _cache(conn, "old-b.example", "B", stamped=False)
     with pytest.raises(HTTPException) as err:
         api.create_campaign(api.CampaignCreateRequest(tiers=["A", "B"]))
-    assert err.value.status_code == 400 and "no contactable cached prospects" in str(err.value.detail)
+    assert err.value.status_code == 400 and "no eligible cached prospects" in str(err.value.detail)
     assert db.list_items(conn) == [] and db.list_campaigns(conn) == []
 
 
@@ -112,7 +115,7 @@ def test_the_cli_refuses_a_runless_campaign_over_unstamped_cached_prospects(conn
     _cache(conn, "old.example", "A", stamped=False)
     result = CliRunner().invoke(cli.app, ["campaign", "create", "--tiers", "A,B"])
     assert result.exit_code != 0 and isinstance(result.exception, ValueError)
-    assert "no contactable cached prospects" in str(result.exception)
+    assert "no eligible cached prospects" in str(result.exception)
     assert db.list_items(conn) == []
 
 

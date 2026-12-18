@@ -54,7 +54,7 @@ def _detail(domain, *, ready, contact):
             "outreach_ready": contact, "handoff": {"ready": ready, "advanced": ready, "reasons": [], "advisories": []}}
 
 
-def test_selection_keeps_every_company_research_hands_over_and_reports_the_rest():
+def test_the_client_keeps_every_company_research_hands_over_contact_or_not_and_reports_the_rest():
     rows = [
         {"domain": "a-no-contact.com", "tier": "A", "score": 90},
         {"domain": "b-no-contact.com", "tier": "B", "score": 80},
@@ -71,9 +71,10 @@ def test_selection_keeps_every_company_research_hands_over_and_reports_the_rest(
 
     kept, excluded = client.qualified_prospects("run-9", tiers=["A", "B", "C"])
 
-    # even a company Research reports ready is not imported without an address
-    assert [d["company"]["domain"] for d in kept] == ["c-contact.com"]
-    assert [e["domain"] for e in excluded] == ["a-no-contact.com", "b-no-contact.com", "c-no-contact.com"]
+    # Research decides who is handed over; a missing address is no part of it, so a company it reports ready
+    # is imported with or without one, and only the one it holds back is reported as left out
+    assert [d["company"]["domain"] for d in kept] == ["a-no-contact.com", "b-no-contact.com", "c-contact.com"]
+    assert [e["domain"] for e in excluded] == ["c-no-contact.com"]
     # every company is read under the run it was asked for
     assert {run for run, _ in client.asked} == {"run-9"}
 

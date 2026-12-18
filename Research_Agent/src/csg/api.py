@@ -1206,9 +1206,10 @@ def _job_source_reasons(conn: Any, rows: list[dict[str, Any]]) -> dict[str, dict
 
 
 def _needs_contact(conn: Any, rows: list[dict[str, Any]]) -> set[str]:
-    """Listed companies a run selected that have no usable contact email, so they are not handed to
-    Outreach. Each row is judged by the selection of the run that scored it. A store that cannot be
-    read flags none; it never fails the list."""
+    """Listed companies a run selected that have no usable contact email yet. A note for the list ("Contact
+    needed"), not a hold: they are handed to Outreach like any selected company and wait there in Manual Review
+    until a contact is found or typed in. Each row is judged by the selection of the run that scored it. A store
+    that cannot be read flags none; it never fails the list."""
     try:
         chosen: dict[Any, frozenset] = {}
         for run in {r.get("run_id") for r in rows if r.get("run_id")}:

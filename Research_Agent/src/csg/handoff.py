@@ -64,8 +64,13 @@ EVIDENCE_REVIEW_CODES = frozenset({
 # is sendable. Contradiction, menu text, job-data conflicts and a missing company record
 # additionally block readiness.
 ADVISORY_ONLY_CODES = frozenset({"research_coverage_low", "research_evidence_weak"})
-# No usable contact email: the one finding that holds a company the run selected.
+# No usable contact email. This is a note about what a person still has to do (find or type in a contact), never a
+# reason to hold a company back: research, scoring and qualification do not depend on Hunter finding an address, so a
+# company without one advances to Outreach all the same and waits there in Manual Review as "Contact needed".
 NEEDS_CONTACT_CODE = "no_contact_email"
+# Findings that are shown as notes and never hold anyone: thin research (which also keeps drafts for a person to read,
+# see EVIDENCE_REVIEW_CODES) and a missing contact (which does not: it only waits for a contact).
+NOTE_ONLY_CODES = ADVISORY_ONLY_CODES | {NEEDS_CONTACT_CODE}
 MIN_CORE_COVERAGE = 0.75
 MIN_SUPPORTED_SHARE = 0.40
 _ACCEPTED = ("accepted_and_mapped", "carried_forward")
@@ -467,16 +472,16 @@ def decide(conn: Any, *, run_id: Optional[str], company: Optional[Company],
 
     ``selected`` says the run's Top-N selection (see ``advancement``) includes
     this company. A selected company that is still a candidate (``advances``) is
-    ready as soon as a contact with a usable email address is stored; the other
-    checks that would have held it are returned as ``advisories``. Without such
-    an address nothing goes further, whatever the tier, score or qualification:
-    the company keeps its place in the selection and needs a contact. Anyone
-    else, whatever their tier, needs every check to pass."""
+    ready: the checks that would have held it are returned as ``advisories``. A
+    missing contact is one of those notes (``no_contact_email``), never a reason to
+    hold: the company goes to Outreach and waits there in Manual Review until a
+    person adds a contact. Anyone else, whatever their tier, needs every other
+    check to pass."""
     found = _readiness_reasons(conn, run_id=run_id, company=company, score_row=score_row,
                                qualification=qualification, contacts=contacts)
     # Advisory-only findings stay visible but never hold anyone.
-    notes = [r for r in found if r["code"] in ADVISORY_ONLY_CODES]
-    reasons = [r for r in found if r["code"] not in ADVISORY_ONLY_CODES]
+    notes = [r for r in found if r["code"] in NOTE_ONLY_CODES]
+    reasons = [r for r in found if r["code"] not in NOTE_ONLY_CODES]
     if selection_status == "unreadable":
         # Neither "selected" nor "not selected" is known, so nothing is released and the
         # page says why, instead of showing the readiness checks as if the run had no selection.
@@ -485,10 +490,6 @@ def decide(conn: Any, *, run_id: Optional[str], company: Optional[Company],
                                         "this company advances is unknown; try again"), *reasons],
                         notes, selection="unreadable")
     if selected and advances(score_row):
-        missing = [r for r in found if r["code"] == NEEDS_CONTACT_CODE]
-        if missing:
-            return Decision(False, missing, [r for r in found if r["code"] != NEEDS_CONTACT_CODE],
-                            selection="recorded")
         return Decision(True, [], found, advanced=True, selection="recorded")
     return Decision(not reasons, reasons, notes, selection=selection_status)
 
@@ -498,7 +499,7 @@ def _readiness_reasons(conn: Any, *, run_id: Optional[str], company: Optional[Co
                        contacts: Iterable[dict[str, Any]]) -> list[dict[str, str]]:
     reasons = []
     if not recipients.has_usable(contacts):
-        reasons.append(_reason(NEEDS_CONTACT_CODE, "no contact with a usable email address"))
+        reasons.append(_reason(NEEDS_CONTACT_CODE, "no contact with a usable email address yet (a person can add one in Outreach)"))
     if score_row is None:
         reasons.append(_reason("not_scored_in_run",
                                "this run did not score the company (a matched company is not "

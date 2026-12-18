@@ -53,10 +53,12 @@ def _stages(conn, run="run-78", **kw):
 # --- campaign preparation ----------------------------------------------------------
 
 @pytest.mark.parametrize("tier", ["A", "B"])
-def test_strong_evidence_and_a_contact_enter_the_pending_workflow(conn, drafts, tier):
+def test_strong_evidence_and_a_contact_still_start_in_manual_review(conn, drafts, tier):
+    """Strong research, a verified address and a personalized draft: nothing holds it, and it still waits for a
+    person's approval -- no new item starts pending."""
     _seed(conn, "strong.example", tier)
     _, _, items = _stages(conn)
-    assert items["strong.example"].stage == "pending"
+    assert items["strong.example"].stage == "needs_review"
     assert items["strong.example"].to_email == "pat@strong.example"
 
 
@@ -80,27 +82,32 @@ def test_weak_evidence_never_becomes_pending_however_good_the_draft(conn, drafts
 
 
 @pytest.mark.parametrize("tier", ["A", "B"])
-def test_a_tier_ab_company_without_a_contact_is_kept_but_gets_no_item(conn, drafts, tier):
+def test_a_tier_ab_company_without_a_contact_gets_an_item_in_manual_review(conn, drafts, tier):
     _seed(conn, "nocontact.example", tier, contact=False)
     _seed(conn, "other.example", tier)
     _, excluded, items = _stages(conn)
-    assert set(items) == {"other.example"}
-    assert [e["domain"] for e in excluded] == ["nocontact.example"]
+    assert set(items) == {"other.example", "nocontact.example"} and excluded == []
+    assert items["nocontact.example"].stage == "needs_review" and items["nocontact.example"].to_email is None
+    assert items["other.example"].stage == "needs_review"
     assert db.get_prospect(conn, "nocontact.example").tier == tier   # research stays cached
 
 
-def test_weak_evidence_and_no_contact_is_not_prepared(conn, drafts):
+def test_weak_evidence_and_no_contact_is_prepared_and_held_for_both_reasons(conn, drafts):
     _seed(conn, "both.example", "A", contact=False, weak=True, qualified=False)
-    with pytest.raises(ValueError, match="no contactable cached prospects"):
-        _stages(conn)
-    assert db.list_items(conn) == []
+    _, _, items = _stages(conn)
+    assert items["both.example"].stage == "needs_review" and items["both.example"].to_email is None
+    prospect = db.get_prospect(conn, "both.example")
+    view = api._recipient_view(items["both.example"], prospect)
+    assert view["hold_reasons"][:2] == ["needs_contact", "weak_research"]      # neither reason hides the other
 
 
 def test_missing_qualification_alone_keeps_the_existing_rule(conn, drafts):
-    """No qualification is not weak evidence: a personalized draft is pending, a generic one is held."""
+    """No qualification is not weak evidence: a personalized draft and a generic one are both held for a person
+    now, and neither is held *for research*."""
     _seed(conn, "unqual.example", "A", qualified=False)
     _, _, items = _stages(conn)
-    assert items["unqual.example"].stage == "pending"
+    assert items["unqual.example"].stage == "needs_review"
+    assert "weak_research" not in api._recipient_view(items["unqual.example"], db.get_prospect(conn, "unqual.example"))["hold_reasons"]
 
     drafts.result = GENERIC
     _seed(conn, "generic.example", "B", qualified=False)
@@ -112,10 +119,10 @@ def test_a_prospect_cached_without_the_selection_marker_cannot_enter_a_run_assoc
     """Nothing is inferred from tier: a cached prospect Research did not mark as advanced from the
     run's recorded selection (an import from before the selection existed) is not prepared."""
     _seed(conn, "old.example", "A", handoff=False)
-    with pytest.raises(ValueError, match="no contactable cached prospects"):
+    with pytest.raises(ValueError, match="no eligible cached prospects"):
         _stages(conn)
     # ... and a campaign that is not tied to a research run is no way around it
-    with pytest.raises(ValueError, match="no contactable cached prospects"):
+    with pytest.raises(ValueError, match="no eligible cached prospects"):
         _stages(conn, run=None)
     assert db.list_items(conn) == []
 
@@ -158,17 +165,19 @@ def api_conn(conn, monkeypatch):
     return conn
 
 
-def test_redraft_promotes_a_strong_item_but_not_a_weak_one(api_conn):
+def test_redraft_promotes_neither_a_strong_item_nor_a_weak_one(api_conn):
+    """Only a person's approval moves an item to Pending, whatever the research says."""
     _seed(api_conn, "strong.example", "A")
     _seed(api_conn, "weak.example", "A", weak=True)
     strong, weak = _item(api_conn, "strong.example"), _item(api_conn, "weak.example")
 
-    assert api.redraft_item(strong)["stage"] == "pending"
+    assert api.redraft_item(strong)["stage"] == "needs_review"
     assert api.redraft_item(weak)["stage"] == "needs_review"
+    assert db.get_item(api_conn, strong).stage == "needs_review"
     assert db.get_item(api_conn, weak).stage == "needs_review"
 
 
-def test_bulk_redraft_promotes_a_strong_item_but_not_a_weak_one(api_conn):
+def test_bulk_redraft_promotes_neither_a_strong_item_nor_a_weak_one(api_conn):
     _seed(api_conn, "strong.example", "A")
     _seed(api_conn, "weak.example", "A", weak=True)
     strong, weak = _item(api_conn, "strong.example"), _item(api_conn, "weak.example")
@@ -176,7 +185,7 @@ def test_bulk_redraft_promotes_a_strong_item_but_not_a_weak_one(api_conn):
     result = api.redraft_generic_items("camp1")
 
     assert result["upgraded"] == 2                     # both drafts improved
-    assert db.get_item(api_conn, strong).stage == "pending"
+    assert db.get_item(api_conn, strong).stage == "needs_review"
     assert db.get_item(api_conn, weak).stage == "needs_review"
 
 
@@ -212,11 +221,17 @@ def test_a_weak_evidence_item_is_sent_only_after_a_person_approves_it(api_conn, 
     assert sent == []                                         # preparing the campaign emailed nobody
 
     pipeline.send_campaign(api_conn, load_config(), campaign.campaign_id)   # a person starts a send
-    assert sent == ["pat@strong.example"]                     # the held item was not touched
+    assert sent == []                                         # nothing was approved, so nothing goes
+    assert db.get_item(api_conn, items["weak.example"].item_id).stage == "needs_review"
+    assert db.get_item(api_conn, items["strong.example"].item_id).stage == "needs_review"
+
+    assert api.approve_item(items["strong.example"].item_id) == {"status": "ok"}   # explicit human approval
+    assert sent == []                                         # approving does not send either
+    pipeline.send_campaign(api_conn, load_config(), campaign.campaign_id)
+    assert sent == ["pat@strong.example"]                     # the held weak item was not touched
     assert db.get_item(api_conn, items["weak.example"].item_id).stage == "needs_review"
 
-    assert api.approve_item(items["weak.example"].item_id) == {"status": "ok"}   # explicit human approval
-    assert sent == ["pat@strong.example"]                     # approving does not send either
+    assert api.approve_item(items["weak.example"].item_id) == {"status": "ok"}
     pipeline.send_campaign(api_conn, load_config(), campaign.campaign_id)
     assert sent == ["pat@strong.example", "pat@weak.example"]
 
@@ -230,4 +245,4 @@ def test_nothing_sends_automatically_after_preparation(conn, drafts, monkeypatch
     _, _, items = _stages(conn)
     assert sent == []
     assert {d: i.stage for d, i in items.items()} == {
-        "strong.example": "pending", "weak.example": "needs_review"}
+        "strong.example": "needs_review", "weak.example": "needs_review", "nocontact.example": "needs_review"}

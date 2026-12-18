@@ -539,18 +539,19 @@ def test_ten_companies_n_5_advance_exactly_the_five_highest_ranked(cluster, conn
     assert payload == {"run_id": RUN, "top_n": 5, "domains": TOP5, "beyond_cap": BEYOND}
     # the API route and the company page answer from the same record
     assert api.run_advancement(RUN)["domains"] == TOP5
-    # No email, no progression: the stubbed contact stage stored no address, so the five keep their place in the
-    # selection and wait for a contact; none is handed over yet.
+    # No contact does not stop a company: the stubbed contact stage stored no address, and the five advance all the
+    # same, each with a "no contact yet" note (in Outreach they wait in Manual Review as "Contact needed").
     for d in TOP5:
         page = api.company_detail(RUN, d)["handoff"]
-        assert page["advanced"] is False and page["selection"] == "recorded", d
-        assert [r["code"] for r in page["reasons"]] == [handoff.NEEDS_CONTACT_CODE], d
-    # Once each has a usable (valid) address stored, the same five advance.
+        assert page["advanced"] is True and page["selection"] == "recorded" and page["reasons"] == [], d
+        assert handoff.NEEDS_CONTACT_CODE in [a["code"] for a in page["advisories"]], d
+    # Once each has a usable (valid) address stored, the same five still advance, and the note is gone.
     for d in TOP5:
         cluster.sql(f"INSERT INTO contacts (domain, email, first_name, position, seniority, verification, source, found_at) "
                     f"VALUES ('{d}', 'pat@{d}', 'Pat', 'VP People', 'senior', 'valid', 'hunter', now());", user="postgres")
     for d in TOP5:
-        assert api.company_detail(RUN, d)["handoff"]["advanced"] is True, d
+        page = api.company_detail(RUN, d)["handoff"]
+        assert page["advanced"] is True and handoff.NEEDS_CONTACT_CODE not in [a["code"] for a in page["advisories"]], d
     for d in BEYOND + ["c1.example", "d1.example"]:
         assert api.company_detail(RUN, d)["handoff"]["advanced"] is False, d
     # beyond-cap and Tier C/D stay in the research results

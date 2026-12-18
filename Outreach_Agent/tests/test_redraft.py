@@ -1,15 +1,11 @@
-"""Tests for /items/{id}/redraft and /campaigns/{id}/redraft-generic's
-auto-promotion rule (outreach/api.py).
+"""Tests for /items/{id}/redraft and /campaigns/{id}/redraft-generic (outreach/api.py).
 
-Regression: auto-promoting a needs_review item to pending only checked
-whether the new draft was genuinely personalized -- it never re-checked
-whether the prospect actually has a contact email, the OTHER independent
-gate campaign creation applies (see ingest.create_campaign_from_prospects
-and its "two independent needs_review gates" docstring). A redraft only
-ever fixes personalization (it re-runs draft_message, not contact
-discovery), so a needs_review item held back purely for lacking a contact
-would have been wrongly promoted to pending -- send-ready with nobody to
-send it to -- the moment its draft became personalized.
+A redraft never approves an item and never moves it to ``pending``, however good the new draft is and
+whatever the recipient: only a person's explicit approval (``POST /items/{id}/approve``) does. (An item that
+is already ``pending`` still falls back to ``needs_review`` when its recipient vanished or changed.)
+
+History: a redraft used to promote a ``needs_review`` item to ``pending`` by itself when the address was valid
+and the draft personalized; before that it did so even without a contact. Both are gone.
 """
 
 from __future__ import annotations
@@ -39,7 +35,7 @@ def _seed_item(conn, domain: str, *, stage: str) -> str:
     return item.item_id
 
 
-def test_redraft_promotes_when_both_gates_clear(conn, monkeypatch):
+def test_redraft_never_promotes_even_when_every_gate_clears(conn, monkeypatch):
     monkeypatch.setattr(db, "connect", lambda: conn)
     monkeypatch.setattr(
         api.personalize, "draft_message",
@@ -50,7 +46,11 @@ def test_redraft_promotes_when_both_gates_clear(conn, monkeypatch):
 
     result = api.redraft_item(item_id)
 
-    assert result["stage"] == "pending"
+    assert result["stage"] == "needs_review"
+    assert db.get_item(conn, item_id).stage == "needs_review"
+    assert [e for e in db.list_events(conn, item_id) if e.event_type == "stage_change"] == []
+    # ... and only a person's approval moves it.
+    api.approve_item(item_id)
     assert db.get_item(conn, item_id).stage == "pending"
 
 
@@ -79,8 +79,8 @@ def test_redraft_refreshes_to_email_from_current_prospect(conn, monkeypatch):
     late, or a re-import picked up a contact that a narrower search missed
     the first time -- see contacts.py's HR-department fallback). redraft
     must pull the item's to_email from the current cached prospect, not
-    leave it frozen on the None snapshot from campaign-creation time, or an
-    item promoted to pending would have nobody to actually send to."""
+    leave it frozen on the None snapshot from campaign-creation time. It
+    still stays in review: a person approves it."""
     monkeypatch.setattr(db, "connect", lambda: conn)
     monkeypatch.setattr(
         api.personalize, "draft_message",
@@ -94,7 +94,7 @@ def test_redraft_refreshes_to_email_from_current_prospect(conn, monkeypatch):
 
     assert result["to_email"] == "contact@hascontact.com"
     assert db.get_item(conn, item_id).to_email == "contact@hascontact.com"
-    assert db.get_item(conn, item_id).stage == "pending"
+    assert db.get_item(conn, item_id).stage == "needs_review"
 
 
 def test_redraft_does_not_promote_when_contact_still_missing(conn, monkeypatch):
@@ -143,7 +143,7 @@ def test_redraft_generic_does_not_promote_when_contact_still_missing(conn, monke
     assert db.get_item(conn, item_id).stage == "needs_review"  # but still held back for no contact
 
 
-def test_redraft_generic_promotes_when_both_gates_clear(conn, monkeypatch):
+def test_redraft_generic_never_promotes_even_when_every_gate_clears(conn, monkeypatch):
     monkeypatch.setattr(db, "connect", lambda: conn)
     monkeypatch.setattr(
         api.personalize, "draft_message",
@@ -155,4 +155,49 @@ def test_redraft_generic_promotes_when_both_gates_clear(conn, monkeypatch):
     result = api.redraft_generic_items("camp1")
 
     assert result["upgraded"] == 1
-    assert db.get_item(conn, item_id).stage == "pending"
+    assert db.get_item(conn, item_id).stage == "needs_review"
+    assert [e for e in db.list_events(conn, item_id) if e.event_type == "stage_change"] == []
+
+
+def test_a_redraft_of_a_pending_item_still_goes_back_when_its_recipient_vanished_or_changed(conn, monkeypatch):
+    """The one move a redraft can still make is the safe one: out of pending, never into it."""
+    monkeypatch.setattr(db, "connect", lambda: conn)
+    monkeypatch.setattr(
+        api.personalize, "draft_message",
+        lambda cfg, p, **kwargs: DraftedMessage(subject="Hi", body="body", personalized_from="pain_summary"),
+    )
+    _seed_prospect(conn, "hascontact.com", has_contact=True, qualified=False)
+    item_id = _seed_item(conn, "hascontact.com", stage="pending")
+    db.update_item_fields(conn, item_id, to_email="someone.else@hascontact.com")
+
+    result = api.redraft_item(item_id)
+
+    assert result["stage"] == "needs_review"
+    assert db.get_item(conn, item_id).stage == "needs_review"
+
+
+def test_a_redraft_that_changes_the_text_of_a_pending_item_sends_it_back_to_review(conn, monkeypatch):
+    monkeypatch.setattr(db, "connect", lambda: conn)
+    monkeypatch.setattr(
+        api.personalize, "draft_message",
+        lambda cfg, p, **kwargs: DraftedMessage(subject="Hi", body="body", personalized_from="pain_summary"),
+    )
+    _seed_prospect(conn, "hascontact.com", has_contact=True, qualified=False)
+    item_id = _seed_item(conn, "hascontact.com", stage="pending")
+    db.update_item_fields(conn, item_id, to_email="contact@hascontact.com", subject="Old", body="old body")
+
+    assert api.redraft_item(item_id)["stage"] == "needs_review"
+    assert db.get_item(conn, item_id).stage == "needs_review"
+
+
+def test_a_redraft_that_yields_the_same_text_leaves_a_pending_item_pending(conn, monkeypatch):
+    monkeypatch.setattr(db, "connect", lambda: conn)
+    monkeypatch.setattr(
+        api.personalize, "draft_message",
+        lambda cfg, p, **kwargs: DraftedMessage(subject="Hi", body="body", personalized_from="pain_summary"),
+    )
+    _seed_prospect(conn, "hascontact.com", has_contact=True, qualified=False)
+    item_id = _seed_item(conn, "hascontact.com", stage="pending")
+    db.update_item_fields(conn, item_id, to_email="contact@hascontact.com", subject="Hi", body="body")
+
+    assert api.redraft_item(item_id)["stage"] == "pending"

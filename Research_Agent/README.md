@@ -232,16 +232,16 @@ companies:
 2. **Draft a campaign** — `POST /campaigns` on Outreach drafts a personalized
    message for each imported company.
 
-**This never sends anything.** A drafted item lands in `pending` (verified
-address, personalized draft, research that is not weak; a person still clicks
-Send) or `needs_review` (anything less).
+**This never sends anything.** Every drafted item lands in `needs_review`
+(Manual Review), whatever its address, research or draft; only a person's
+approval moves it to `pending`, and a person still clicks Send.
 
-**No email, no progression.** A company with no contact that has a usable
-address (missing, `invalid` or `disposable`) is not imported and gets no
-campaign item, whatever its tier, score, qualification or place in the Top N.
-Its research, score, tier and selection are kept; it shows as **Needs contact**
-(`needs_contact` in the run's stats and company list, `excluded_no_contact` in
-`stats.outreach`). Contact discovery widens from senior HR to any senior person
+**No contact, no problem.** A company with no usable address (missing, `invalid` or `disposable`) is
+handed to Outreach like any other selected company: research, score, tier, qualification and selection never depend
+on Hunter finding an email. It shows as **Contact needed** (`needs_contact` in the run's stats and company list,
+`awaiting_contact` in `stats.outreach`, a `no_contact_email` note on its hand-off) and waits in Outreach's Manual
+Review, where a person adds the contact and writes the email by hand (Outreach README, "Who can be emailed").
+Contact discovery widens from senior HR to any senior person
 to anyone (up to three Hunter searches for a company it cannot answer), and
 **Find contacts** on the company page retries that one company. Hunter's free tier is 25 searches a
 month, so a company whose every step already ran in the last 30 days and left no usable address
@@ -249,8 +249,9 @@ month, so a company whose every step already ran in the last 30 days and left no
 unless **Find contacts** is forced; what the earlier steps returned is stored even if a later step fails,
 and the job's result reports `hunter_searches` (requests made) and `recently_searched` (companies skipped).
 
-**Filling empty Top N places (manual).** A Top 10 with three **Needs contact** companies hands Outreach seven.
-The Companies page then offers **Review replacements** (`GET /runs/{id}/advancement/refill`, read-only): the
+**Filling Top N places (manual, optional).** A company with no contact no longer leaves a place empty: a Top 10
+hands Outreach ten, three of them waiting for a contact. If a person would rather work further down the ranking, the
+Companies page still offers **Review replacements** (`GET /runs/{id}/advancement/refill`, read-only): the
 next-ranked Tier A/B companies of the same run, one per empty place, each with its rank, score, and what it could
 cost -- no Hunter search when an email is already stored, otherwise up to three -- beside the searches this month
 has used (`HUNTER_MONTHLY_SEARCHES`, default 25, counted from `api_usage`). A company already searched in full in

@@ -127,7 +127,7 @@ def rows(conn: SupabaseConn, campaign_id: str) -> list[dict[str, Any]]:
 
     out: list[dict[str, Any]] = []
     for item in sorted(items, key=lambda i: (order.get(i.stage, len(order)), company_of(i).lower())):
-        prospect = prospects.get(item.research_domain)
+        prospect = recipients.for_item(prospects.get(item.research_domain), item)   # this campaign's own recipient
         email = item.to_email or (prospect.contact_email if prospect else None)
         out.append({
             "company": company_of(item),

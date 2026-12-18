@@ -13,7 +13,7 @@ import pytest
 
 from outreach import db
 from outreach.config import load_config
-from tests.test_tier_advancement import RANKED, TOP5, _Client, _ten  # noqa: F401  (fixtures of the same shape)
+from test_tier_advancement import RANKED, TOP5, _Client, _ten  # noqa: F401  (fixtures of the same shape)
 
 REFILL = "b4.com"        # the sixth-ranked company: first beyond the original five
 
@@ -75,21 +75,24 @@ def test_a_replacement_adds_one_item_to_the_existing_campaign_and_never_a_second
             assert item.stage == before[item.item_id]
 
     # Adding again with nothing new creates nothing, in this campaign or another.
-    with pytest.raises(ValueError, match="no contactable cached prospects"):
+    with pytest.raises(ValueError, match="no eligible cached prospects"):
         _campaign(world, campaign_id=campaign.campaign_id)
-    with pytest.raises(ValueError, match="no contactable cached prospects"):
+    with pytest.raises(ValueError, match="no eligible cached prospects"):
         _campaign(world)
     assert len(db.list_items(world.conn, campaign_id=campaign.campaign_id)) == len(TOP5) + 1
     assert sum(i.research_domain == REFILL for i in db.list_items(world.conn)) == 1
 
 
-def test_a_replacement_with_no_usable_email_is_not_imported_and_keeps_its_place_open(world):
+def test_a_replacement_with_no_usable_email_is_imported_and_waits_in_manual_review(world):
     world.details_without = world.client._details[REFILL]
     world.client._details[REFILL] = {**world.details_without, "contacts": [], "outreach_ready": False}
     world.client.selection = TOP5 + [REFILL]
 
     imported, excluded = world.ingest.import_prospects(world.conn, world.cfg, "run-9", tiers=["A", "B"])
 
-    assert REFILL not in {p.research_domain for p in imported}
-    assert db.get_prospect(world.conn, REFILL) is None
-    assert REFILL in {e["domain"] for e in excluded}
+    assert REFILL in {p.research_domain for p in imported}            # a missing address leaves nobody out
+    assert db.get_prospect(world.conn, REFILL).contact_email is None
+    assert REFILL not in {e["domain"] for e in excluded}
+    item = next(i for i in db.list_items(world.conn, campaign_id=_campaign(world).campaign_id)
+                if i.research_domain == REFILL)
+    assert item.stage == "needs_review" and item.to_email is None

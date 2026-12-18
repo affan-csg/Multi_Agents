@@ -1843,10 +1843,9 @@ async def _handoff_to_outreach(
     """Pull this run's freshly-qualified Tier A/B prospects into the Outreach
     Agent and draft a campaign for them -- the automatic Research -> Outreach
     hand-off (see run_discovery's docstring). Never sends anything; a
-    campaign's items land in `pending` (ready to send, a person still clicks
-    send) or `needs_review` (not enough data to trust a personalized draft --
-    see Outreach's ingest.create_campaign_from_prospects), same distinction
-    that already exists for a low-quality LLM qualification. Skipped
+    campaign's items all land in `needs_review` (Manual Review) and only a
+    person's approval moves one to `pending` (see Outreach's
+    ingest.create_campaign_from_prospects); a person still clicks send. Skipped
     entirely, not failed, if OUTREACH_API_BASE isn't configured -- this is an
     optional integration, not a requirement to run Research standalone.
     Failures are recorded on stats.outreach, never raised -- including a
