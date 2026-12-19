@@ -228,7 +228,9 @@ companies:
 
 1. **Import** — the run's selected companies are pulled into Outreach's local
    `prospects` cache (`POST /import` on Outreach's API, polled to
-   completion) — only those with a usable contact email.
+   completion). A company with no usable contact email is imported too and
+   waits in Outreach's Manual Review as **Contact needed** (see "No contact,
+   no problem" above).
 2. **Draft a campaign** — `POST /campaigns` on Outreach drafts a personalized
    message for each imported company.
 
@@ -292,6 +294,28 @@ companies — the Dashboard's automatic path, **and** the CLI's
 *qualify/contacts* step differs in how it's triggered (automatic vs.
 explicit opt-in) between the two; once it runs, the Outreach hand-off follows
 the same way on either path.
+
+### Tier C
+
+The run form's Top-N choices are a count, **All Tier A**, **All Tier A + B** and **All Tier A + B + C**
+(`auto_qualify_tiers`: `A`, `AB`, `ABC`; never together with a count). `ABC` is the only choice that selects Tier C: qualification and the
+Outreach hand-off are then told to include it. Outreach admits Tier A, B and C (`selection.min_score: 34`, because Tier C starts at 35)
+and never Tier D, whatever the request names or the score is.
+
+A run that selected Tier A/B only (or a count) can add its Tier C companies afterwards, with no rerun and no rescoring:
+
+```
+csg extend-tier-c RUN_ID                       # dry run: who would be added (default, writes nothing)
+csg extend-tier-c RUN_ID --apply [--domains a.com,b.com] [--no-process]   # --no-process records only
+csg exclude-tier-c RUN_ID --domains a.com --reason "..." [--apply]   # keep a company out of every later addition
+csg process-tier-c RUN_ID [--apply] [--max-searches N]            # qualify + Hunter search the advanced Tier C companies (--all-runs for every run)
+```
+
+`extend-tier-c --apply` writes one append-only record per exact set of companies (`advancement_tier_c`), so repeating it is safe and
+the run's write-once `advancement` selection is never edited. Unless `--no-process` is given, `--apply` then goes on to `process-tier-c`, which spends
+Gemini and Hunter credits: always read the dry run first. `process-tier-c` runs the
+existing qualification and the existing Hunter search for the advanced Tier C companies that still need them, best score first, never past
+Hunter's remaining credits, then asks Outreach to refresh their cards; nothing is approved or sent. See CLAUDE.md, rule 10, for the exact rules.
 
 ## Job sources that cannot be read, and how they are recovered
 
@@ -359,7 +383,7 @@ drifts out of sync with what the agent actually searches for.
 pytest
 ```
 
-323 tests (including 22 global de-duplication tests), no network and no LLM
+About 4,000 tests that run offline (about 150 more need a real Postgres and are skipped), no network and no LLM
 calls (HTTP boundaries are mocked with `httpx.MockTransport` or a fake
 fetcher/DB, not real calls) — the deterministic core and every provider
 integration is fully covered:

@@ -602,6 +602,10 @@ def extend_tier_c(
     run_id: str = typer.Argument(..., help="Research run_id that already has a recorded selection"),
     apply: bool = typer.Option(False, "--apply", help="Record the addition. Without it nothing is written."),
     domains: Optional[str] = typer.Option(None, "--domains", help="Comma-separated subset (default: every eligible)"),
+    no_process: bool = typer.Option(False, "--no-process", help="Only record the addition: do not qualify, look up "
+                                    "contacts or refresh Outreach afterwards (`csg process-tier-c` does that later)."),
+    max_searches: Optional[int] = typer.Option(None, "--max-searches", help="Hunter searches this command may spend "
+                                               "(default: only what the account has left)"),
 ) -> None:
     """Add a run's Tier C companies to its recorded selection, so the run can hand them to Outreach.
 
@@ -611,6 +615,10 @@ def extend_tier_c(
     --domains narrows the addition, in the dry run and with --apply alike, so the dry run shows exactly what
     --apply would record; a company named there that is not eligible is an error, and nothing is recorded.
     Repeating a command is safe: it never records the same companies twice, and a failed attempt can simply be run again.
+
+    With --apply the companies it just recorded then go through the same steps as Tier A/B (`csg process-tier-c`):
+    the existing qualification, the existing Hunter contact search (never past the account's remaining credits) and a
+    refresh of their Outreach cards. --no-process records only. The dry run says what that would spend.
     """
     from . import tier_c
 
@@ -650,6 +658,11 @@ def extend_tier_c(
         if not apply:
             console.print(f"[dim]dry run: {len(chosen)} would be added; nothing was written "
                           "(re-run with --apply to record it)[/dim]")
+            if chosen and not no_process:
+                console.print(f"[dim]--apply would then qualify them (up to {len(chosen)} Gemini calls) and search Hunter "
+                              f"({len(chosen)} to {len(chosen) * 3} credits, none for a company that already holds a "
+                              "suitable contact or was searched in full in the last 30 days), then refresh Outreach; "
+                              "--no-process records only[/dim]")
             return
         try:
             result = tier_c.apply(conn, run_id, wanted)
@@ -664,6 +677,117 @@ def extend_tier_c(
                           "(an identical addition exists; nothing was written)")
         else:
             console.print(f"nothing to add for {run_id}; nothing was written")
+        if result["added"] and not no_process:
+            _process_tier_c(conn, run_id, result["added"], max_searches=max_searches, sync=True)
+    finally:
+        conn.close()
+
+
+def _print_tier_c_plan(run_id: str, current: dict) -> None:
+    console.print(f"[bold]{run_id}[/bold]")
+    for c in current["companies"]:
+        parts = [f"qualify: {c['qualify']}", f"contacts: {c['contacts']}", f"now: {c['discovery']}"]
+        note = c.get("note") or c.get("contacts_note") or c.get("qualify_note")
+        console.print(f"  C {c['score']:>5.1f}  {c['domain']}  ({'; '.join(parts)}){f'  [{note}]' if note else ''}")
+    hunter = current["hunter"]
+    console.print(f"  [dim]would spend: {current['gemini_qualifications']} Gemini qualification(s); "
+                  f"{hunter['searches_min']}-{hunter['searches_max']} Hunter search(es) for {hunter['companies']} "
+                  f"compan{'y' if hunter['companies'] == 1 else 'ies'} "
+                  f"(recorded this calendar month: {hunter['recorded_this_calendar_month']})[/dim]")
+
+
+def _process_tier_c(conn, run_id: str, domains: Optional[list[str]], *, max_searches: Optional[int], sync: bool) -> None:
+    """Qualify and look up contacts for a run's advanced Tier C companies, then refresh Outreach (see tier_c_process)."""
+    from . import tier_c_process
+    from .config import load_config as _load
+
+    try:
+        result = asyncio.run(tier_c_process.process(conn, run_id, domains=domains, max_searches=max_searches))
+    except (tier_c_process.ProcessError, handoff.SelectionReadError) as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(1)
+    q, c = result["qualify"], result["contacts"]
+    console.print("  qualification: " + (
+        f"[red]{q['error']}[/red]" if q.get("error") else q.get("skipped") or
+        f"{q.get('qualified', 0)} qualified, {q.get('errors', 0)} failed"))
+    console.print("  contacts: " + (
+        f"[red]{c['error']}[/red]" if c.get("error") else c.get("skipped") or
+        f"{c.get('found', 0)} looked up, {c.get('contacts_saved', 0)} contacts saved, "
+        f"{c.get('hunter_searches', 0)} Hunter search(es) used (ceiling {c.get('hunter_ceiling')}, account had "
+        f"{c.get('hunter_account_remaining_before')})"))
+    for d, info in result["companies"].items():
+        why = f"  - {info['reason']}" if info.get("reason") else ""
+        console.print(f"    {d}: {info['discovery_status']}{' (qualified)' if info['qualified'] else ' (NOT qualified)'}{why}")
+    if sync:
+        out = tier_c_process.sync_outreach(conn, _load(), run_id, list(result["companies"]))
+        if out.get("error"):
+            console.print(f"  outreach: [red]{out['error']}[/red] ({out['stage']}; "
+                          f"{'run it again' if out['retryable'] else 'not retryable'})")
+        elif out.get("skipped"):
+            console.print(f"  outreach: {out['skipped']}")
+        else:
+            console.print(f"  outreach: refreshed {out['imported']} prospect(s); new cards: "
+                          f"{', '.join(out['added']) or 'none'}; already had a card: "
+                          f"{', '.join(out['already_in_campaign']) or 'none'}; contact needed: "
+                          f"{', '.join(out['awaiting_contact']) or 'none'}")
+
+
+@app.command("process-tier-c")
+def process_tier_c(
+    run_id: Optional[str] = typer.Argument(None, help="Research run_id (or use --all-runs)"),
+    all_runs: bool = typer.Option(False, "--all-runs", help="Every run that has a recorded selection"),
+    apply: bool = typer.Option(False, "--apply", help="Spend: qualify, look up contacts, refresh Outreach. "
+                                                     "Without it nothing is called or written."),
+    domains: Optional[str] = typer.Option(None, "--domains", help="Comma-separated subset of the advanced Tier C companies"),
+    max_searches: Optional[int] = typer.Option(None, "--max-searches", help="Hunter searches this command may spend "
+                                               "(default: only what the account has left)"),
+    no_outreach: bool = typer.Option(False, "--no-outreach", help="Do not ask Outreach to refresh its cards afterwards"),
+) -> None:
+    """Qualify and find contacts for a run's ADVANCED Tier C companies, as Tier A/B get, and update their Outreach cards.
+
+    A dry run by default: it lists each advanced Tier C company, what it still needs, and what that would spend.
+    With --apply it runs the existing qualification and the existing Hunter search for those that need them (a
+    company already qualified, already holding a suitable contact, or searched in full in the last 30 days costs
+    nothing), then asks Outreach to refresh them: a Manual Review card with no recipient is given the company's
+    default contact, a card that exists keeps its stage, draft, approvals and recipients, a company with no card gets
+    one. Nothing is approved or sent. Never rediscovers, re-researches or rescores; a Tier C company the run did not
+    advance (or a person excluded) is never touched. Hunter is spent best score first and never past the account's
+    remaining credits (or --max-searches); if Hunter's balance cannot be read nothing is spent. Safe to repeat.
+    """
+    from . import tier_c_process
+
+    if bool(run_id) == all_runs:
+        console.print("[red]Name one run, or use --all-runs.[/red]")
+        raise typer.Exit(1)
+    wanted: Optional[list[str]] = None
+    if domains is not None:
+        wanted = [d.strip().lower() for d in domains.split(",") if d.strip()]
+        if not wanted or all_runs:
+            console.print("[red]--domains needs at least one company and a single run.[/red]")
+            raise typer.Exit(1)
+    conn = db.connect()
+    try:
+        run_ids = [run_id] if run_id else [r["run_id"] for r in conn.select("runs", order="started_at.desc", limit=500)]
+        any_work = False
+        for rid in run_ids:
+            try:
+                current = tier_c_process.plan(conn, rid, wanted)
+            except (tier_c_process.ProcessError, handoff.SelectionReadError) as exc:
+                console.print(f"[red]{exc}[/red]")
+                raise typer.Exit(1)
+            if not current["eligible"] or not current["companies"]:
+                if run_id:
+                    console.print(f"[yellow]{rid}: {current['reason'] or 'no advanced Tier C company'}[/yellow]")
+                continue
+            _print_tier_c_plan(rid, current)
+            todo = [c for c in current["companies"] if "todo" in (c["qualify"], c["contacts"])]
+            any_work = any_work or bool(todo)
+            if apply:
+                _process_tier_c(conn, rid, [c["domain"] for c in current["companies"]] if wanted else None,
+                                max_searches=max_searches, sync=not no_outreach)
+        if not apply:
+            console.print("[dim]dry run: nothing was called or written (re-run with --apply to spend)[/dim]"
+                          if any_work else "[dim]nothing needs processing (--apply would only refresh Outreach)[/dim]")
     finally:
         conn.close()
 

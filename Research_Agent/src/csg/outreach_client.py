@@ -195,6 +195,18 @@ class OutreachClient:
             body["domains"] = domains
         return self._post("/campaigns", body, timeout=self.campaign_timeout)
 
+    def add_prospects(
+        self, campaign_id: str, *, domains: list[str], tiers: Optional[list[str]] = None,
+    ) -> dict[str, Any]:
+        """Put cached companies into an EXISTING campaign (``POST /campaigns/{id}/prospects``): each eligible company
+        with no card there gets a Manual Review card; a company that already has one is left exactly as it is. A company
+        another campaign already contacted is held back and reported, never added. Synchronous on Outreach's side
+        (it drafts one email per new card), so it gets the campaign timeout."""
+        body: dict[str, Any] = {"domains": domains}
+        if tiers:
+            body["tiers"] = tiers
+        return self._post(f"/campaigns/{quote(campaign_id, safe='')}/prospects", body, timeout=self.campaign_timeout)
+
     def prospect_delete_plan(self, domain: str) -> dict[str, Any]:
         """What Outreach would remove for this company (items, drafts, conversation, audit rows), counted."""
         return self._get(f"/prospects/{quote(domain, safe='')}/delete-plan")

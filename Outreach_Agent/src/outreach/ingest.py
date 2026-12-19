@@ -27,7 +27,7 @@ from . import manual_contact
 from . import recipients
 from .config import Config, eligible_tiers, load_config
 from .db import SupabaseConn
-from .models import Campaign, ImportedProspect, OutreachItem
+from .models import Campaign, ImportedProspect, OutreachEvent, OutreachItem
 from .personalize import _sender_signature, draft_message
 from . import draft_quality
 from .research_client import ResearchClient
@@ -208,6 +208,33 @@ def _revalidate_draft(conn: SupabaseConn, cfg: Optional[Config], before: Outreac
             pass
 
 
+def _greet_new_recipient(conn: SupabaseConn, item: OutreachItem, previous: Optional[str], new: Optional[str],
+                         now: ImportedProspect) -> None:
+    """A card written with no recipient opens "Hi there,". When a contact first arrives for it, address that person.
+
+    Only the code-added salutation changes, and only on a draft nobody has edited (a revised or hand-written draft is
+    never touched), only when the card had no recipient before, and only when the new contact's first name is known.
+    The draft as it was is kept in the audit trail. The card stays where it is: this never approves and never sends.
+    Tier C cards only: a Tier A/B card that gains a contact follows it exactly as before (its opening is not touched)."""
+    if previous or not new or (now.tier or "").upper() != "C" or item.personalized_from in draft_review.EDITED_SOURCES:
+        return
+    contact = next((c for c in recipients.known_contacts(now) if recipients.same_address(c.get("email"), new)), None)
+    first = ((contact or {}).get("first_name") or "").strip()
+    if not first:
+        return
+    from .recipient_change import swap_greeting
+    body, changed = swap_greeting(item.body, "there", first)
+    if not changed:
+        return
+    db.update_item_fields(conn, item.item_id, body=body)
+    stamp = db.utcnow()
+    db.add_event(conn, OutreachEvent(
+        event_id=f"{item.item_id}-greeting-{int(stamp.timestamp() * 1000000)}", item_id=item.item_id,
+        event_type="greeting_updated", from_stage=item.stage, to_stage=item.stage, actor="system",
+        detail={"recipient": new, "first_name": first, "previous_body": item.body,
+                "reason": "a contact arrived for a card that had none; only the salutation changed"}))
+
+
 def _follow_recipient(
     conn: SupabaseConn, item: OutreachItem, previous: Optional[ImportedProspect], now: ImportedProspect,
 ) -> None:
@@ -232,6 +259,7 @@ def _follow_recipient(
     changed = bool(own) != bool(new) or (new is not None and not recipients.same_address(own, new))
     if changed:
         db.update_item_fields(conn, item.item_id, to_email=new)
+        _greet_new_recipient(conn, item, own, new, now)
     if item.stage == "pending" and changed:
         reason = ("the recipient has no usable contact email any more" if new is None else "the recipient changed")
         db.set_stage(conn, item.item_id, "needs_review", actor="system",

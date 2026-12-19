@@ -177,7 +177,7 @@ def outreach(monkeypatch, research):
     sent: list = []
     monkeypatch.setattr(ingest, "ResearchClient", lambda cfg: client)
     monkeypatch.setattr(ingest, "draft_message", lambda cfg, p, **k: (
-        drafted.append(p.research_domain), SimpleNamespace(subject=f"Subject {p.research_domain}", body="Body",
+        drafted.append(p.research_domain), SimpleNamespace(subject=f"Subject {p.research_domain}", body="Hi there,\n\nBody",
                                                            personalized_from="research_data"))[1])
     monkeypatch.setattr(pipeline, "send_via_channel", lambda *a, **k: sent.append((a, k)))
     cfg = load_config()                     # the shipped outreach.yaml: min_score 34, tiers A/B/C
@@ -521,3 +521,95 @@ def test_a_failure_while_adding_the_cards_leaves_the_sent_items_alone_and_the_re
     assert len(items) == 12 and sorted(i.research_domain for i in items if i.item_id not in sent_ids) == sorted(TIER_C[PREVIOUS])
     assert len({i.research_domain for i in items}) == 12                                       # one card per company
     assert {t: b for t, b in {t: before[t] - _rows(conn.tables).get(t, Counter()) for t in before}.items() if b} == {}
+
+
+# --- after qualification and contact discovery -------------------------------------------------------------------------
+#
+# ``csg process-tier-c`` stores a qualification and Hunter's contacts for the advanced Tier C companies (tested in
+# Research). What matters across the two agents is what those stored rows do: Research's real routes now release the
+# contacts of a Tier C company the record advanced, and Outreach's real import reaches the card of a company that
+# already has one (17 December: four cards made without contacts) or makes the card with the contact (18 December).
+
+def _processed(monkeypatch, run, contacts_by_domain):
+    """Research as it is after processing: a stored qualification for every Tier C company and these contacts."""
+    tier_c_domains = set(TIER_C[run])
+    ab = lambda d: _tier(d) in ("A", "B")              # noqa: E731 -- A/B keep what they had
+    monkeypatch.setattr(db, "get_qualification", lambda conn, d, r: (
+        {"pain_summary": f"hiring at {d}", "recommended_angle": "a"} if ab(d) or d in tier_c_domains else None))
+    monkeypatch.setattr(db, "get_contacts", lambda conn, d: (
+        [_person(d)] if ab(d) else [dict(c) for c in contacts_by_domain.get(d, [])]))
+
+
+def _hunter_person(domain, *, position="Head of Talent Acquisition", verification="valid", first="Pat", last="Lee"):
+    return {"email": f"{first.lower()}@{domain}", "first_name": first, "last_name": last, "source": "hunter",
+            "position": position, "verification": verification}
+
+
+def test_the_18_december_cards_are_made_with_the_contact_research_found_and_each_outcome_reads_as_it_is(
+        monkeypatch, research, outreach):
+    run = LATEST
+    campaign = _existing_campaign(outreach, run, sent=False)
+    before = _snapshot(outreach, campaign.campaign_id)
+    tier_c.apply(None, run, [d for d in TIER_C[run] if d != "vikingcloud.com"])
+    domains = [d for d in TIER_C[run] if d != "vikingcloud.com"]                   # the five approved companies
+    _processed(monkeypatch, run, {
+        "oversight.com": [_hunter_person("oversight.com")],                                         # verified, suitable
+        "answerrocket.com": [_hunter_person("answerrocket.com", verification="accept_all")],        # not confirmed
+        "finquery.com": [_hunter_person("finquery.com", position="Benefits Manager", first="Kim")], # wrong role
+    })                                                                                              # tractian, greyorange: none
+
+    for d in domains:                                                    # the company page now releases the contacts
+        page = api.company_detail(run, d)
+        assert page["handoff"]["advanced"] is True and page["handoff"]["selection"] == "recorded"
+        assert bool(page["contacts"]) == (d in ("oversight.com", "answerrocket.com", "finquery.com")), d
+    outreach.client.min_scores.clear()
+    imported, _ = ingest.import_prospects(outreach.conn, outreach.cfg, run, domains=domains)
+    campaign_result = ingest.add_prospects_to_campaign(outreach.conn, outreach.cfg, campaign.campaign_id, domains=domains)
+
+    assert sorted(imported_p.research_domain for imported_p in imported) == sorted(domains)
+    assert sorted(r["domain"] for r in campaign_result["added"]) == sorted(domains)
+    after = _snapshot(outreach, campaign.campaign_id)
+    new = {v[0]: v for k, v in after.items() if k not in before}
+    assert {k: v for k, v in after.items() if k in before} == before              # the existing A/B items, exactly
+    assert {v[1] for v in new.values()} == {"needs_review"}                        # nothing approved, pending or sent
+    assert new["oversight.com"][2] == "pat@oversight.com"
+    assert new["answerrocket.com"][2] == "pat@answerrocket.com"                   # held: a person must approve the address
+    assert new["tractian.com"][2] is None and new["greyorange.com"][2] is None    # no contact: "Contact needed", none invented
+    assert outreach_db.get_prospect(outreach.conn, "tractian.com").contact_email is None
+    assert outreach_db.get_prospect(outreach.conn, "oversight.com").raw_prospect["qualification"]["pain_summary"]
+    assert outreach.sent == []
+
+
+def test_the_17_december_cards_made_without_contacts_follow_the_contacts_found_later_and_the_sent_ones_stay(
+        monkeypatch, research, outreach):
+    run = PREVIOUS
+    campaign, sent_ids = _sent_campaign(outreach, run)
+    tier_c.apply(None, run)
+    job = _tier_c_import(outreach, run, campaign.campaign_id, monkeypatch)             # how production holds them today
+    assert job.status == "done"
+    cards = {i.research_domain: i for i in outreach_db.list_items(outreach.conn, campaign_id=campaign.campaign_id)
+             if i.item_id not in sent_ids}
+    assert set(cards) == set(TIER_C[run]) and {c.to_email for c in cards.values()} == {None}
+    sent_before = _snapshot(outreach, campaign.campaign_id)
+    sent_before = {k: v for k, v in sent_before.items() if k in sent_ids}
+    greeting_before = {d: c.body for d, c in cards.items()}
+
+    _processed(monkeypatch, run, {
+        "calendly.com": [_hunter_person("calendly.com", position="Head of Talent Acquisition"),
+                         _hunter_person("calendly.com", position="Recruiting Manager", first="Sam")],
+        "codoxo.com": [_hunter_person("codoxo.com", position="Benefits Manager", first="Kim")],
+    })
+    again = _tier_c_import(outreach, run, campaign.campaign_id, monkeypatch)             # Outreach's own import: a refresh
+
+    assert again.status == "done" and again.result["campaign"]["added"] == []             # no second card for anybody
+    now = {i.research_domain: i for i in outreach_db.list_items(outreach.conn, campaign_id=campaign.campaign_id)
+           if i.item_id not in sent_ids}
+    assert set(now) == set(TIER_C[run]) and {c.item_id for c in now.values()} == {c.item_id for c in cards.values()}
+    assert now["calendly.com"].to_email == "pat@calendly.com"                             # the best-ranked suitable person
+    assert now["calendly.com"].stage == "needs_review" and now["calendly.com"].body.startswith("Hi Pat,")
+    assert now["codoxo.com"].to_email is not None and now["codoxo.com"].stage == "needs_review"
+    assert now["apptega.com"].to_email is None and now["relaypayments.com"].to_email is None
+    assert now["apptega.com"].body == greeting_before["apptega.com"]                       # no contact: nothing changed
+    assert {k: v for k, v in _snapshot(outreach, campaign.campaign_id).items() if k in sent_ids} == sent_before
+    assert {c.stage for c in now.values()} == {"needs_review"} and outreach.sent == []
+

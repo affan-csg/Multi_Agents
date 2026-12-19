@@ -77,6 +77,15 @@ def no_provider(monkeypatch):
     monkeypatch.setattr(contacts_mod, "find_contacts", boom, raising=False)
 
 
+@pytest.fixture(autouse=True)
+def no_processing_after_recording(monkeypatch):
+    """`extend-tier-c --apply` goes on to qualify and search (`tier_c_process`, tested in test_tier_c_process.py);
+    these tests are about the record, so that step is replaced by one that fails if a test reaches it unplanned."""
+    reached: list[tuple] = []
+    monkeypatch.setattr(cli, "_process_tier_c", lambda *a, **k: reached.append((a, k)))
+    return reached
+
+
 @pytest.fixture
 def store(monkeypatch, no_provider):
     return Store(SELECTED, tiers="AB").install(monkeypatch)
