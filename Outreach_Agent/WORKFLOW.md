@@ -69,9 +69,11 @@ either agent's API is down.
 A Research run happens → Import + campaign (by hand, or automatic) → review drafts → send
 ```
 
-1. **Import** — pull the run's selected Tier A/B prospects (tier + score +
+1. **Import** — pull the run's selected Tier A/B/C prospects (tier + score +
    contact) from a Research Agent run into this agent's own `prospects` cache.
-   A company with no usable contact email is excluded here. By hand
+   A company with no usable contact email is still imported (it waits in
+   Manual Review as **Contact needed**; see the README's "No contact, no
+   problem"). By hand
    (`outreach import-prospects`/Prospects page), or automatically right after
    Research finds contacts. Every excluded company is reported back as
    `excluded_no_contact`.
@@ -79,8 +81,9 @@ A Research run happens → Import + campaign (by hand, or automatic) → review 
    (ranked by Research's score — see step 1 below) that are not already queued
    in another campaign, draft every message up front, and file each item into
    `pending` (verified address, personalized draft, research that is not weak)
-   or `needs_review`. A prospect with no usable address gets no item and is
-   listed in `excluded_no_contact`. Any domain with an active `outreach_items`
+   or `needs_review`. A prospect with no usable address still gets an item, in
+   `needs_review` as **Contact needed** (it can never be approved until an
+   address is found or typed in). Any domain with an active `outreach_items`
    row (stage is not `failed`) in another campaign is skipped to prevent
    re-queuing; failed items do not block. `limit` is a ceiling on the
    contactable prospects. If nothing is eligible, the "no contactable
@@ -480,7 +483,7 @@ service-role key from a trusted backend, same posture as the Research Agent.
 
 - `research` — `api_base` (overridable via `RESEARCH_API_BASE` env var, so a
   dev/prod split never needs a YAML edit), `qualified_tiers`.
-- `selection` — `limit` (25), `tiers` (A,B), `min_score`, `require_contact_email`.
+- `selection` — `limit` (25), `tiers` (A, B, C; Tier D is never eligible, whatever a request names), `min_score` (34: Research's Tier C starts at 35, so this lets all of Tier C through while the tier check keeps Tier D out), `require_contact_email`.
 - `sending` — `channel` (`email` only today), `from_name`/`from_email`/`reply_to`
   (also env-overridable), `rate_limit_per_minute`, `dry_run`.
 - `personalization` — prompt template paths, `max_open_reqs_cited`,
@@ -841,7 +844,11 @@ the process running `Server/app.py`, whose lifespan starts
 - **Follow-ups** ([conversation/followup.py](src/outreach/conversation/followup.py)):
   exact elapsed time since the original `sent_at` — day 2 Waiting, day 7
   follow-up #1, day 14 follow-up #2, day 21 terminal `not_interested` only if
-  #2 was actually sent with no reply/booking/bounce/opt-out. Each follow-up is
+  #2 was actually sent with no reply/booking/bounce/opt-out. A follow-up whose
+  day falls on a Saturday or Sunday (UTC) waits for the following Tuesday at
+  the same time of day (`followup.followup_due_at`); the day-2 and day-21 moves
+  send nothing and are not shifted, and an overdue weekday follow-up is still
+  sent at the next tick. Each follow-up is
   first claimed in `followup_attempts` (`UNIQUE(item_id, followup_number)`),
   state is re-read before and after composing, sends retry up to 3 times, and
   a claim left by a crash is never resent. Follow-ups are always drafted;

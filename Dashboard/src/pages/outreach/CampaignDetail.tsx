@@ -1168,7 +1168,8 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
         {convSettings && (
           <div className="sync-card-foot">
             Schedule: waiting after day {convSettings.followup_after_days} · follow-ups on day{" "}
-            {convSettings.followup_days.slice(0, convSettings.max_followups).join(", ")} · marked failed on day{" "}
+            {convSettings.followup_days.slice(0, convSettings.max_followups).join(", ")} (a Saturday or Sunday date is
+            moved to the following Tuesday) · marked failed on day{" "}
             {convSettings.no_response_after_days}
           </div>
         )}

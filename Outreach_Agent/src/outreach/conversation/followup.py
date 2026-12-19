@@ -23,7 +23,7 @@ thing an outreach automation can do.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Literal, Optional
 
 from ..models import ConversationSettings, OutreachItem
@@ -33,6 +33,27 @@ from ..models import ConversationSettings, OutreachItem
 # this, raising max_followups would fire every remaining nudge on one tick,
 # since each would independently see the same long silence since the original.
 _MIN_DAYS_BETWEEN_FOLLOWUPS = 3
+
+# Follow-ups are never sent on a weekend. A follow-up whose scheduled moment
+# (original sent_at + its configured day) falls on a Saturday or Sunday, in
+# UTC like every other timer here, waits for the following TUESDAY -- not
+# Monday. Monday to Friday is sent as scheduled. The time of day is kept.
+_SATURDAY, _SUNDAY = 5, 6
+_WEEKEND_POSTPONE_DAYS = {_SATURDAY: 3, _SUNDAY: 2}
+
+
+def weekend_adjusted(moment: datetime) -> datetime:
+    """`moment` itself on Monday to Friday; the following Tuesday (same time
+    of day) when it falls on a Saturday or Sunday."""
+    return moment + timedelta(days=_WEEKEND_POSTPONE_DAYS.get(moment.weekday(), 0))
+
+
+def followup_due_at(sent_at: datetime, due_day: int) -> datetime:
+    """When follow-up `due_day` (the campaign's configured day) may go out:
+    `sent_at` + `due_day` days, moved off a weekend. Applies to every
+    follow-up alike; the day-2 Waiting move and the terminal no-response
+    move send nothing and are not shifted."""
+    return weekend_adjusted(_naive(sent_at) + timedelta(days=due_day))
 
 
 def _naive(dt: Optional[datetime]) -> Optional[datetime]:
@@ -138,7 +159,8 @@ def next_action(
 
     Schedule (UTC, all measured from the ORIGINAL sent_at):
         followup_after_days  -> sent -> waiting
-        followup_days[n-1]   -> follow-up n (one per tick, 3 days apart at least)
+        followup_days[n-1]   -> follow-up n (one per tick, 3 days apart at least);
+                                a day that lands on Saturday/Sunday waits for Tuesday
         no_response_after_days -> terminal, only after the LAST follow-up was
                                   actually sent (ledger status "sent")"""
     reason = ineligible_reason(item, ctx)
@@ -172,9 +194,13 @@ def next_action(
         if status == "failed" and ctx.attempt_failures.get(n, 0) >= MAX_SEND_ATTEMPTS:
             return Action("none", f"follow-up #{n} failed {MAX_SEND_ATTEMPTS} times", number=n)
         due_day = settings.followup_days[n - 1]
-        if elapsed < due_day:
-            return Action("none", f"follow-up #{n} not due", number=n,
-                          due_in_days=max(due_day - elapsed, spacing_wait))
+        due_at = followup_due_at(item.sent_at, due_day)
+        if now < due_at:
+            why = f"follow-up #{n} not due"
+            if due_at != _naive(item.sent_at) + timedelta(days=due_day):
+                why += f" (day {due_day} falls on a weekend; waits for Tuesday)"
+            return Action("none", why, number=n,
+                          due_in_days=max((due_at - now).total_seconds() / 86400.0, spacing_wait))
         if not spaced:
             return Action("none", f"follow-up #{n} waiting for spacing", number=n,
                           due_in_days=spacing_wait)

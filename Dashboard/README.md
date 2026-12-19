@@ -191,6 +191,17 @@ form disables re-selecting a run that already has one (checked against the
 already-loaded campaign list, not a new API constraint), with the Test
 Campaign option exempted since it's never tied to a run.
 
+## Tests
+
+```
+npx tsc -b --noEmit   # type check
+npm test              # Vitest, ~400 tests
+```
+
+On Windows, start Vitest from an upper-case drive path (`C:\dev\...`). CI runs only the type check, so run `npm test` before a push.
+
+Campaign Detail's Conversation settings footer reads the schedule from the campaign's settings and states the weekend rule: follow-ups on day 7 and 14, with a Saturday or Sunday date moved to the following Tuesday.
+
 ## What this is not
 
 - Not a new source of truth — every value shown is fetched from an agent's

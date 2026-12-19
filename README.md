@@ -8,7 +8,7 @@ below); the Dashboard is still its own dev server.
 | Project | What it does | Reached at |
 |---|---|---|
 | [Research_Agent](Research_Agent/README.md) | Discovers US companies, scores/tiers them as staffing prospects, never re-processes a company it has already seen (global de-duplication), finds contacts, and (optionally) runs an LLM qualification pass (`csg qualify`). | `:8000/research` |
-| [Outreach_Agent](Outreach_Agent/README.md) | Pulls qualified (Tier A/B) companies from Research over HTTP, builds campaigns, drafts personalized emails, and sends them. Also hosts the **Conversation Agent** (replies/follow-ups after send), the **Feedback Learning / Optimization Agent** (learns from performance, edits, outcomes; feeds insights back into drafts), the **Calendly** integration, **automatic polling** (inbox + Calendly sync + follow-ups on a schedule), and the **Analytics Dashboard** (multi-account, multi-campaign, per-sender analytics with drill-down). | `:8000/outreach` |
+| [Outreach_Agent](Outreach_Agent/README.md) | Pulls the companies a Research run selected (Tier A/B, and Tier C when the run includes it; never Tier D) from Research over HTTP, builds campaigns, drafts personalized emails, and sends them. Also hosts the **Conversation Agent** (replies/follow-ups after send), the **Feedback Learning / Optimization Agent** (learns from performance, edits, outcomes; feeds insights back into drafts), the **Calendly** integration, **automatic polling** (inbox + Calendly sync + follow-ups on a schedule), and the **Analytics Dashboard** (multi-account, multi-campaign, per-sender analytics with drill-down). | `:8000/outreach` |
 | [Dashboard](Dashboard/README.md) | The only UI for both agents — a React/Vite app that talks to both backends directly from the browser behind a password screen. No database or backend of its own. Includes a dedicated Learning & Optimization tab under Outreach Agent. | `:5173` |
 
 ```
@@ -156,9 +156,13 @@ project — see each one's own README:
    be found at all (e.g. a fully JS-rendered site) is tracked as
    `hiring_signal="unknown"` instead, and is never scored, qualified, or
    displayed as a confirmed zero.
-3. **Hand off** (automatic or manual) — Tier A/B companies with a contact are
-   imported into Outreach, either by hand or automatically right after
-   Research finishes qualifying + finding contacts for a run.
+3. **Hand off** (automatic or manual) — the companies the run selected (Tier
+   A/B, plus Tier C when the run's selection is "All Tier A + B + C" or Tier C
+   is added afterwards with `csg extend-tier-c`; never Tier D) are imported
+   into Outreach, either by hand or automatically right after Research
+   finishes qualifying + finding contacts for a run. A selected company with
+   no usable contact email is imported too and waits in Manual Review as
+   **Contact needed**.
 4. **Personalize** (Outreach Agent) — drafts an email per prospect using the
    richest data actually available, in order: `pain_summary`/
    `recommended_angle` (if `csg qualify` finished) → other cached research
@@ -183,7 +187,10 @@ project — see each one's own README:
    cancellations, which the email-based detection above cannot. A reply that clearly
    declines ("not interested", "no thanks", "remove me", etc.) moves the card
    to the terminal **Failed** stage instead — no automatic follow-up is ever
-   sent once a card lands there. It is **off by default per campaign**, and
+   sent once a card lands there. Follow-up #1 is due on day 7 and #2 on day 14
+   after the send; one that would land on a Saturday or Sunday (UTC) waits for
+   the following Tuesday, and the campaign's Conversation settings footer in
+   the Dashboard says so. It is **off by default per campaign**, and
    even when on it only *drafts* outgoing email unless `auto_reply` is also
    enabled. With it off, those stages are moved by hand exactly as before.
    Replies are checked by the Dashboard button / CLI tick, or automatically
@@ -239,17 +246,20 @@ so no live database or API keys are needed to run them (Research's fake lives
 in `tests/test_db_roundtrip.py`; Outreach's in `tests/conftest.py`):
 
 ```
-cd Research_Agent && pytest    # 323 tests (incl. global de-duplication)
-cd Outreach_Agent  && pytest   # 724 tests (outreach + conversation + learning + optimization + Calendly + automation + analytics)
+cd Research_Agent && pytest    # ~4,000 tests (~150 more need a real Postgres and are skipped)
+cd Outreach_Agent  && pytest   # ~1,800 tests (outreach + conversation + learning + optimization + Calendly + automation + analytics)
 cd Server          && pytest   # single-port mounting, lifespans, WebSockets, CORS, auth, DB isolation
                                # (needs all three packages installed: pip install -e Research_Agent -e Outreach_Agent -e Server)
 ```
 
-The Dashboard has no test suite; its guard rail is the TypeScript compiler:
+The Dashboard has a Vitest suite (~400 tests) beside the TypeScript compiler:
 
 ```
 cd Dashboard && npx tsc -b --noEmit
+cd Dashboard && npm test        # on Windows, start from an upper-case drive path (C:\dev\...)
 ```
+
+CI runs the typecheck only (and that step is `continue-on-error`), so run `npm test` yourself before a push. To release, follow the **Release checklist** in [DEPLOYMENT.md](DEPLOYMENT.md#release-checklist-every-push-to-main-deploys).
 
 See [.github/workflows/ci.yml](.github/workflows/ci.yml) for how these run
 in CI.

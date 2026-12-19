@@ -13,7 +13,7 @@ import pytest
 from outreach.conversation import followup
 from outreach.models import ConversationSettings, OutreachItem
 
-SENT_AT = datetime(2026, 3, 1, 9, 0, 0)
+SENT_AT = datetime(2026, 3, 2, 9, 0, 0)  # a Monday: days 7/14/21 are Mondays too (weekend rule: test_followup_weekends.py)
 
 
 def at(days: float) -> datetime:

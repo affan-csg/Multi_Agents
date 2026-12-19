@@ -53,7 +53,7 @@ The core workflow selects prospects for a campaign, generates personalized email
 Outreach also contains several related but independently scoped capabilities:
 
 - **Conversation Agent:** Processes post-send replies using IMAP, classifies messages, records conversation history, and advances campaign stages. It is disabled by default per campaign. Enabling it allows reply processing and draft creation; sending those replies automatically requires the separate `auto_reply` setting.
-- **Follow-ups and automation:** Follow-ups are subject to configured schedules and limits. The Server's background polling loop is opt-in using `AUTO_SYNC_ENABLED`; without it, inbox and follow-up processing can be initiated manually.
+- **Follow-ups and automation:** Follow-ups are subject to configured schedules and limits. The default schedule is follow-up #1 on day 7 and #2 on day 14 after the send (at most two), then a day-21 no-response move; a follow-up that would land on a Saturday or Sunday (UTC) waits for the following Tuesday. The Server's background polling loop is opt-in using `AUTO_SYNC_ENABLED`; without it, inbox and follow-up processing can be initiated manually.
 - **Calendly integration:** Optional API synchronization and signed webhooks attach booking and cancellation events to prospects. The integration can enrich booking views and reconcile calendar cancellations with campaign stages.
 - **Feedback Learning:** Records AI-generated and human-edited drafts, observes outcomes, and surfaces confidence-gated patterns to guide later drafts. It reports associations, not causal effects.
 - **Campaign Optimization:** Compares campaign strategies and observed outcomes, supports explicit recommendation adoption tracking, and reports comparisons with a non-causality caveat.
@@ -80,7 +80,7 @@ Dashboard functionality includes research runs and company details, saved compan
 
 ## 4. End-to-End Business Flow
 
-1. **Configure an ICP and start a research run.** A run is initiated through the Dashboard/API or the CLI. The API/Dashboard workflow can automatically qualify and find contacts for a capped number of Tier A/B companies; CLI usage keeps those potentially quota-consuming steps explicit unless requested.
+1. **Configure an ICP and start a research run.** A run is initiated through the Dashboard/API or the CLI. The API/Dashboard workflow can automatically qualify and find contacts for a capped number of Tier A/B companies (or every Tier A, B and C company when "All Tier A + B + C" is chosen; Tier D never advances); CLI usage keeps those potentially quota-consuming steps explicit unless requested.
 2. **Discover and assess companies.** Research collects company details and hiring signals, checks for duplicates and suppression, and calculates a rules-based score and tier. An unavailable careers/ATS source is distinguished from a verified source that has no open roles.
 3. **Qualify and find contacts.** When enabled by the selected workflow, an LLM generates a pain summary and recommended angle; Hunter.io looks for verified email contacts. Qualification attempts and failures are recorded.
 4. **Optionally hand off to Outreach.** When `OUTREACH_API_BASE` is configured and the relevant qualification/contact stages ran, Research calls Outreach over HTTP. Contactable prospects are imported and can be placed into a campaign with personalized drafts. A hand-off failure is recorded without invalidating the completed research run.
@@ -129,7 +129,7 @@ This is a shared-password model, not a multi-user identity/role system. Standalo
 
 ## 8. Deployment And Development
 
-The recommended deployment is the repository Docker image running `Server/app.py` as one backend service, with the Dashboard deployed separately as a static SPA. The repository also includes a Vercel multi-service option and supports standalone agents for isolated operation. The Vercel/standalone shapes do not provide the Server's shared-password middleware or long-running background scheduler; see `DEPLOYMENT.md` for tradeoffs and exact setup.
+The recommended deployment is the repository Docker image running `Server/app.py` as one backend service, with the Dashboard deployed separately as a static SPA. The repository also includes a Vercel multi-service option and supports standalone agents for isolated operation. The Vercel/standalone shapes do not provide the Server's shared-password middleware or long-running background scheduler; see `DEPLOYMENT.md` for tradeoffs, exact setup and the release checklist (a push to `main` deploys).
 
 For local development, install the three Python packages into one environment, start the Server composition app on port 8000, and start the Dashboard with Vite (typically port 5173). Set up both independent Supabase projects and their schemas before exercising database-backed workflows. See `QUICKSTART.md`, `run.txt`, and the component READMEs for exact commands and environment setup.
 

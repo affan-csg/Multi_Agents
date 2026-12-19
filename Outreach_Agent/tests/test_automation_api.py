@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 from outreach import api, db
 from outreach.automation import routes as automation_routes
 from outreach.automation import runner
-from outreach.conversation import inbox
+from outreach.conversation import followup, inbox
 from outreach.conversation import routes as conv_routes
 from outreach.models import Campaign, ImportedProspect, OutreachItem
 
@@ -132,6 +132,7 @@ def test_item_conversation_exposes_followup_progress_and_next_action(client, con
     f = client.get("/items/i1/conversation").json()["followup"]
     assert f["followups_sent"] == 0 and f["followups_total"] == 2
     assert f["next_action"] == "Follow-up #1"
-    expected = sent_at + timedelta(days=7)
+    # Day 7 moved off a weekend (Saturday/Sunday wait for Tuesday), whatever day the suite runs.
+    expected = followup.followup_due_at(sent_at, 7)
     assert abs(datetime.fromisoformat(f["next_action_at"]) - expected) < timedelta(minutes=1)
     assert "auto_followup" not in f

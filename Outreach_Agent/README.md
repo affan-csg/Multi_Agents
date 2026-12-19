@@ -650,6 +650,24 @@ happens only if follow-up #2 was actually *sent* and there is still no reply,
 booking, bounce or opt-out. Defaults live in `config/outreach.yaml`
 (`conversation:`), per campaign in `conversation_settings`.
 
+**Weekends:** a follow-up is never sent on a Saturday or Sunday. Its scheduled
+moment is the original `sent_at` plus its configured day (7 for #1, 14 for #2);
+if that falls on Monday to Friday (UTC) it goes out as scheduled, and if it
+falls on a Saturday or Sunday it waits for the following **Tuesday** (not
+Monday), at the same time of day. The time is worked out when the item is
+looked at, from `sent_at`, so it also applies to items already sent when the
+rule was deployed (nothing is stored or migrated). The rule is the same for both follow-ups
+(`followup.followup_due_at`, `followup.weekend_adjusted`), the drawer's "next
+action" time shows the Tuesday, and nothing else changes: the day-2 Waiting
+move and the day-21 terminal move send nothing and keep their days, and the
+cap, the 3-day spacing, the reply/booking/opt-out blocks and the
+`followup_attempts` ledger apply as before. A weekday follow-up that is merely
+overdue (downtime) is still picked up at the next tick, even on a weekend.
+The campaign's Conversation settings footer in the Dashboard states the
+schedule and this rule ("follow-ups on day 7, 14 (a Saturday or Sunday date is
+moved to the following Tuesday)"); the days shown come from the campaign's own
+settings.
+
 **Switches:** `enabled` (agent on/off; off = no automated moves or messages,
 manual pipeline management untouched) and `auto_reply`. Follow-ups at day 7 and
 14 are always *drafted* automatically (one per number); they are *sent*
@@ -680,14 +698,13 @@ Automation tables and endpoints live in [src/outreach/automation/](src/outreach/
 pytest
 ```
 
-724 tests, no network (a fake in-memory PostgREST fixture in
+About 1,800 tests, no network (a fake in-memory PostgREST fixture in
 [tests/conftest.py](tests/conftest.py) stands in for Supabase; the Calendly
 suite additionally never calls `api.calendly.com` — `httpx.Client.get/post`
 is monkeypatched per test; no test can reach Gemini: an autouse guard in
 `tests/conftest.py` clears every provider key and replaces the client factory
-with a loud failure) — roughly 128 core Outreach + 197 Conversation + 94 Automation/
-follow-up + 110 Learning + 41 Campaign-Level Optimization + 120 Calendly
-Integration + 29 Analytics tests, by file:
+with a loud failure) — the main files are listed below (not exhaustive; `tests/` is the
+full set):
 
 - [test_ingest.py](tests/test_ingest.py) — importing prospects from
   Research's API response shape; that a tier-matching company with no
@@ -927,6 +944,7 @@ campaigns/strategies against each other rather than diffing single edits.
   [test_automation_api.py](tests/test_automation_api.py),
   [test_automation_followups.py](tests/test_automation_followups.py),
   [test_followup_schedule.py](tests/test_followup_schedule.py),
+  [test_followup_weekends.py](tests/test_followup_weekends.py) (the Saturday/Sunday-to-Tuesday rule for both follow-ups),
   [test_inbox_since.py](tests/test_inbox_since.py) — the DB-leased polling
   cycle (no overlap, failure backoff, skip-on-failed-read), the
   `/automation/*` routes and settings clamping, the day-2/7/14/21 follow-up

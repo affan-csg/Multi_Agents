@@ -53,20 +53,21 @@ See each project's README for environment variable setup:
 All tests run offline against an in-memory PostgREST fixture — no live database or API keys needed.
 
 ```bash
-# Research Agent (323 tests)
+# Research Agent (~4,000 tests)
 cd Research_Agent && pytest
 
-# Outreach Agent (724 tests: Outreach + Conversation + Learning + Optimization + Calendly + Automation + Analytics)
+# Outreach Agent (~1,800 tests: Outreach + Conversation + Learning + Optimization + Calendly + Automation + Analytics)
 cd Outreach_Agent && pytest
 
 # Server (composition layer tests; needs all three packages installed in the active venv)
 cd Server && pytest
 
-# Dashboard (TypeScript type checking)
+# Dashboard (TypeScript type checking, then the Vitest suite)
 cd Dashboard && npx tsc -b --noEmit
+cd Dashboard && npm test
 ```
 
-Or `make test` runs all of the above. CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs the same four jobs on push to `main` and on PRs (Python 3.11, Node 20; the Dashboard typecheck step is currently `continue-on-error`).
+`make test` runs the three Python suites and the Dashboard typecheck, not Vitest, so run `npm test` yourself. CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs the Research, Outreach and Server suites, the Dashboard typecheck (currently `continue-on-error`, and it does not run Vitest) and a worker-image Chromium check on push to `main` and on PRs (Python 3.11, Node 20). **CI does not gate deployment**: a push to `main` deploys whether or not CI is green, so the checks must pass before you push (see the Release checklist in [DEPLOYMENT.md](DEPLOYMENT.md#release-checklist-every-push-to-main-deploys)).
 
 The in-memory fake PostgREST used by the suites lives in `Outreach_Agent/tests/conftest.py` and, for Research, `Research_Agent/tests/test_db_roundtrip.py` (Research has no `conftest.py`).
 
@@ -95,7 +96,7 @@ Each agent is **completely independent**:
 
 1. **Clarify scope**: Is it Research, Outreach, Dashboard, or multi-agent?
 2. **Add tests first** (or alongside). Both agents' test suites are comprehensive and run offline.
-3. **Update schemas** if you add/modify database tables (edit `schema.sql` and create a migration in `migrations/NNN_*.sql`). Research migrations are 001-005; Outreach uses 001-010, 014, 014b (011-013 were folded into `schema.sql`) — pick the next free number.
+3. **Update schemas** if you add/modify database tables (edit `schema.sql` and create a migration in `migrations/NNN_*.sql`). Research migrations are 001-019 (next free: 020); Outreach uses 001-010, 014, 014b, 015, 016 (011-013 were folded into `schema.sql`; next free: 017) — pick the next free number.
 4. **Update READMEs** for user-facing changes (setup, CLI commands, config options, deployment).
 
 ### Database changes

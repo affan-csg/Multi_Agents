@@ -680,6 +680,10 @@ entirely Outreach's own `create_campaign_from_prospects` logic (see
 [Outreach_Agent/WORKFLOW.md](../Outreach_Agent/WORKFLOW.md#2-create-campaign--ingestpy)) —
 this codebase has no opinion on it beyond triggering the call.
 
+> **Superseded.** A selected company with no usable contact email now advances and waits in Outreach's Manual Review as **Contact needed**
+> (see "No contact, no problem" in [README.md](README.md#outreach-hand-off)). The paragraph below describes the earlier hard exclusion and is
+> kept for history.
+
 **A Tier A/B company with no contact never reaches Outreach at all.** Both
 Outreach calls report back which tier-matching companies they left out for
 lacking a contact email (`excluded_no_contact`, a list of `{"domain", "name",
