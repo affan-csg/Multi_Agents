@@ -12,6 +12,8 @@ leave the Outreach Agent exactly as it was.
 
 from __future__ import annotations
 
+import logging
+
 from typing import Any, Optional
 
 from fastapi import APIRouter, HTTPException
@@ -327,7 +329,8 @@ def revise_draft(message_id: str, req: ReviseDraftRequest) -> dict[str, Any]:
             from ..learning.context import get_learning_context_summary
             learning_ctx = get_learning_context_summary(conn)
         except Exception:
-            pass  # learning unavailable -- draft proceeds unmodified, see rl_prompt.md section 12
+            # Learning is optional: the reply is drafted without its guidance. Logged, never silent.
+            logging.getLogger("outreach.learning").exception("learning: insight guidance unavailable for a reply draft")
         from ..optimization.context import fetch_optimization_context_safely
         optimization_ctx = fetch_optimization_context_safely(conn)
         combined_ctx = "\n\n".join(c for c in (learning_ctx, optimization_ctx) if c) or None
@@ -343,17 +346,14 @@ def revise_draft(message_id: str, req: ReviseDraftRequest) -> dict[str, Any]:
             raise HTTPException(502, str(exc))
 
         db.update_conversation_message(conn, message_id, subject=subject, body=body)
-        try:
-            from ..learning.db import record_draft_edit
-            record_draft_edit(
-                conn, item_id=item.item_id, campaign_id=item.campaign_id, source="conversation_revise",
-                before_subject=before_subject, before_body=before_body,
-                after_subject=subject, after_body=body,
-                instruction=req.instruction, message_id=message_id,
-                prospect=prospect.model_dump(mode="json") if prospect else None,
-            )
-        except Exception:
-            pass  # learning write failure must never break the revise response
+        from ..learning import db as learning_db
+        learning_db.safe_record_draft_edit(   # a failure is logged and audited, and never breaks the response
+            conn, item_id=item.item_id, campaign_id=item.campaign_id, source="conversation_revise",
+            before_subject=before_subject, before_body=before_body,
+            after_subject=subject, after_body=body,
+            instruction=req.instruction, message_id=message_id,
+            prospect=prospect.model_dump(mode="json") if prospect else None,
+        )
         return {"status": "ok", "message_id": message_id, "subject": subject, "body": body}
     finally:
         conn.close()
@@ -390,7 +390,8 @@ def redraft_draft(message_id: str) -> dict[str, Any]:
             from ..learning.context import get_learning_context_summary
             learning_ctx = get_learning_context_summary(conn)
         except Exception:
-            pass  # learning unavailable -- draft proceeds unmodified, see rl_prompt.md section 12
+            # Learning is optional: the reply is drafted without its guidance. Logged, never silent.
+            logging.getLogger("outreach.learning").exception("learning: insight guidance unavailable for a reply draft")
         from ..optimization.context import fetch_optimization_context_safely
         optimization_ctx = fetch_optimization_context_safely(conn)
         combined_ctx = "\n\n".join(c for c in (learning_ctx, optimization_ctx) if c) or None
@@ -406,16 +407,13 @@ def redraft_draft(message_id: str) -> dict[str, Any]:
             )
         subject, body = composed
         db.update_conversation_message(conn, message_id, subject=subject, body=body)
-        try:
-            from ..learning.db import record_draft_edit
-            record_draft_edit(
-                conn, item_id=item.item_id, campaign_id=item.campaign_id, source="conversation_redraft",
-                before_subject=before_subject, before_body=before_body,
-                after_subject=subject, after_body=body, message_id=message_id,
-                prospect=prospect.model_dump(mode="json") if prospect else None,
-            )
-        except Exception:
-            pass  # learning write failure must never break the redraft response
+        from ..learning import db as learning_db
+        learning_db.safe_record_draft_edit(
+            conn, item_id=item.item_id, campaign_id=item.campaign_id, source="conversation_redraft",
+            before_subject=before_subject, before_body=before_body,
+            after_subject=subject, after_body=body, message_id=message_id,
+            prospect=prospect.model_dump(mode="json") if prospect else None,
+        )
         return {"status": "ok", "message_id": message_id, "subject": subject, "body": body}
     finally:
         conn.close()

@@ -63,6 +63,8 @@ def _draft_for_review(conn: SupabaseConn, cfg: Config, item, prospect) -> str:
     draft = draft_message(cfg, prospect, siblings=siblings)
     db.update_item_fields(conn, item.item_id, subject=draft.subject, body=draft.body,
                           personalized_from=draft.personalized_from, to_email=prospect.contact_email)
+    from .learning import snapshots as lifecycle
+    lifecycle.capture(conn, item.item_id, lifecycle.AI_DRAFT, source="send_time", actor="system")
     if getattr(draft, "failure", None):
         draft_review.record_draft_failure(conn, item.item_id, draft.failure, source="send_time")
     stored = db.get_item(conn, item.item_id) or item
@@ -166,6 +168,12 @@ def send_campaign(
             )
             db.mark_sent(conn, item.item_id, provider_message_id=message_id, sender_email=actual_sender)
             stats.sent += 1
+            # What actually left, kept as its own snapshot (a failure to record it never undoes or blocks a send).
+            from .learning import snapshots as lifecycle
+            lifecycle.capture(conn, item.item_id, lifecycle.SENT, source="send", actor="system",
+                              subject=subject, body=body,
+                              detail={"provider_message_id": message_id, "sender": actual_sender,
+                                      "recipient": prospect.contact_email})
         except SendError as exc:
             db.mark_failed(conn, item.item_id, str(exc), sender_email=actual_sender)
             stats.failed += 1

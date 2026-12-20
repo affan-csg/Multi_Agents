@@ -227,6 +227,8 @@ def _greet_new_recipient(conn: SupabaseConn, item: OutreachItem, previous: Optio
     if not changed:
         return
     db.update_item_fields(conn, item.item_id, body=body)
+    from .learning import snapshots as lifecycle
+    lifecycle.capture(conn, item.item_id, lifecycle.SYSTEM_EDIT, source="greeting_update", actor="system")
     stamp = db.utcnow()
     db.add_event(conn, OutreachEvent(
         event_id=f"{item.item_id}-greeting-{int(stamp.timestamp() * 1000000)}", item_id=item.item_id,
@@ -514,23 +516,12 @@ def _create_items(
     existing campaign" both come through here). It never approves, never moves an item to ``pending`` and never
     sends: every item waits in Manual Review for a person. Callers decide WHO is eligible and make sure no item
     exists for the company in this campaign; this only creates."""
-    # Fetch guidance from the Feedback Learning Agent and the Campaign-Level
-    # Optimization layer before drafting -- both optional, both wrapped in
-    # try/except so a failure in either can never block campaign creation.
-    # Neither was previously wired into this specific call site (the very
-    # first draft at campaign-creation time); see learning/__init__.py and
-    # optimization/__init__.py invariant 2.
-    learning_ctx = None
-    try:
-        from .learning.context import get_learning_context_summary
-        learning_ctx = get_learning_context_summary(conn)
-    except Exception:
-        pass  # learning unavailable -- drafting proceeds unmodified
-
-    from .optimization.context import fetch_optimization_context_safely
-    optimization_ctx = fetch_optimization_context_safely(conn)
-
-    combined_context = "\n\n".join(c for c in (learning_ctx, optimization_ctx) if c) or None
+    # Guidance from the Feedback Learning Agent (active insights + a few human-written examples chosen for each
+    # company) and the Campaign-Level Optimization layer, before drafting. Built once per batch; the examples are
+    # chosen per company. Optional and failure-isolated: a problem is logged and the draft simply has less guidance,
+    # it never blocks campaign creation. See learning/__init__.py and optimization/__init__.py invariant 2.
+    from .learning.context import ContextBuilder
+    context_builder = ContextBuilder(conn, cfg, purpose="campaign_creation", campaign_id=campaign.campaign_id)
 
     # The campaign's other drafts (earlier ones already in the database, and each one made in this loop) are what a
     # new draft is compared with for repeated wording, and what it is told not to copy (draft_quality / drafting).
@@ -541,7 +532,7 @@ def _create_items(
 
     created: list[OutreachItem] = []
     for done, p in enumerate(prospects, start=1):
-        draft = draft_message(cfg, p, learning_context=combined_context, siblings=siblings)
+        draft = draft_message(cfg, p, learning_context=context_builder.for_prospect(p), siblings=siblings)
         # Every new item waits in Manual Review for a person's approval, whatever it looks like. What else may
         # hold it is shown on the card (``api._recipient_view``): no contact yet ("Contact needed"), an address
         # Hunter has not confirmed, nothing to personalize from (a 'template_only' draft means every tier of
@@ -560,6 +551,9 @@ def _create_items(
         )
         db.create_item(conn, item)
         created.append(item)
+        # The first draft, kept for good: every later edit, the approval and the send are snapshots beside it.
+        from .learning import snapshots as lifecycle
+        lifecycle.capture(conn, item.item_id, lifecycle.AI_DRAFT, source="campaign_creation", actor="system")
         if getattr(draft, "failure", None):
             # Why this item got the generic template (no key, quota, auth, outage, no research ...). Recorded
             # beside the item; it changes no stage and approves nothing -- the item waits in Manual Review.

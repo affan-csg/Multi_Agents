@@ -13,12 +13,16 @@ from pydantic import BaseModel, Field
 
 DraftSource = Literal[
     "revise", "redraft", "redraft_generic", "conversation_revise", "conversation_redraft",
+    # A draft a person typed or corrected by hand (POST /items/{id}/draft, POST /items/{id}/contact with text).
+    # Missing from this list, it made every manual edit fail validation -- and the failure was swallowed.
+    "manual",
 ]
 
 Confidence = Literal["low", "medium", "high"]
 InsightStatus = Literal["active", "insufficient_data", "retired"]
 InsightCategory = Literal[
     "cta", "length", "personalization", "opening", "subject", "followup", "human_edit_pattern",
+    "edit_vs_unedited",
 ]
 
 
@@ -26,7 +30,7 @@ class DraftVersion(BaseModel):
     """One snapshot of an AI-draft-mutating action that had a real "before"
     to diff against -- see the revise/redraft hooks in api.py and
     conversation/routes.py. Never written for the very first draft at
-    campaign-creation time (no prior version exists yet)."""
+    campaign-creation time (no prior version exists yet; the lifecycle snapshots in snapshots.py keep it)."""
 
     version_id: str
     item_id: str

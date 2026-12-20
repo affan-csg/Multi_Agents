@@ -16,6 +16,8 @@ _KEYS = {
     "conversation_settings": ("campaign_id",),
     "conversation_messages": ("message_id",),
     "draft_versions": ("version_id",),
+    "draft_snapshots": ("snapshot_id",),
+    "learning_prompt_uses": ("use_id",),
     "learning_insights": ("pattern_key",),
     "learning_events": ("event_id",),
     "campaign_optimization_insights": ("pattern_key",),
@@ -152,6 +154,17 @@ class FakeConn:
 @pytest.fixture
 def conn():
     return FakeConn()
+
+
+@pytest.fixture(autouse=True)
+def _fresh_learning_state():
+    """The capture layer remembers "the table is missing" and a failure count for the process; every test starts clean."""
+    from outreach.learning import snapshots, usage
+    snapshots.reset_state()
+    usage.reset_state()
+    yield
+    snapshots.reset_state()
+    usage.reset_state()
 
 
 @pytest.fixture(autouse=True)

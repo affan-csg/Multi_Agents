@@ -18,12 +18,19 @@ plus in-Python aggregation, the same cost class as api._aggregate_analytics.
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import Callable, Optional
 
 from ..db import SupabaseConn, utcnow
 from . import db as learning_db
 from .models import Confidence, DraftVersion, InsightCategory, LearningEvent, LearningInsight
+
+log = logging.getLogger("outreach.learning")
+
+#: What counts as a person's own edit for the editing-habit frequencies: wording they typed, and rewrites they
+#: directed with an instruction. A ``redraft`` is the MODEL writing again -- not a person's edit -- and is excluded.
+HUMAN_EDIT_SOURCES = ("manual", "revise")
 
 # --- confidence thresholds, kept as named constants for easy tuning --------
 # See rl_prompt.md section 5: "5 emails should NOT create a High confidence
@@ -198,6 +205,8 @@ def _detect_followup_timing(conn: SupabaseConn) -> Optional[LearningInsight]:
     outcome directly (rl_prompt.md's "follow-up performance"/"number of
     follow-ups")."""
     items = conn.select("outreach_items", stage="in.(sent,waiting,replied,booked,not_interested)")
+    comparable = learning_db.comparable_item_ids(conn)
+    items = [i for i in items if i["item_id"] in comparable]       # sent, old enough to have been answered, real
     if not items:
         return None
     item_ids = [i["item_id"] for i in items]
@@ -252,7 +261,7 @@ def _human_edit_frequency_insight(
     pattern_key: str, pattern_label: str, description_fmt: str,
     versions: list[DraftVersion], flag: str,
 ) -> Optional[LearningInsight]:
-    edits = [v for v in versions if v.source in ("revise", "redraft")]
+    edits = [v for v in versions if v.source in HUMAN_EDIT_SOURCES]
     if len(edits) < MIN_EVIDENCE_FOR_ANY_INSIGHT:
         return None
     matching = [v for v in edits if getattr(v, flag)]
@@ -336,18 +345,36 @@ def recompute_insights(conn: SupabaseConn) -> list[LearningInsight]:
     """Entry point called by every read endpoint that needs current
     insights. Refreshes stale outcome columns, runs every detector in the
     fixed catalog, upserts learning_insights, appends learning_events for
-    any confidence/status change, and returns the current full list."""
+    any confidence/status change, and returns the current full list.
+
+    Reply rates are computed over SENT emails that have had ``MATURITY_DAYS`` to be answered (see
+    ``learning.db.comparable_item_ids``); an unsent draft is never a "non-reply". The editing-habit frequencies
+    do not use outcomes and see every edit."""
     learning_db.refresh_draft_version_outcomes(conn)
     versions = learning_db.list_draft_versions(conn)
+    comparable = learning_db.comparable_item_ids(conn)
+    outcome_versions = [
+        v if v.item_id in comparable else v.model_copy(update={
+            "outcome_replied": None, "outcome_positive_reply": None, "outcome_booked": None})
+        for v in versions
+    ]
 
     results: list[LearningInsight] = []
     for detector in _VERSION_DETECTORS:
-        insight = detector(versions)
+        insight = detector(outcome_versions)
         if insight is not None:
             results.append(insight)
     followup_insight = _detect_followup_timing(conn)
     if followup_insight is not None:
         results.append(followup_insight)
+
+    # The lifecycle-based insights (editing habits, edited vs unedited). A failure here is logged and never
+    # stops the draft-version insights above from being recorded.
+    try:
+        from . import edit_insights
+        results.extend(edit_insights.compute(conn))
+    except Exception:                               # noqa: BLE001
+        log.exception("learning: lifecycle insights could not be computed")
 
     for insight in results:
         _persist_with_history(conn, insight)

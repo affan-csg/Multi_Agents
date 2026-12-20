@@ -24,6 +24,7 @@ import {
 } from "../../agents/optimization";
 import { ChartCardSkeleton, EmptyState, Icon, StatCard, StatCardSkeleton } from "../../components/ui";
 import type { IconName } from "../../components/ui";
+import { FeedbackPipelineSection } from "./LearningFeedback";
 
 const AXIS = { stroke: "#8e96a8", fontSize: 12 };
 const GRID = "#e8eaee";
@@ -43,11 +44,12 @@ const CONFIDENCE_COLOR: Record<Confidence, string> = {
 };
 
 type Section =
-  | "overview" | "insights" | "human-edits" | "campaigns"
+  | "overview" | "feedback" | "insights" | "human-edits" | "campaigns"
   | "optimization-insights" | "adoptions";
 
 const SECTIONS: Array<{ id: Section; label: string; icon: IconName }> = [
   { id: "overview", label: "Overview", icon: "chart" },
+  { id: "feedback", label: "Feedback Pipeline", icon: "edit" },
   { id: "insights", label: "What The Agent Has Learned", icon: "brain" },
   { id: "human-edits", label: "Human Edits", icon: "edit" },
   { id: "campaigns", label: "Campaign Comparison", icon: "target" },
@@ -82,6 +84,7 @@ export function Learning() {
       </div>
 
       {section === "overview" && <OverviewSection onViewMethodology={() => setSection("insights")} />}
+      {section === "feedback" && <FeedbackPipelineSection />}
       {section === "insights" && (
         <InsightsSection selectedInsight={selectedInsight} onSelectInsight={setSelectedInsight} />
       )}

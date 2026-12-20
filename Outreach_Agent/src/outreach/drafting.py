@@ -236,6 +236,20 @@ def ensure_signature(body: str, signature: str) -> str:
 
 # --- one attempt -----------------------------------------------------------------------------------------
 
+def _guard_examples(report: draft_quality.QualityReport, subject: str, body: str, learning_context: Any,
+                    prospect: ImportedProspect) -> None:
+    """Fail a draft that carries another company's details out of a human-written example in the prompt: its name or
+    contact, or a long run of the example's own words. The added error makes the ordinary repair attempt fix it, exactly
+    like an unsupported claim. A context with no examples (or a plain string) finds nothing."""
+    if not getattr(learning_context, "example_cores", None) and not getattr(learning_context, "leak_names", None):
+        return
+    from .learning import examples as learning_examples
+    for issue in learning_examples.leak_issues(subject, body, learning_context, prospect):
+        if not any(i.code == issue.code and i.detail == issue.detail for i in report.issues):
+            report.issues.append(issue)
+
+
+
 def _source(prospect: ImportedProspect) -> str:
     if prospect.pain_summary:
         return "pain_summary"
@@ -280,6 +294,7 @@ def draft(
             assemble(sheet.contact_first_name, parsed.body, signature)
         report = draft_quality.evaluate(cfg, prospect, parsed.subject, body, sheet=sheet, guide=guide,
                                         siblings=sibling_list, facts_used=parsed.facts_used, csg_claims=parsed.csg_claims)
+        _guard_examples(report, parsed.subject, body, learning_context, prospect)
         return (parsed.subject, body, parsed), report, None
 
     first, report, failure = attempt(None, styles)
@@ -311,7 +326,8 @@ def draft(
 
 # Errors that mean the revision ADDED something the research or the positioning guide does not support.
 CLAIM_ERRORS = frozenset({"unsupported_number", "unsupported_technology", "unsupported_hiring_claim", "banned_claim",
-                          "unconfirmed_service", "unknown_fact_id", "unconfirmed_claim_id", "internal_jargon"})
+                          "unconfirmed_service", "unknown_fact_id", "unconfirmed_claim_id", "internal_jargon",
+                          "example_copied"})
 
 
 def claim_key(issue: draft_quality.Issue) -> tuple[str, str]:
@@ -385,6 +401,7 @@ def revise(
         body = ensure_signature(parsed.body, signature)
         report = draft_quality.evaluate(cfg, prospect, parsed.subject, body, sheet=sheet, guide=guide,
                                         siblings=sibling_list, facts_used=parsed.facts_used, csg_claims=parsed.csg_claims)
+        _guard_examples(report, parsed.subject, body, learning_context, prospect)
         return (parsed, body, report), None
 
     first, failure = attempt(None)

@@ -94,6 +94,7 @@ MESSAGES: dict[str, str] = {
     "repetitive_opening": "The opening sentence closely matches another draft in this campaign.",
     "repetitive_subject": "The subject line matches other drafts in this campaign.",
     "repetitive_cta": "The closing ask matches several other drafts in this campaign.",
+    "example_copied": "The draft repeats a name or wording from another company's example email.",
     "positioning_unavailable": "The CSG positioning guide could not be loaded, so no claim about CSG is confirmed and this "
                                "check cannot tell an approved claim from an unapproved one.",
 }
@@ -105,7 +106,7 @@ CATEGORY: dict[str, str] = {
     **{c: "personalization" for c in ("generic_template", "weak_personalization", "missing_context")},
     **{c: "claims" for c in ("unsupported_number", "unsupported_technology", "unsupported_role",
                              "unsupported_hiring_claim", "banned_claim", "unconfirmed_service", "unknown_fact_id",
-                             "unconfirmed_claim_id")},
+                             "unconfirmed_claim_id", "example_copied")},
     **{c: "language" for c in ("internal_jargon", "generic_language", "internal_repetition", "multiple_asks")},
     **{c: "repetition" for c in ("repetitive_body", "repetitive_opening", "repetitive_subject", "repetitive_cta")},
     "positioning_unavailable": "configuration",

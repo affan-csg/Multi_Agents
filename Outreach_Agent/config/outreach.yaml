@@ -79,6 +79,14 @@ personalization:
     subject_similarity: 0.90
     subject_repeat_min: 2     # other drafts that must share the subject before it is reported
     cta_repeat_min: 3         # ... and the closing ask
+  # Feedback learning (src/outreach/learning/). Human-written emails (typed by a person, for OTHER companies) can be
+  # shown to Gemini as STYLE examples next to the learned insights: redacted, never from the company being written
+  # to, labelled with the outcome on record, and at most `max` per prompt. Facts still come only from the company's
+  # own research. `enabled: false` turns examples off (the insights are unaffected).
+  learning:
+    examples:
+      enabled: true
+      max: 2                  # 0-3
   sender_name: "Affan Jan"   # who's sending -- also the first line of the signature
   # Full sign-off block every drafted/revised email ends with -- {{sender_name}}
   # in the prompts is filled with this whole block, not just the name.

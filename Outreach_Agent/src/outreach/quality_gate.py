@@ -89,6 +89,8 @@ def settle_campaign(conn: Any, cfg: Config, campaign_id: str, *, item_ids: Optio
                     if drafted is not None and drafted.quality.score < report.score:
                         db.update_item_fields(conn, item.item_id, subject=drafted.subject, body=drafted.body,
                                               personalized_from=drafted.personalized_from)
+                        from .learning import snapshots as lifecycle
+                        lifecycle.capture(conn, item.item_id, lifecycle.AI_DRAFT, source="quality_gate", actor="system")
                         report, redrafted = drafted.quality, True
                         out["redrafted"] += 1
             changed = recorded is None or recorded.get("stale") or \

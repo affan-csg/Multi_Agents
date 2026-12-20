@@ -20,10 +20,18 @@ Module map:
     performance.py before/after and campaign-comparison metrics
     context.py     builds the short guidance blurb injected into draft prompts
     routes.py      read-only API surface for the dashboard
+    snapshots.py   the email lifecycle (ai_draft / human_edit / approved / sent), append-only (migration 017)
+    outcomes.py    sent-only outcomes with a maturity window; reply attribution
+    style.py       observable writing features and named editing patterns (pure)
+    edit_insights.py  editing habits + edited-vs-unedited insights from the snapshots
+    examples.py    which human-written emails qualify as prompt examples, redaction, copy guard
+    usage.py       log of which insights/examples entered a Gemini prompt
+    backfill.py    keep the existing hand-written emails without inventing originals (dry run by default)
+    feedback_routes.py  read-only API behind the Dashboard's Feedback Pipeline tab
 
 Three invariants hold everywhere in this package:
 
-1. Read-only against everything but its own three tables. This agent never
+1. Read-only against everything but its own tables (the three above, plus draft_snapshots and learning_prompt_uses). This agent never
    writes outreach_items, outreach_events, or conversation_messages, never
    changes a stage, and never sends or receives email -- it only reads
    existing outcomes and writes draft_versions/learning_insights/

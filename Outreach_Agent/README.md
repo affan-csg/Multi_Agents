@@ -1005,6 +1005,65 @@ No CLI commands — the agent works silently in the background. Access insights 
 - API: `GET /learning/overview`, `GET /learning/insights`, `GET /learning/performance/*`,
   `GET /learning/human-edits`, etc. (see [src/outreach/learning/routes.py](src/outreach/learning/routes.py)).
 
+### Human feedback: the email lifecycle, examples and the learning loop (migration 017)
+
+What the loop does, stated plainly: a person edits an email -> **both texts are kept** -> recurring editing habits and
+sent-email outcomes are **analysed behind sample-size gates** -> a few **active insights and human-written examples are
+put into the next Gemini prompt** -> a **usage log** records that they reached it. Each stage reports on the Dashboard
+(Learning & Optimization -> **Feedback Pipeline**) whether it is working yet; none claims more than the data supports.
+
+**Capture** (`learning/snapshots.py`, table `draft_snapshots`, append-only). One snapshot per version of an item's text:
+
+| kind | when it is written |
+|---|---|
+| `ai_draft` | campaign creation, a redraft, the quality gate's one redraft, a send-time draft |
+| `revision` | `/items/{id}/revise` (the model's rewrite following a person's instruction) |
+| `human_edit` | `/items/{id}/draft` and `/items/{id}/contact` with text (the text exactly as typed) |
+| `system_edit` | code changed only the greeting after a recipient change |
+| `approved` | `POST /items/{id}/approve` |
+| `sent` | right after a successful send: exactly the subject and body that left |
+
+Snapshots keep the campaign, company, recipient and contact. Nothing overwrites a snapshot; a row identical to the
+item's latest one is not written twice. A card edited before snapshots existed has its stored text kept first (as the
+AI draft it was, or as `original_ai_available = false` when it was already a person's text) -- an original is never
+reconstructed. **Failures are never silent**: a capture error is logged with its traceback, kept as a
+`learning_capture_failed` audit event on the item and counted on the Learning page; it never blocks the edit, approval
+or send. Before migration 017 is applied the same code logs one warning and records nothing.
+
+The earlier bug: `DraftSource` had no `"manual"`, so every typed edit raised a validation error that a bare
+`except: pass` swallowed. It is fixed, tested, and the `pass` blocks are gone.
+
+**Outcomes** (`learning/outcomes.py`). Only a **sent** email has an outcome, and only one sent at least
+`MATURITY_DAYS` (7) ago enters a rate; an unsent or newer email is never a "non-reply". A card in a reply stage counts as
+answered even when the reply was never read into `conversation_messages`. The built-in test campaign is never evidence.
+
+**Analysis** (`learning/style.py`, `edit_insights.py`, `engine.py`). Observable features only (length, opening, ask,
+personalization tokens, CSG pitch, tone markers, sign-off). *Editing habits* compare the first AI draft with the person's
+version: active at >= 20 compared edits and >= 30% of them. *Outcome insights* (edited vs unedited, with vs without a
+habit) need >= 10 mature sent emails per group and the engine's 1.5-point effect gate, and are worded as observed
+differences, never causes. With too little data they stay `insufficient_data` and are not injected.
+
+**Prompts** (`learning/context.py`, `examples.py`, `usage.py`). Up to five active insights, each stated with its direction
+and evidence, plus at most `personalization.learning.examples.max` (default 2, cap 3) **human-written examples** chosen
+for relevance (tier, industry, contact role; a recorded positive reply ranks first; being sent or approved never does).
+Only emails a person typed qualify; declined, failed, model-replaced, too-short and placeholder emails are excluded, as
+is any example whose CSG claims the positioning guide has not confirmed. Examples are redacted before they reach the prompt
+(company, contact, links, addresses, numbers, mid-sentence proper nouns), never come from the company being written to,
+and carry the outcome on record ("approved, not sent yet (style only)"). The company's own fact sheet stays the only source
+of facts. After drafting, a draft that names another example company/contact or repeats 10+ words of an example gets an
+`example_copied` error and goes through the ordinary repair attempt. `learning_prompt_uses` logs which insights and examples
+were included ("included in N prompts" -- it does not claim they changed the email).
+
+**Existing hand-written emails** (`outreach learning backfill`). Dry run by default; `--apply` (after migration 017) writes
+only new `draft_snapshots` rows: a `human_edit` snapshot of the text each `manual_edit` item holds, plus `approved` / `sent`
+snapshots where the audit trail proves them and no later edit could have changed the text, and `ai_draft` + `sent` for
+unedited AI emails that were sent (the comparison group). It invents no original AI drafts, writes no outcome, and never
+touches an item, stage, recipient or schedule. Pending emails become style examples only.
+
+Apply [017_draft_snapshots.sql](migrations/017_draft_snapshots.sql) once in the Outreach Supabase project (it is additive and
+safe to re-run; a deploy never applies it). Read-only views: `GET /learning/feedback/{overview,items,items/{id},patterns,
+examples,examples/{id}/preview,prompt-usage}`.
+
 ## Campaign-Level Optimization
 
 An independent sibling layer to the Feedback Learning Agent above — same

@@ -33,6 +33,7 @@ from .conversation.routes import router as conversation_router
 from . import jobs
 from .analytics import router as analytics_router
 from .learning.routes import router as learning_router
+from .learning.feedback_routes import router as learning_feedback_router
 from .models import STAGE_ORDER
 from .optimization.routes import router as optimization_router
 from .research_client import ResearchClient, ResearchClientError
@@ -75,6 +76,7 @@ app.include_router(conversation_router)
 # its own three tables. Self-contained in learning/; this mount is its only
 # hook into this app. See src/outreach/learning/__init__.py.
 app.include_router(learning_router)
+app.include_router(learning_feedback_router)   # the email lifecycle / examples / prompt-use views (read-only)
 
 # Analytics dashboard (overall / per sending account / per campaign /
 # bookings, with prospect drill-down) -- read-only over the existing tables.
@@ -1184,15 +1186,11 @@ def revise_item(item_id: str, req: ReviseRequest) -> dict[str, Any]:
         if not prospect:
             raise HTTPException(404, f"no cached prospect for {item.research_domain}")
         cfg = load_config()
-        learning_ctx = None
-        try:
-            from .learning.context import get_learning_context_summary
-            learning_ctx = get_learning_context_summary(conn)
-        except Exception:
-            pass  # learning unavailable -- draft proceeds unmodified, see rl_prompt.md section 12
-        from .optimization.context import fetch_optimization_context_safely
-        optimization_ctx = fetch_optimization_context_safely(conn)
-        combined_ctx = "\n\n".join(c for c in (learning_ctx, optimization_ctx) if c) or None
+        # Insights + a few human-written examples for THIS company; every failure is logged and the revision
+        # proceeds without that guidance (learning never blocks a revision).
+        from .learning.context import learning_context_for
+        combined_ctx = learning_context_for(conn, cfg, prospect, purpose="revise", item_id=item_id,
+                                            campaign_id=item.campaign_id)
         try:
             draft = personalize.revise_message(
                 cfg, prospect, current_subject=item.subject, current_body=item.body,
@@ -1212,20 +1210,19 @@ def revise_item(item_id: str, req: ReviseRequest) -> dict[str, Any]:
                     "applied": False, "note": draft.note, "stage": item.stage,
                     "draft_quality": draft_quality.quality_by_item(conn, [item_id]).get(item_id)}
         before_subject, before_body = item.subject, item.body
+        _snapshot_before_overwrite(conn, item)
         db.update_item_fields(
             conn, item_id, subject=draft.subject, body=draft.body,
             personalized_from=draft.personalized_from,
         )
-        try:
-            from .learning.db import record_draft_edit
-            record_draft_edit(
-                conn, item_id=item_id, campaign_id=item.campaign_id, source="revise",
-                before_subject=before_subject, before_body=before_body,
-                after_subject=draft.subject, after_body=draft.body,
-                instruction=req.instruction, prospect=prospect.model_dump(mode="json"),
-            )
-        except Exception:
-            pass  # learning write failure must never break the revise response
+        from .learning import db as learning_db, snapshots as lifecycle
+        learning_db.safe_record_draft_edit(
+            conn, item_id=item_id, campaign_id=item.campaign_id, source="revise",
+            before_subject=before_subject, before_body=before_body,
+            after_subject=draft.subject, after_body=draft.body,
+            instruction=req.instruction, prospect=prospect.model_dump(mode="json"),
+        )
+        lifecycle.capture(conn, item_id, lifecycle.REVISION, source="revise", actor="user", instruction=req.instruction)
         settled = draft_review.settle_after_edit(
             conn, cfg, item, prospect, subject=draft.subject, body=draft.body, source="revise")
         _record_quality(conn, cfg, item_id, prospect, draft, source="revise")
@@ -1234,6 +1231,30 @@ def revise_item(item_id: str, req: ReviseRequest) -> dict[str, Any]:
                 **_edit_result(conn, item_id, prospect, settled)}
     finally:
         conn.close()
+
+
+def _snapshot_before_overwrite(conn: Any, item: Any) -> None:
+    """Keep what the item holds right now, before a write replaces it, when no snapshot has recorded it yet (a card
+    made before the lifecycle was kept). If the stored text is the model's, it is the AI draft the person is about to
+    change, and is recorded as such; if it was already a person's text (typed, or a directed revision) its origin is
+    unknown and it is recorded as that, flagged ``original_ai_available=False`` -- never as an AI draft. A no-op once
+    the item has any snapshot."""
+    if not ((item.subject or "").strip() or (item.body or "").strip()):
+        return
+    from .learning import snapshots as lifecycle
+    try:
+        if lifecycle.latest(conn, item.item_id) is not None:
+            return
+        if item.personalized_from == draft_review.MANUAL:
+            kind, original = lifecycle.HUMAN_EDIT, False
+        elif item.personalized_from == draft_review.REVISION:
+            kind, original = lifecycle.REVISION, False
+        else:
+            kind, original = lifecycle.AI_DRAFT, True
+        lifecycle.capture(conn, item.item_id, kind, source="before_edit", actor="system", original_ai_available=original,
+                          detail={"basis": "stored_text_before_first_snapshot"})
+    except Exception as exc:                       # noqa: BLE001 - logged and audited like every capture failure
+        lifecycle._note_failure(conn, item.item_id, "before_edit", "before_edit", exc)
 
 
 def _edit_result(conn: Any, item_id: str, prospect: Any, settled: draft_review.Settled) -> dict[str, Any]:
@@ -1322,16 +1343,17 @@ def _store_typed_draft(conn: Any, item: Any, prospect: Any, subject: str, body: 
     unconfirmed stays in ``needs_review`` whatever the text says."""
     cfg = load_config()
     before_subject, before_body = item.subject, item.body
+    _snapshot_before_overwrite(conn, item)
     db.update_item_fields(conn, item.item_id, subject=subject, body=body, personalized_from=draft_review.MANUAL)
-    try:
-        from .learning.db import record_draft_edit
-        record_draft_edit(
-            conn, item_id=item.item_id, campaign_id=item.campaign_id, source="manual",
-            before_subject=before_subject, before_body=before_body, after_subject=subject, after_body=body,
-            prospect=prospect.model_dump(mode="json"),
-        )
-    except Exception:
-        pass  # learning write failure must never break the save
+    from .learning import db as learning_db, snapshots as lifecycle
+    # A typed edit is the most direct signal there is: keep the before/after pair AND the lifecycle snapshot. A
+    # failure of either is logged and audited (learning_capture_failed) but never fails the save.
+    learning_db.safe_record_draft_edit(
+        conn, item_id=item.item_id, campaign_id=item.campaign_id, source="manual",
+        before_subject=before_subject, before_body=before_body, after_subject=subject, after_body=body,
+        prospect=prospect.model_dump(mode="json"),
+    )
+    lifecycle.capture(conn, item.item_id, lifecycle.HUMAN_EDIT, source="manual", actor="user")
     settled = draft_review.settle_after_edit(conn, cfg, item, prospect, subject=subject, body=body, source="manual")
     try:
         draft_quality.check_and_record(conn, cfg, db.get_item(conn, item.item_id), prospect, subject, body, source="manual")
@@ -1547,15 +1569,9 @@ def redraft_item(item_id: str) -> dict[str, Any]:
             raise HTTPException(404, f"no cached prospect for {item.research_domain}")
         prospect = recipients.for_item(prospect, item)           # written to this campaign's recipient
         cfg = load_config()
-        learning_ctx = None
-        try:
-            from .learning.context import get_learning_context_summary
-            learning_ctx = get_learning_context_summary(conn)
-        except Exception:
-            pass  # learning unavailable -- draft proceeds unmodified, see rl_prompt.md section 12
-        from .optimization.context import fetch_optimization_context_safely
-        optimization_ctx = fetch_optimization_context_safely(conn)
-        combined_ctx = "\n\n".join(c for c in (learning_ctx, optimization_ctx) if c) or None
+        from .learning.context import learning_context_for
+        combined_ctx = learning_context_for(conn, cfg, prospect, purpose="redraft", item_id=item_id,
+                                            campaign_id=item.campaign_id)
         before_subject, before_body = item.subject, item.body
         avoid, previous = _redraft_context(conn, item)
         draft = personalize.draft_message(
@@ -1572,22 +1588,21 @@ def redraft_item(item_id: str) -> dict[str, Any]:
                 "to_email": item.to_email, "stage": stage,
                 "draft_failure": _failure_detail(draft), "kept_existing_draft": True,
             }
+        _snapshot_before_overwrite(conn, item)
         db.update_item_fields(
             conn, item_id, subject=draft.subject, body=draft.body,
             personalized_from=draft.personalized_from,
         )
         if _failure_of(draft):
             draft_review.record_draft_failure(conn, item_id, draft.failure, source="redraft")
-        try:
-            from .learning.db import record_draft_edit
-            record_draft_edit(
-                conn, item_id=item_id, campaign_id=item.campaign_id, source="redraft",
-                before_subject=before_subject, before_body=before_body,
-                after_subject=draft.subject, after_body=draft.body,
-                prospect=prospect.model_dump(mode="json"),
-            )
-        except Exception:
-            pass  # learning write failure must never break the redraft response
+        from .learning import db as learning_db, snapshots as lifecycle
+        learning_db.safe_record_draft_edit(
+            conn, item_id=item_id, campaign_id=item.campaign_id, source="redraft",
+            before_subject=before_subject, before_body=before_body,
+            after_subject=draft.subject, after_body=draft.body,
+            prospect=prospect.model_dump(mode="json"),
+        )
+        lifecycle.capture(conn, item_id, lifecycle.AI_DRAFT, source="redraft", actor="user")
         stage = _place_after_redraft(conn, item, prospect, draft.personalized_from, draft.subject, draft.body)
         _record_quality(conn, cfg, item_id, prospect, draft, source="redraft")
         fresh = db.get_item(conn, item_id)
@@ -1633,15 +1648,8 @@ def redraft_generic_items(campaign_id: str) -> dict[str, Any]:
             if i.stage in ("pending", "needs_review") and i.personalized_from == "template_only"
         ]
         cfg = load_config()
-        learning_ctx = None
-        try:
-            from .learning.context import get_learning_context_summary
-            learning_ctx = get_learning_context_summary(conn)
-        except Exception:
-            pass  # learning unavailable -- drafts proceed unmodified, see rl_prompt.md section 12
-        from .optimization.context import fetch_optimization_context_safely
-        optimization_ctx = fetch_optimization_context_safely(conn)
-        combined_ctx = "\n\n".join(c for c in (learning_ctx, optimization_ctx) if c) or None
+        from .learning.context import ContextBuilder
+        context_builder = ContextBuilder(conn, cfg, purpose="redraft_generic", campaign_id=campaign_id)
         upgraded = 0
         still_generic = 0
         failures: dict[str, int] = {}
@@ -1654,7 +1662,8 @@ def redraft_generic_items(campaign_id: str) -> dict[str, Any]:
             before_subject, before_body = item.subject, item.body
             avoid, previous = _redraft_context(conn, item)
             draft = personalize.draft_message(
-                cfg, prospect, learning_context=combined_ctx, avoid=avoid, previous=previous,
+                cfg, prospect, learning_context=context_builder.for_prospect(prospect, item_id=item.item_id),
+                avoid=avoid, previous=previous,
                 siblings=draft_quality.siblings_for(conn, item.campaign_id, exclude_item_id=item.item_id))
             if _keeps_existing_draft(item, draft):
                 # Failed redraft: leave this item's text exactly as it was; record why.
@@ -1667,6 +1676,7 @@ def redraft_generic_items(campaign_id: str) -> dict[str, Any]:
                 failures[draft.failure.code] = failures.get(draft.failure.code, 0) + 1
                 failure_message.setdefault(draft.failure.code, draft.failure.message)
                 continue
+            _snapshot_before_overwrite(conn, item)
             db.update_item_fields(
                 conn, item.item_id, subject=draft.subject, body=draft.body,
                 personalized_from=draft.personalized_from,
@@ -1675,16 +1685,14 @@ def redraft_generic_items(campaign_id: str) -> dict[str, Any]:
                 draft_review.record_draft_failure(conn, item.item_id, draft.failure, source="redraft_generic")
             _place_after_redraft(conn, item, prospect, draft.personalized_from, draft.subject, draft.body)
             _record_quality(conn, cfg, item.item_id, prospect, draft, source="redraft_generic")
-            try:
-                from .learning.db import record_draft_edit
-                record_draft_edit(
-                    conn, item_id=item.item_id, campaign_id=campaign_id, source="redraft_generic",
-                    before_subject=before_subject, before_body=before_body,
-                    after_subject=draft.subject, after_body=draft.body,
-                    prospect=prospect.model_dump(mode="json"),
-                )
-            except Exception:
-                pass  # one item's learning-write failure must never stop the rest of the batch
+            from .learning import db as learning_db, snapshots as lifecycle
+            learning_db.safe_record_draft_edit(      # one item's failure is logged and never stops the batch
+                conn, item_id=item.item_id, campaign_id=campaign_id, source="redraft_generic",
+                before_subject=before_subject, before_body=before_body,
+                after_subject=draft.subject, after_body=draft.body,
+                prospect=prospect.model_dump(mode="json"),
+            )
+            lifecycle.capture(conn, item.item_id, lifecycle.AI_DRAFT, source="redraft_generic", actor="user")
             if draft.personalized_from == "template_only":
                 still_generic += 1
                 if _failure_of(draft):
@@ -1823,6 +1831,11 @@ def approve_item(item_id: str) -> dict[str, str]:
             "reason": "manually approved from needs review" if item.stage == "needs_review"
                       else "approved the unconfirmed recipient",
             "recipient": recipient, "verification": recipients.verification_of(prospect, recipient)})
+        # The text the person approved, kept as its own snapshot (a later edit sends the card back to review and
+        # needs a new approval, so this is the text that will be sent unless it is approved again).
+        from .learning import snapshots as lifecycle
+        lifecycle.capture(conn, item_id, lifecycle.APPROVED, source="approve", actor="user",
+                          detail={"recipient": recipient})
         return {"status": "ok"}
     finally:
         conn.close()

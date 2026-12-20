@@ -466,7 +466,11 @@ def test_adding_tier_c_cards_to_the_campaign_whose_emails_were_sent_changes_noth
     # the only new rows are the four cards, their audit events and their prospects
     added = {t: rows - _rows(before_tables).get(t, Counter()) for t, rows in _rows(conn.tables).items()}
     added = {t: c for t, c in added.items() if c}
-    assert set(added) == {"outreach_items", "outreach_events", "prospects"}, added
+    # (the email lifecycle keeps each new card's FIRST draft as an append-only snapshot -- and only the new cards')
+    assert set(added) <= {"outreach_items", "outreach_events", "prospects", "draft_snapshots"}, added
+    assert {"outreach_items", "outreach_events", "prospects"} <= set(added), added
+    assert {json.loads(r)["item_id"] for r in added.get("draft_snapshots", {})} <= new_ids
+    assert {json.loads(r)["kind"] for r in added.get("draft_snapshots", {})} <= {"ai_draft"}
     assert sum(added["outreach_items"].values()) == 4 and sum(added["prospects"].values()) == 4
     assert {json.loads(r)["item_id"] for r in added["outreach_events"]} <= new_ids
     assert {json.loads(r)["research_domain"] for r in added["prospects"]} == set(TIER_C[PREVIOUS])

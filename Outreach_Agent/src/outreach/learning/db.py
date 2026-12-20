@@ -11,17 +11,51 @@ metrics.
 
 from __future__ import annotations
 
+import logging
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 from ..db import SupabaseConn, utcnow
 from . import diffing
 from .models import DraftVersion, LearningEvent, LearningInsight
 
+log = logging.getLogger("outreach.learning")
+
+#: A sent email only enters a reply-rate comparison once it has had this long to be answered (the first follow-up is
+#: due on day 7). Before that, "no reply yet" says nothing about the email, so counting it as a non-reply would
+#: understate every group by whatever share was sent recently.
+MATURITY_DAYS = 7
+
+#: Stages that mean a person answered (the stage is set by the Conversation Agent or by a person moving the card, so it
+#: counts even when the reply itself was never read into ``conversation_messages``).
+_REPLY_STAGES = frozenset({"replied", "booked", "not_interested"})
+
 
 def _iso(dt: Optional[Any]) -> Optional[str]:
     return dt.isoformat() if dt else None
 
 _POSITIVE_INTENTS = {"interested", "booked"}
+
+
+def parse_ts(value: Any) -> Optional[datetime]:
+    """An ISO timestamp from PostgREST (or a test) as an aware UTC datetime; None when absent or unreadable."""
+    if not value:
+        return None
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def is_mature(sent_at: Any, *, now: Optional[datetime] = None) -> bool:
+    sent = parse_ts(sent_at)
+    if sent is None:
+        return False
+    reference = parse_ts(now) if now is not None else parse_ts(utcnow())
+    return sent <= reference - timedelta(days=MATURITY_DAYS)
 
 
 # --- draft_versions ----------------------------------------------------------
@@ -59,6 +93,20 @@ def record_draft_edit(
         after_subject=after_subject, after_body=after_body, instruction=instruction,
         **flags,
     ))
+
+
+def safe_record_draft_edit(conn: SupabaseConn, **kwargs: Any) -> bool:
+    """``record_draft_edit`` for the request paths: a failure never breaks the edit that triggered it, but it is
+    never silent either -- the traceback is logged and the failure is kept as an audit event on the item (the same
+    ``learning_capture_failed`` event and Learning-page counter the lifecycle snapshots use). Returns whether the
+    version was stored."""
+    try:
+        record_draft_edit(conn, **kwargs)
+        return True
+    except Exception as exc:                        # noqa: BLE001 - logged below; must not block the user's action
+        from . import snapshots
+        snapshots._note_failure(conn, str(kwargs.get("item_id")), "draft_version", str(kwargs.get("source")), exc)
+        return False
 
 
 def get_draft_version(conn: SupabaseConn, version_id: str) -> Optional[DraftVersion]:
@@ -102,7 +150,11 @@ def outreach_outcome_summary(conn: SupabaseConn, item_ids: list[str]) -> dict[st
     for row in item_rows:
         summary[row["item_id"]] = {
             "stage": row.get("stage"),
-            "replied": False,
+            "sent": bool(row.get("sent_at")),
+            "sent_at": row.get("sent_at"),
+            # A card in a reply stage means a person answered, whether or not the reply was read into
+            # conversation_messages (an IMAP-less deployment never reads it).
+            "replied": row.get("stage") in _REPLY_STAGES,
             "positive_reply": False,
             "booked": row.get("stage") == "booked",
             # Terminal rejection (not_interested stage, "Failed" in the UI) --
@@ -122,6 +174,9 @@ def outreach_outcome_summary(conn: SupabaseConn, item_ids: list[str]) -> dict[st
             summary[item_id]["replied"] = True
         if intent in _POSITIVE_INTENTS:
             summary[item_id]["positive_reply"] = True
+    for entry in summary.values():
+        if entry["booked"]:
+            entry["positive_reply"] = True
     return summary
 
 
@@ -129,7 +184,11 @@ def refresh_draft_version_outcomes(conn: SupabaseConn, *, campaign_id: Optional[
     """Backfill the denormalized outcome_* columns on draft_versions from
     the current outreach_items/conversation_messages state. Returns how many
     rows were refreshed. Idempotent -- safe to call on every insight
-    recompute."""
+    recompute.
+
+    An email that has not been SENT has no outcome yet: its reply/positive/booked columns are NULL, never False.
+    (A False would read as "was sent and nobody answered" and drag every reply rate down by the share of drafts
+    still waiting for approval.)"""
     versions = list_draft_versions(conn, campaign_id=campaign_id)
     if not versions:
         return 0
@@ -140,18 +199,35 @@ def refresh_draft_version_outcomes(conn: SupabaseConn, *, campaign_id: Optional[
         outcome = outcomes.get(v.item_id)
         if outcome is None:
             continue
+        sent = bool(outcome.get("sent"))
         conn.update(
             "draft_versions",
             {
                 "outcome_stage": outcome["stage"],
-                "outcome_replied": outcome["replied"],
-                "outcome_positive_reply": outcome["positive_reply"],
-                "outcome_booked": outcome["booked"],
+                "outcome_replied": outcome["replied"] if sent else None,
+                "outcome_positive_reply": outcome["positive_reply"] if sent else None,
+                "outcome_booked": outcome["booked"] if sent else None,
             },
             version_id=f"eq.{v.version_id}",
         )
         updated += 1
     return updated
+
+
+def comparable_item_ids(conn: SupabaseConn, *, now: Optional[datetime] = None) -> set[str]:
+    """Items whose outcome may enter a reply-rate comparison: SENT, at least ``MATURITY_DAYS`` ago, and not one of
+    the built-in test campaign's fixtures. Everything else (drafts, pending approvals, last week's sends) is left
+    out of every rate -- not counted as a non-reply."""
+    from . import snapshots
+    out: set[str] = set()
+    for row in conn.select("outreach_items", select="item_id,research_domain,sent_at,stage"):
+        if row.get("stage") == "failed" and not row.get("sent_at"):
+            continue
+        if snapshots.is_synthetic(row.get("research_domain")):
+            continue
+        if is_mature(row.get("sent_at"), now=now):
+            out.add(row["item_id"])
+    return out
 
 
 # --- learning_insights ---------------------------------------------------------

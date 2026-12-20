@@ -36,6 +36,8 @@ app.add_typer(conversation_app, name="conversation")
 app.add_typer(calendly_app, name="calendly")
 automation_app = typer.Typer(add_completion=False, help="Automatic inbox/Calendly polling and follow-ups")
 app.add_typer(automation_app, name="automation")
+learning_app = typer.Typer(add_completion=False, help="Human-feedback learning (email lifecycle, examples)")
+app.add_typer(learning_app, name="learning")
 
 console = Console()
 
@@ -476,6 +478,37 @@ def automation_status_cmd() -> None:
         for key, value in routes.status_payload(conn).items():
             if key != "last_result":
                 console.print(f"{key}: {value}")
+    finally:
+        conn.close()
+
+
+@learning_app.command("backfill")
+def learning_backfill(
+    apply: bool = typer.Option(False, "--apply", help="Write the snapshots. Without it nothing is written."),
+    show: int = typer.Option(0, "--show", help="List this many planned rows (item, kind), 0 = summary only."),
+) -> None:
+    """Keep the emails people already wrote by hand (and the unedited AI emails sent beside them) as lifecycle
+    snapshots. DRY RUN unless --apply. Reads outreach_items/prospects/events; --apply writes ONLY new rows into
+    draft_snapshots (migration 017 must be applied first) and never touches an item, campaign or recipient."""
+    from .learning import backfill
+
+    conn = db.connect()
+    try:
+        plan = backfill.plan(conn)
+        for key, value in plan.summary().items():
+            console.print(f"{key}: {value}")
+        for row in plan.rows[:show]:
+            console.print(f"  {row['research_domain']:<32} {row['kind']:<11} (backfilled, original AI draft: not recorded)")
+        for row in plan.skipped[:show]:
+            console.print(f"  skipped {row['research_domain']:<28} {row['reason']}")
+        if not apply:
+            console.print("[yellow]Dry run: nothing was written. Re-run with --apply (after applying migration 017).[/yellow]")
+            return
+        result = backfill.apply(conn, plan)
+        console.print(f"[green]Wrote {result['written']} snapshot(s); {result['already_present']} were already there.[/green]")
+    except RuntimeError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(1)
     finally:
         conn.close()
 

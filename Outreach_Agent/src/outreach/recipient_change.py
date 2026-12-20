@@ -132,6 +132,9 @@ def change_recipient(conn: Any, item_id: str, email: str, *, actor: str = "user"
     # 2. the item: the address, and the greeting (the draft before is kept in the audit event)
     body, greeting_updated = swap_greeting(item.body, previous.get("first_name"), chosen.get("first_name"))
     db.update_item_fields(conn, item_id, to_email=chosen["email"], **({"body": body} if greeting_updated else {}))
+    if greeting_updated:
+        from .learning import snapshots as lifecycle
+        lifecycle.capture(conn, item_id, lifecycle.SYSTEM_EDIT, source="greeting_update", actor="system")
 
     # 3. the audit trail: who, when, from whom to whom, and the draft as it was
     db.add_event(conn, OutreachEvent(

@@ -37,7 +37,10 @@ def list_sent_items_with_context(
     Returns raw dicts, not models, since callers need varying subsets of
     fields (stage, tier, industry, subject, body, personalized_from,
     followup_count)."""
-    items = [i for i in conn.select("outreach_items") if i.get("sent_at")]
+    # The built-in test campaign's fixtures (``*.csg-internal.invalid``) are not real outreach: one of them carries a
+    # scripted "reply", which would otherwise count as a real reply in every rate.
+    items = [i for i in conn.select("outreach_items")
+             if i.get("sent_at") and not str(i.get("research_domain") or "").endswith(".csg-internal.invalid")]
     if campaign_ids:
         wanted = set(campaign_ids)
         items = [i for i in items if i.get("campaign_id") in wanted]
@@ -68,8 +71,10 @@ def outcome_summary(conn: SupabaseConn, item_ids: list[str]) -> dict[str, dict[s
     for row in item_rows:
         summary[row["item_id"]] = {
             "stage": row.get("stage"),
-            "replied": False,
-            "positive_reply": False,
+            # A card in a reply stage means a person answered, whether or not the reply was read into
+            # conversation_messages (same rule as ../learning/db.py).
+            "replied": row.get("stage") in ("replied", "booked", "not_interested"),
+            "positive_reply": row.get("stage") == "booked",
             "booked": row.get("stage") == "booked",
             # A clear rejection -- the terminal not_interested stage
             # (labeled "Failed" in the UI). Distinct from `replied`, which

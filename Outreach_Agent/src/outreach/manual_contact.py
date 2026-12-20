@@ -306,6 +306,9 @@ def add_contact(conn: Any, item_id: str, *, name: Optional[str], position: Optio
     db.upsert_prospect(conn, changed)
     body, greeted = recipient_change.swap_greeting(item.body, "there", stored.get("first_name"))
     db.update_item_fields(conn, item_id, to_email=stored["email"], **({"body": body} if greeted else {}))
+    if greeted:
+        from .learning import snapshots as lifecycle
+        lifecycle.capture(conn, item_id, lifecycle.SYSTEM_EDIT, source="greeting_update", actor="system")
     if item.stage != "needs_review":
         db.set_stage(conn, item_id, "needs_review", actor="user" if actor == "user" else "system", detail={
             "reason": "a contact was added; check the draft and approve it", "recipient": stored["email"]})

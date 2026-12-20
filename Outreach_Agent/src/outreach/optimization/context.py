@@ -27,6 +27,19 @@ _HEADER = (
 )
 
 
+def _selected(conn: SupabaseConn, *, segment: str = "", max_insights: int = 5):
+    insights = opt_db.list_insights(conn, status="active", segment=segment) if segment else []
+    if not insights:
+        insights = opt_db.list_insights(conn, status="active", segment="")
+    rank = {"high": 2, "medium": 1, "low": 0}
+    return sorted(insights, key=lambda i: (rank.get(i.confidence, 0), i.evidence_count), reverse=True)[:max_insights]
+
+
+def selected_keys(conn: SupabaseConn, *, segment: str = "", max_insights: int = 5) -> list[str]:
+    """The pattern keys that ``get_optimization_context_summary`` puts in a prompt right now (for the usage log)."""
+    return [i.pattern_key for i in _selected(conn, segment=segment, max_insights=max_insights)]
+
+
 def get_optimization_context_summary(
     conn: SupabaseConn, *, segment: str = "", max_insights: int = 5,
 ) -> str | None:
@@ -64,4 +77,6 @@ def fetch_optimization_context_safely(conn: SupabaseConn, *, segment: str = "") 
     try:
         return get_optimization_context_summary(conn, segment=segment)
     except Exception:
+        import logging
+        logging.getLogger("outreach.learning").exception("optimization: could not build the strategy guidance")
         return None
