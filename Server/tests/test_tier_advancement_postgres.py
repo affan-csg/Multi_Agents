@@ -215,9 +215,9 @@ def test_manual_imports_cannot_admit_the_other_three(monkeypatch, conn, provider
     seed_run(conn, RUN, RUN_DATA)
     select(conn, RUN, 5)
 
-    imported, _, blocked = ingest.import_prospects_detailed(outreach.conn, outreach.cfg, RUN, tiers=["A", "B"])
+    imported, _, blocked, _ = ingest.import_prospects_detailed(outreach.conn, outreach.cfg, RUN, tiers=["A", "B"])
     assert [p.research_domain for p in imported] == REACHABLE and [b["domain"] for b in blocked] == BEYOND
-    imported, _, blocked = ingest.import_prospects_detailed(
+    imported, _, blocked, _ = ingest.import_prospects_detailed(
         outreach.conn, outreach.cfg, RUN, tiers=["A", "B"], domains=SELECTED[:2] + BEYOND)
     assert [p.research_domain for p in imported] == ["a1.example"]
     assert {b["domain"] for b in blocked} >= set(BEYOND)
@@ -255,7 +255,7 @@ def test_dashboard_and_cli_record_the_same_selection_and_import_the_same_five(mo
     assert kinds == {"run-cli": "run_record", "run-dash": "discover"}
 
     for run in ("run-dash", "run-cli"):
-        imported, _, blocked = ingest.import_prospects_detailed(outreach.conn, outreach.cfg, run, tiers=["A", "B"])
+        imported, _, blocked, _ = ingest.import_prospects_detailed(outreach.conn, outreach.cfg, run, tiers=["A", "B"])
         assert [p.research_domain for p in imported] == REACHABLE and [b["domain"] for b in blocked] == BEYOND, run
 
 
@@ -279,7 +279,7 @@ def test_disqualified_and_lineage_less_scores_are_excluded_and_never_free_a_slot
     seed_run(conn, RUN, data, odd={"dq.example": "disqualified", "nolineage.example": "no_lineage"})
     stats = select(conn, RUN, 5)
     assert stats.advanced_domains == SELECTED                  # the next five eligible, in rank order
-    imported, _, blocked = ingest.import_prospects_detailed(outreach.conn, outreach.cfg, RUN, tiers=["A", "B"])
+    imported, _, blocked, _ = ingest.import_prospects_detailed(outreach.conn, outreach.cfg, RUN, tiers=["A", "B"])
     assert [p.research_domain for p in imported] == REACHABLE
     assert {"dq.example", "nolineage.example"} <= {b["domain"] for b in blocked}
     assert {r["domain"] for r in db.get_scores(conn, RUN)} >= {"dq.example", "nolineage.example"}   # kept in the results
@@ -295,7 +295,7 @@ def test_a_run_with_no_selection_is_refused_until_select_top_records_it(monkeypa
 
     result = CliRunner().invoke(research_cli.app, ["select-top", RUN, "5"])
     assert result.exit_code == 0, result.output
-    imported, _, blocked = ingest.import_prospects_detailed(outreach.conn, outreach.cfg, RUN, tiers=["A", "B"])
+    imported, _, blocked, _ = ingest.import_prospects_detailed(outreach.conn, outreach.cfg, RUN, tiers=["A", "B"])
     assert [p.research_domain for p in imported] == REACHABLE and [b["domain"] for b in blocked] == BEYOND
     again = CliRunner().invoke(research_cli.app, ["select-top", RUN, "2"])
     assert "already recorded" in again.output                  # kept, not replaced
@@ -339,7 +339,7 @@ def test_all_research_authorizes_a_company_only_through_the_run_that_scored_it_l
     assert set(api.run_advancement("all")["domains"]) == expected
     latest = {x["domain"]: x["run_id"] for x in api.run_companies("all")}
     assert latest["p.example"] == "run-new" and latest["q.example"] == "rescore-1" and latest["r.example"] == "run-old"
-    imported, _, blocked = ingest.import_prospects_detailed(outreach.conn, outreach.cfg, "all", tiers=["A", "B"])
+    imported, _, blocked, _ = ingest.import_prospects_detailed(outreach.conn, outreach.cfg, "all", tiers=["A", "B"])
     assert {p.research_domain for p in imported} == expected
     assert {"p.example", "q.example", "s.example", "t.example"} <= {b["domain"] for b in blocked}
     # the older run still answers for what it selected, by its own record
@@ -373,5 +373,5 @@ def test_the_company_page_and_the_advancement_route_say_a_selection_could_not_be
         assert outreach_db.list_prospects(outreach.conn) == []
     finally:
         cluster.sql("GRANT SELECT ON agent_jobs TO service_role;")
-    imported, _, _ = ingest.import_prospects_detailed(outreach.conn, outreach.cfg, RUN, tiers=["A", "B"])
+    imported, _, _, _ = ingest.import_prospects_detailed(outreach.conn, outreach.cfg, RUN, tiers=["A", "B"])
     assert [p.research_domain for p in imported] == REACHABLE

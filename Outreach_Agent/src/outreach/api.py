@@ -314,7 +314,7 @@ def _run_import_job(job: Job, req: ImportRequest) -> None:
         cfg = load_config()
         job.status = "running"
         job.publish()
-        imported, excluded, blocked = ingest.import_prospects_detailed(
+        imported, excluded, blocked, fetch_failed = ingest.import_prospects_detailed(
             conn, cfg, req.run_id, tiers=req.tiers, min_score=req.min_score, limit=req.limit,
             domains=req.domains,
         )
@@ -324,6 +324,10 @@ def _run_import_job(job: Job, req: ImportRequest) -> None:
             "excluded_no_contact": excluded,
             # Tier-matching companies the run's recorded Top-N selection does not include.
             "blocked_outside_top_n": blocked,
+            # Selected companies whose Research detail could not be fetched (a timeout or
+            # error) even after retries: not imported, surfaced for a safe idempotent retry.
+            # The import is still "done" -- one slow company never fails the batch.
+            "fetch_failed": fetch_failed,
             "campaign_id": req.campaign_id,
         }
         if req.campaign_id:
@@ -501,6 +505,13 @@ def create_campaign(req: CampaignCreateRequest) -> dict[str, Any]:
             if existing:
                 if existing.research_run_id != req.research_run_id:
                     raise HTTPException(409, "campaign_id is already assigned to another research run")
+        elif req.name:
+            # No explicit id: a repeat of "create a campaign for this run named N"
+            # must return the campaign the first call made, not 400, even once
+            # every prospect already has its card (so `create_*` raises "nothing
+            # eligible"). This is the read side of the idempotent-create guard in
+            # ingest.create_campaign_from_prospects.
+            existing = db.find_campaign_by_run_and_name(conn, req.research_run_id, req.name)
 
         cfg = load_config()
         try:

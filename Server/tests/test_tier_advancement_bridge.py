@@ -331,14 +331,14 @@ def test_a_manual_import_of_the_run_cannot_admit_a_beyond_cap_company(monkeypatc
     _select(research)
     assert api.company_detail(RUN, "b5.example")["handoff"]["ready"] is True       # by the full rule alone
 
-    imported, excluded, blocked = ingest.import_prospects_detailed(outreach.conn, outreach.cfg, RUN, tiers=["A", "B"])
+    imported, excluded, blocked, _ = ingest.import_prospects_detailed(outreach.conn, outreach.cfg, RUN, tiers=["A", "B"])
     assert [p.research_domain for p in imported] == SELECTED
     assert excluded == []
     assert [b["domain"] for b in blocked] == BEYOND
     assert outreach.client.asked == SELECTED
 
     outreach.client.asked.clear()
-    imported, _, blocked = ingest.import_prospects_detailed(
+    imported, _, blocked, _ = ingest.import_prospects_detailed(
         outreach.conn, outreach.cfg, RUN, tiers=["A", "B"], domains=SELECTED[:2] + ["b5.example"])
     assert [p.research_domain for p in imported] == ["a1.example", "a2.example"]     # a2 has no contact: still imported
     assert "b5.example" in {b["domain"] for b in blocked}
@@ -370,7 +370,7 @@ def test_a_command_line_run_records_the_same_selection_and_imports_the_same_five
 
     assert written == [(RUN, handoff.ADVANCEMENT_KEY)] and stats.advancement_recorded is True
     assert stats.advanced_domains == SELECTED
-    imported, _, blocked = ingest.import_prospects_detailed(outreach.conn, outreach.cfg, RUN, tiers=["A", "B"])
+    imported, _, blocked, _ = ingest.import_prospects_detailed(outreach.conn, outreach.cfg, RUN, tiers=["A", "B"])
     assert [p.research_domain for p in imported] == SELECTED and [b["domain"] for b in blocked] == BEYOND
 
 

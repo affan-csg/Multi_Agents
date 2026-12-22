@@ -33,6 +33,17 @@ from . import draft_quality
 from .research_client import ResearchClient
 
 
+def _deterministic_campaign_id(research_run_id: Optional[str], name: str) -> str:
+    """A stable campaign_id for a (run, name) pair, so two simultaneous creates
+    of the same campaign converge on one row instead of racing to two. Only used
+    when both a run and a name are given (the only case the (run, name) reuse
+    guard applies to); a campaign with no run keeps a random id, exactly as
+    before, since nothing dedups those. Mirrors Research's _handoff_campaign_id."""
+    if not research_run_id or not name:
+        return str(uuid.uuid4())
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"outreach-campaign:{research_run_id}:{name}"))
+
+
 def _to_imported_prospect(
     detail: dict[str, Any], run_id: str, keep: Optional[str] = None,
 ) -> ImportedProspect:
@@ -85,7 +96,7 @@ def import_prospects(
 ) -> tuple[list[ImportedProspect], list[dict[str, Any]]]:
     """`import_prospects_detailed` without the list of companies blocked by the
     Top-N selection. Returns `(imported, excluded)`."""
-    imported, excluded, _ = import_prospects_detailed(
+    imported, excluded, _, _ = import_prospects_detailed(
         conn, cfg, run_id, tiers=tiers, min_score=min_score, limit=limit, domains=domains)
     return imported, excluded
 
@@ -94,9 +105,10 @@ def import_prospects_detailed(
     conn: SupabaseConn, cfg: Config, run_id: str, *,
     tiers: Optional[list[str]] = None, min_score: Optional[float] = None,
     limit: Optional[int] = None, domains: Optional[list[str]] = None,
-) -> tuple[list[ImportedProspect], list[dict[str, Any]], list[dict[str, Any]]]:
+) -> tuple[list[ImportedProspect], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     """Pull qualified prospects from the Research Agent's API and cache them
-    locally. Returns `(imported, excluded, blocked)` -- does not create a campaign.
+    locally. Returns `(imported, excluded, blocked, fetch_failed)` -- does not
+    create a campaign.
 
     Only companies in the Research run's recorded Top-N selection can be
     imported, whether or not `domains` is passed: the selection is read from
@@ -111,6 +123,13 @@ def import_prospects_detailed(
     ResearchClient.qualified_prospects). A selected company without a contact
     becomes a campaign item in Manual Review ("Contact needed"), see
     `create_campaign_from_prospects`.
+
+    `fetch_failed` lists any selected company whose detail could not be read
+    from the Research Agent even after retries (a timeout, a transient error):
+    it is NOT imported and NOT silently dropped, so a person -- or a repeat of
+    this import, which is idempotent (prospects are keyed by domain, campaign
+    items are de-duplicated) -- can bring it in once Research answers. One
+    company failing never aborts the import of the rest.
     """
     tiers = eligible_tiers(tiers or cfg.qualified_tiers)
     sel = cfg.selection
@@ -125,6 +144,7 @@ def import_prospects_detailed(
         )
         blocked = list(getattr(client, "blocked_outside_top_n", []) or [])
         without_contact = list(getattr(client, "without_contact", []) or [])
+        fetch_failed = list(getattr(client, "fetch_failed", []) or [])
     finally:
         client.close()
 
@@ -137,7 +157,7 @@ def import_prospects_detailed(
         domain = (detail.get("company") or {}).get("domain")
         if domain and db.get_prospect(conn, domain) is not None:
             _refresh_prospect(conn, detail, run_id, cfg)
-    return imported, excluded, blocked
+    return imported, excluded, blocked, fetch_failed
 
 
 def _refresh_prospect(conn: SupabaseConn, detail: dict[str, Any], run_id: str,
@@ -325,30 +345,58 @@ def create_campaign_from_prospects(
     eligible.sort(key=lambda p: p.score or 0, reverse=True)
     top = eligible[:limit]
 
+    # Resolve the target campaign BEFORE deciding what to create, so the whole
+    # operation is idempotent. An explicit campaign_id is the target; with no id
+    # we reuse an existing campaign that already has this run + this exact name
+    # rather than minting a second one -- this is what stops a retry or a
+    # double-submit of "create a campaign for this run" from splitting its
+    # prospects across two identical campaigns (the real incident). Two
+    # campaigns for one run with DIFFERENT names stay separate (intentional,
+    # distinct campaigns), and an explicit id never triggers the name guard.
+    campaign = db.get_campaign(conn, campaign_id) if campaign_id else None
+    if campaign is not None and campaign.research_run_id != research_run_id:
+        raise ValueError("campaign_id is already assigned to another research run")
+    resolved_name = name or f"Campaign {db.utcnow().isoformat(timespec='seconds')}"
+    # The id this create targets when none was given: DETERMINISTIC from
+    # (run, name) so two SIMULTANEOUS creates of the same campaign converge on
+    # one row (both compute the same id; db.create_campaign upserts on the
+    # campaign_id primary key, so a twin is a no-op merge, never a second
+    # campaign). A campaign with no run keeps a random id (nothing dedups those).
+    target_id = campaign_id or _deterministic_campaign_id(research_run_id, resolved_name)
+    if campaign is None and campaign_id is None:
+        # Reuse an existing same-(run, name) campaign -- whether an older one
+        # (found by name) or this create's own deterministic id already written
+        # by a concurrent twin (found by id). Either way we never make a second.
+        campaign = (db.find_campaign_by_run_and_name(conn, research_run_id, resolved_name)
+                    or db.get_campaign(conn, target_id))
+
     if not top:
-        # Nothing cached for this run/tier selection yet -- the Dashboard
-        # should already keep Create Campaign disabled until prospects exist
-        # (see Prospects.tsx), so reaching here means either a stale UI or a
-        # direct API call; either way, a zero-item campaign is never useful
-        # and would just have to be deleted and redone.
+        # Every selected prospect is already carded. If the campaign exists
+        # (a retry / double-submit / concurrent twin of the same create), that is
+        # success: return it unchanged -- the earlier call already made the cards.
+        # Only when there is genuinely nothing to return -- no prospects imported
+        # and no campaign to reuse -- is this an error (a zero-item campaign is
+        # never useful and would just have to be deleted and redone).
+        if campaign is not None:
+            return campaign, excluded
         raise ValueError(
             f"no eligible cached prospects for research_run_id={research_run_id!r} tiers={tiers!r} -- "
             "none have been imported yet, every one already has an item in a campaign, or none were advanced by "
             "a run's recorded Top-N selection (a prospect cached before that selection existed must be re-imported)"
         )
 
-    campaign = db.get_campaign(conn, campaign_id) if campaign_id else None
-    if campaign is not None and campaign.research_run_id != research_run_id:
-        raise ValueError("campaign_id is already assigned to another research run")
     if campaign is None:
         campaign = Campaign(
-            campaign_id=campaign_id or str(uuid.uuid4()),
-            name=name or f"Campaign {db.utcnow().isoformat(timespec='seconds')}",
+            campaign_id=target_id,
+            name=resolved_name,
             research_run_id=research_run_id,
             channel=cfg.sending.get("channel", "email"),
             selection={"limit": limit, "tiers": tiers, "min_score": sel.get("min_score")},
         )
         db.create_campaign(conn, campaign)
+        # Re-read: under a race the row we just upserted may be the twin's (same
+        # id). Reading it back makes both callers agree on one campaign object.
+        campaign = db.get_campaign(conn, target_id) or campaign
 
     _create_items(conn, cfg, campaign, top)
 

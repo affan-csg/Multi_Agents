@@ -62,7 +62,7 @@ def import_prospects_cmd(
     cfg = _cfg(config)
     conn = db.connect()
     try:
-        imported, excluded, blocked = ingest.import_prospects_detailed(
+        imported, excluded, blocked, fetch_failed = ingest.import_prospects_detailed(
             conn, cfg, run_id,
             tiers=[t.strip().upper() for t in tiers.split(",")] if tiers else None,
             min_score=min_score, limit=limit,
@@ -73,6 +73,10 @@ def import_prospects_cmd(
         if blocked:
             console.print(f"[yellow]{len(blocked)} tier-matching compan{'y' if len(blocked) == 1 else 'ies'} "
                           "outside the run's recorded Top-N selection were not imported[/yellow]")
+        for f in fetch_failed:
+            console.print(f"[red]fetch failed[/red] {f['name']} ({f['domain']}, Tier {f['tier']}) "
+                          f"-- could not read from Research{' (retryable)' if f.get('retryable') else ''}; "
+                          "not imported, re-run the import to bring it in")
         for e in excluded:
             console.print(f"[yellow]not ready[/yellow] {e['name']} ({e['domain']}, Tier {e['tier']}) "
                           "-- Research did not hand it over; not added to prospects")

@@ -111,7 +111,7 @@ def test_the_import_request_defaults_to_the_configured_tiers_not_a_fixed_pair():
 # --- the import ----------------------------------------------------------------------------------------------
 
 def test_an_import_with_the_shipped_defaults_takes_tier_c_and_the_cutoff_is_34(world):
-    imported, excluded, blocked = ingest.import_prospects_detailed(world.conn, world.cfg, RUN)
+    imported, excluded, blocked, _ = ingest.import_prospects_detailed(world.conn, world.cfg, RUN)
 
     assert world.research.min_scores == [34]                  # the cutoff that is sent to Research
     assert sorted(p.research_domain for p in imported) == ["a1.com", "b1.com", "c-high.com", "c-low.com"]
@@ -122,7 +122,7 @@ def test_an_import_with_the_shipped_defaults_takes_tier_c_and_the_cutoff_is_34(w
 def test_tier_d_is_never_imported_even_with_a_score_above_the_cutoff_and_even_when_asked_for_by_name(world):
     # d-edge scores 34.5: above 34, so the score alone would let it through. Its tier does not.
     for tiers in (None, ["A", "B", "C"], ["A", "B", "C", "D"], ["D"]):
-        imported, _, _ = ingest.import_prospects_detailed(world.conn, world.cfg, RUN, tiers=tiers)
+        imported, _, _, _ = ingest.import_prospects_detailed(world.conn, world.cfg, RUN, tiers=tiers)
         assert not {"d-edge.com", "d1.com"} & {p.research_domain for p in imported}, tiers
     assert "d-edge.com" not in world.research.asked and "d1.com" not in world.research.asked
     assert {p.research_domain for p in db.list_prospects(world.conn)} == {"a1.com", "b1.com", "c-high.com", "c-low.com"}
@@ -130,13 +130,13 @@ def test_tier_d_is_never_imported_even_with_a_score_above_the_cutoff_and_even_wh
 
 def test_a_score_below_the_cutoff_is_still_refused_whatever_the_tier(world):
     world.research.selection = ["c-low.com"]
-    imported, _, _ = ingest.import_prospects_detailed(world.conn, world.cfg, RUN, min_score=40)
+    imported, _, _, _ = ingest.import_prospects_detailed(world.conn, world.cfg, RUN, min_score=40)
     assert imported == []                                      # an explicit, higher cutoff still applies
 
 
 def test_researchs_selection_still_decides_a_tier_c_company_it_did_not_select_stays_out(world):
     world.research.selection = ["a1.com", "c-high.com"]
-    imported, _, blocked = ingest.import_prospects_detailed(world.conn, world.cfg, RUN)
+    imported, _, blocked, _ = ingest.import_prospects_detailed(world.conn, world.cfg, RUN)
 
     assert sorted(p.research_domain for p in imported) == ["a1.com", "c-high.com"]
     assert {b["domain"] for b in blocked} == {"b1.com", "c-low.com"}      # reported as outside the selection

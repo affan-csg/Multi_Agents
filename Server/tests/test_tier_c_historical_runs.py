@@ -222,7 +222,7 @@ def _tier_c_import(outreach, run, campaign_id, monkeypatch):
 def test_before_the_record_is_written_outreach_refuses_every_tier_c_company(research, outreach, run, sent):
     _existing_campaign(outreach, run, sent=sent)
 
-    imported, _, blocked = ingest.import_prospects_detailed(outreach.conn, outreach.cfg, run, domains=TIER_C[run])
+    imported, _, blocked, _ = ingest.import_prospects_detailed(outreach.conn, outreach.cfg, run, domains=TIER_C[run])
 
     assert imported == []
     assert {b["domain"] for b in blocked} == set(TIER_C[run]) and {b["reason"] for b in blocked} == {"outside_top_n"}

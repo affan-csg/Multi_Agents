@@ -119,7 +119,7 @@ def test_a_held_company_hands_outreach_no_address(monkeypatch, require_contact_e
 
     # The run selected nobody, so the company is blocked by the cap before its
     # readiness is even asked -- under either value of the setting.
-    imported, excluded, blocked = ingest.import_prospects_detailed(conn, cfg, "new-run", tiers=["A", "B"])
+    imported, excluded, blocked, _ = ingest.import_prospects_detailed(conn, cfg, "new-run", tiers=["A", "B"])
     assert imported == [] and excluded == []
     assert [b["domain"] for b in blocked] == [DOMAIN]
     assert ADDRESS not in json.dumps(conn.tables, default=str).lower()

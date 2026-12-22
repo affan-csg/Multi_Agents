@@ -74,13 +74,16 @@ def test_a_replacement_adds_one_item_to_the_existing_campaign_and_never_a_second
         if item.item_id in before:
             assert item.stage == before[item.item_id]
 
-    # Adding again with nothing new creates nothing, in this campaign or another.
-    with pytest.raises(ValueError, match="no eligible cached prospects"):
-        _campaign(world, campaign_id=campaign.campaign_id)
-    with pytest.raises(ValueError, match="no eligible cached prospects"):
-        _campaign(world)
+    # Adding again with nothing new creates nothing. Both re-creates are now
+    # idempotent no-ops that return the SAME campaign unchanged rather than
+    # raising -- targeting it by id, or by its same (run, name) -- so a retry or
+    # a double-submit can never split the run across a second campaign or add a
+    # duplicate item. The invariant that matters: no new item, exactly one REFILL.
+    assert _campaign(world, campaign_id=campaign.campaign_id).campaign_id == campaign.campaign_id
+    assert _campaign(world, name=campaign.name).campaign_id == campaign.campaign_id
     assert len(db.list_items(world.conn, campaign_id=campaign.campaign_id)) == len(TOP5) + 1
     assert sum(i.research_domain == REFILL for i in db.list_items(world.conn)) == 1
+    assert len([c for c in db.list_campaigns(world.conn) if c.research_run_id == "run-9"]) == 1
 
 
 def test_a_replacement_with_no_usable_email_is_imported_and_waits_in_manual_review(world):

@@ -230,6 +230,28 @@ def list_campaigns(conn: SupabaseConn) -> list[Campaign]:
     return [Campaign(**r) for r in rows]
 
 
+def find_campaign_by_run_and_name(
+    conn: SupabaseConn, research_run_id: Optional[str], name: Optional[str],
+) -> Optional[Campaign]:
+    """The existing campaign for this run that already carries this exact name,
+    if any (the oldest, so a retry always re-finds the same one). Used to make
+    campaign creation idempotent when no explicit campaign_id is given: a repeat
+    or double-submit of "create a campaign for run R named N" must reuse the
+    campaign it made the first time, never mint a second one with the same name
+    (which is how a run's prospects got split across two identical campaigns).
+
+    A name is required to match: two campaigns for one run with DIFFERENT names
+    are intentional (e.g. "Tier A" vs "Tier A + B") and must never be merged.
+    """
+    if not research_run_id or not name:
+        return None
+    rows = conn.select(
+        "campaigns", research_run_id=f"eq.{research_run_id}", name=f"eq.{name}",
+        order="created_at.asc", limit=1,
+    )
+    return Campaign(**rows[0]) if rows else None
+
+
 def rename_campaign(conn: SupabaseConn, campaign_id: str, name: str) -> None:
     conn.update("campaigns", {"name": name}, campaign_id=f"eq.{campaign_id}")
 

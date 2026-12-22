@@ -106,6 +106,13 @@ export function importSummary(runLabel: string, result: ImportJobResult | null |
     lines.push(`${excluded.length} not added (Research did not hand them over): ${excluded.map((e) => e.name).join(", ")}.`);
     tone = "warning";
   }
+  const failed = result?.fetch_failed ?? [];
+  if (failed.length) {
+    lines.push(
+      `${plural(failed.length, "company", "companies")} could not be read from Research (a timeout or error) and ${failed.length === 1 ? "was" : "were"} not imported: ` +
+      `${failed.slice(0, 5).map((f) => f.name || f.domain).join(", ")}${failed.length > 5 ? ", …" : ""}. Re-run the import to bring ${failed.length === 1 ? "it" : "them"} in.`);
+    tone = "warning";
+  }
   if (result?.campaign) {
     const add = addSummary(result.campaign);
     lines.push(...add.lines);

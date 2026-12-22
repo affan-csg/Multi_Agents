@@ -250,7 +250,7 @@ def imports(conn, monkeypatch):
 
 
 def test_manual_import_of_a_run_caches_only_the_selection_and_reports_the_rest(imports):
-    imported, excluded, blocked = imports.ingest.import_prospects_detailed(
+    imported, excluded, blocked, _ = imports.ingest.import_prospects_detailed(
         imports.conn, imports.cfg, "run-9", tiers=["A", "B"])          # a manual import: no domains
 
     assert [p.research_domain for p in imported] == TOP5

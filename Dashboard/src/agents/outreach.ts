@@ -647,6 +647,10 @@ export interface ImportJobResult {
   domains?: string[];
   excluded_no_contact?: ExcludedProspect[];
   blocked_outside_top_n?: { domain: string }[];
+  /** Selected companies whose Research detail could not be fetched (a timeout or error) even after
+   *  retries. NOT imported and NOT silently dropped: re-run the import to bring them in once Research
+   *  answers. The import itself still succeeds -- one slow company never fails the batch. */
+  fetch_failed?: { domain: string; name?: string; tier?: string | null; error?: string; retryable?: boolean }[];
   campaign_id?: string | null;
   /** Present when the import was started with a campaign. */
   campaign?: AddProspectsReport;
