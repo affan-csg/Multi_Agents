@@ -45,10 +45,17 @@ send`/the Send button) still has to trigger step 4.
                                             v
                           waiting -> replied -> booked
                                             |
-                              [clear rejection reply]
+                   [clear rejection reply]  |  [bounce notice]
                                             v
-                                    not_interested ("Failed" in the UI)
+              not_interested ("Failed" in the UI)   bounced ("Bounced")
 ```
+
+`bounced` is a distinct terminal outcome from both `not_interested` (the
+prospect declined) and `failed` (our own server could not send it): the email
+WAS sent, but the destination rejected it as undeliverable. It is reached
+automatically from a bounce notice (see the Conversation Agent below), or set
+by a person; a bounced card gets no follow-up and no auto-reply, and a person
+can re-open it after correcting the address.
 
 Everything this agent decides on its own lives in
 [config/outreach.yaml](config/outreach.yaml) — selection limit/tiers,
@@ -349,17 +356,18 @@ same call — callers are told to never `PATCH outreach_items.stage` directly,
 so every transition is guaranteed an audit trail. `mark_sent`/`mark_failed`
 both call through it.
 
-`waiting`, `replied`, `booked`, `not_interested` are the only stages the core
-pipeline (this section) never sets itself (`POST /items/{id}/stage` enforces
-that — 400 on anything else). They exist so the pipeline board has somewhere
-to show a reply, a booked meeting, or a clear rejection ("Failed" in the
-Dashboard) — set by the Conversation Agent
+`waiting`, `replied`, `booked`, `not_interested`, `bounced` are the only
+stages the core pipeline (this section) never sets itself (`POST
+/items/{id}/stage` enforces that — 400 on anything else). They exist so the
+pipeline board has somewhere to show a reply, a booked meeting, a clear
+rejection ("Failed" in the Dashboard), or a bounced delivery ("Bounced") —
+set by the Conversation Agent
 ([section 6](#6-conversation-agent--conversation)) when it's enabled for a
-campaign, or by a person through this same endpoint otherwise. Unlike the
-other three, `not_interested` is terminal for the Conversation Agent's own
-automated moves (see `CONVERSATION_TRANSITIONS`); a person can still re-open
-it through this same endpoint, since the manual path is not bound by that
-whitelist.
+campaign, or by a person through this same endpoint otherwise. Unlike
+`waiting`/`replied`, both `not_interested` and `bounced` are terminal for the
+Conversation Agent's own automated moves (see `CONVERSATION_TRANSITIONS`); a
+person can still re-open either through this same endpoint, since the manual
+path is not bound by that whitelist.
 
 In the Dashboard, a person can trigger this same endpoint two ways — the item
 drawer's stage buttons, or dragging a card between kanban columns (Sent
@@ -378,10 +386,11 @@ a real, UI-visible gap, not an oversight to route around: treat
 ## Analytics — `_aggregate_analytics()` in [api.py](src/outreach/api.py)
 
 `GET /analytics?campaign_id=all|<id>` computes the stage funnel across all
-eight stages, reply/booking/failure rates (`booked` and `not_interested` both
-count as a reply — booking or rejection both imply a reply happened; only
-`booked` counts toward `booking_rate`, only `not_interested` toward
-`failure_rate`), tier/industry/personalization-source breakdowns, and
+nine stages, reply/booking/failure/bounce rates (`booked` and `not_interested`
+both count as a reply — booking or rejection both imply a reply happened;
+`bounced` does NOT, since nobody read the email; only `booked` counts toward
+`booking_rate`, only `not_interested` toward `failure_rate`, only `bounced`
+toward `bounce_rate`), tier/industry/personalization-source breakdowns, and
 sends-over-time. Deliberately mirrors the Research Agent's own
 `_aggregate_analytics` shape so the two agents' analytics pages read as the
 same product in the Dashboard.
@@ -539,10 +548,12 @@ IMAP `\Seen` flags are not trusted); forward-only transitions
 (`models.CONVERSATION_TRANSITIONS` whitelist); `enabled` re-read immediately
 before every send, not once per tick; an advisory lock
 (`conversation_locked_at`, reclaimable after 10 minutes) prevents two
-overlapping ticks from double-processing; autoresponders/bounces are
-detected deterministically and never move a card or count as engagement;
-every reply/follow-up carries real `In-Reply-To`/`References` headers so it
-threads in the prospect's mail client.
+overlapping ticks from double-processing; autoresponders and bounces are
+detected deterministically and never count as engagement (an autoresponder
+never moves the card; a bounce moves it to the terminal `bounced` stage but
+leaves `last_inbound_at` unset and is never auto-replied); every
+reply/follow-up carries real `In-Reply-To`/`References` headers so it threads
+in the prospect's mail client.
 
 Reply checking is manual by default (button or CLI tick); with
 `AUTO_SYNC_ENABLED=true` the Server polls automatically — see

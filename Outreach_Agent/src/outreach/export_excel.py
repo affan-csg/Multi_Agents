@@ -27,7 +27,8 @@ from .models import STAGE_ORDER, ImportedProspect, OutreachItem
 # Said as the Dashboard says them (CampaignDetail.tsx STAGE_LABEL, recipientHold.ts HOLD_LABEL).
 STAGE_LABEL = {
     "needs_review": "Needs Review", "pending": "Pending", "sent": "Sent", "waiting": "No Reply / Waiting",
-    "replied": "Replied", "booked": "Booked", "not_interested": "Failed", "failed": "Send Failed",
+    "replied": "Replied", "booked": "Booked", "not_interested": "Failed", "bounced": "Bounced",
+    "failed": "Send Failed",
 }
 REVIEW_LABEL = {
     recipients.NEEDS_CONTACT: "No contact email",

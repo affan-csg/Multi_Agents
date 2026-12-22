@@ -9,7 +9,8 @@ import type { CompanyResearchAssessment } from "./research";
 const BASE = agentBaseUrl("outreach");
 
 export type Stage =
-  | "needs_review" | "pending" | "sent" | "waiting" | "replied" | "booked" | "not_interested" | "failed";
+  | "needs_review" | "pending" | "sent" | "waiting" | "replied" | "booked" | "not_interested"
+  | "bounced" | "failed";
 
 // needs_review sits before pending: every new item lands there, and only a person's
 // approval (Outreach_Agent's api.approve_item) moves it to pending. Editing an approved
@@ -21,7 +22,14 @@ export type Stage =
 // stage (SMTP/delivery failure) -- see models.py's Stage comment on the
 // backend for the full rationale. 'failed' (send errors) is intentionally
 // left out of this UI-facing order -- see AGENT_OWNED_STAGES below.
-export const STAGE_ORDER: Stage[] = ["needs_review", "pending", "sent", "waiting", "replied", "booked", "not_interested"];
+//
+// 'bounced' is a THIRD, distinct delivery outcome: our server sent the email
+// but the destination rejected it as undeliverable (a dead address, a full
+// mailbox). It is the Conversation Agent's terminal delivery-failure stage,
+// shown as its own "Bounced" board column after "Failed (not interested)".
+// Unlike 'failed' (send errors), it IS shown on the board, because a bounce
+// is something a person acts on (fix the address and re-open the card).
+export const STAGE_ORDER: Stage[] = ["needs_review", "pending", "sent", "waiting", "replied", "booked", "not_interested", "bounced"];
 
 // Stages the Outreach Agent sets on its own (pending -> sent, or -> failed on
 // a send error; pending -> needs_review when an approved email is edited). Never
@@ -36,9 +44,9 @@ export const AGENT_OWNED_STAGES: Stage[] = ["needs_review", "pending", "sent", "
 // so a person can manually mark a rejection, or re-open a misclassified one
 // back to Waiting/Replied/Booked -- see api.set_item_stage, which is not
 // bound by CONVERSATION_TRANSITIONS and always allows a manual override.
-export const MANUAL_STAGES: Array<"waiting" | "replied" | "booked" | "not_interested"> =
-  ["waiting", "replied", "booked", "not_interested"];
-export const CONVERSATION_STAGES: Stage[] = ["sent", "waiting", "replied", "booked", "not_interested"];
+export const MANUAL_STAGES: Array<"waiting" | "replied" | "booked" | "not_interested" | "bounced"> =
+  ["waiting", "replied", "booked", "not_interested", "bounced"];
+export const CONVERSATION_STAGES: Stage[] = ["sent", "waiting", "replied", "booked", "not_interested", "bounced"];
 
 import { exportErrorMessage } from "../campaignExport";
 import type { DraftFailure, HoldReason, RecipientStatus } from "../recipientHold";
@@ -339,11 +347,17 @@ export interface OutreachAnalytics {
    *  metric alongside booking_rate -- reply_rate still counts a rejection as
    *  "replied", same convention the Learning/Optimization agents use. */
   failure_rate: number;
+  /** Share of sent items whose delivery bounced (the terminal `bounced`
+   *  stage) -- a delivery-health metric, distinct from failure_rate (a
+   *  prospect declined) and failed_count (our server never accepted it). */
+  bounce_rate: number;
   stage_funnel: Array<{ stage: Stage; count: number }>;
   /** Outreach Agent send-error count (SMTP/delivery failure) -- distinct
    *  from not_interested_count below; see the Stage comment in outreach.ts. */
   failed_count: number;
   not_interested_count: number;
+  /** Deliveries that bounced (sent, then rejected as undeliverable). */
+  bounced_count: number;
   needs_review_count: number;
   tiers: Array<{ tier: string; count: number }>;
   industries: Array<{ industry: string; count: number }>;
@@ -902,7 +916,7 @@ export const outreachApi = {
   deleteItem: (itemId: string) =>
     req<{ status: string }>(`/items/${itemId}`, { method: "DELETE" }),
 
-  setItemStage: (itemId: string, stage: "waiting" | "replied" | "booked" | "not_interested") =>
+  setItemStage: (itemId: string, stage: "waiting" | "replied" | "booked" | "not_interested" | "bounced") =>
     req<{ status: string }>(`/items/${itemId}/stage`, {
       method: "POST",
       body: JSON.stringify({ stage }),

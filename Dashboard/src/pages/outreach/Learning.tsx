@@ -735,6 +735,10 @@ function describeOutcome(v: DraftVersion): string {
   // but reporting it as plain "Replied" here would hide the negative
   // outcome from this table entirely.
   if (v.outcome_stage === "not_interested") return "Failed";
+  // A bounce is a delivery failure, not a silent non-reply -- and it is kept
+  // out of every reply rate (learning/db.comparable_item_ids), so it must not
+  // read as "No reply yet" here either.
+  if (v.outcome_stage === "bounced") return "Bounced";
   if (v.outcome_positive_reply) return "Positive reply";
   if (v.outcome_replied) return "Replied";
   if (v.outcome_stage) return "No reply yet";

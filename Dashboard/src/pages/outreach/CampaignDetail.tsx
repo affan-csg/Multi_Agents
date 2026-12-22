@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type CSSProperties } from "react";
 import {
   AGENT_OWNED_STAGES,
   MANUAL_STAGES,
@@ -58,6 +58,7 @@ const STAGE_LABEL: Record<Stage, string> = {
   replied: "Replied",
   booked: "Booked",
   not_interested: "Failed",
+  bounced: "Bounced",
   failed: "Send Failed",
 };
 
@@ -69,6 +70,7 @@ const STAGE_STAT_LABEL: Record<Stage, string> = {
   replied: "Replied",
   booked: "Booked",
   not_interested: "Failed",
+  bounced: "Bounced",
   failed: "Send Failed",
 };
 
@@ -80,6 +82,7 @@ const STAGE_SUBLABEL: Record<Stage, string> = {
   replied: "Needs attention",
   booked: "Meetings",
   not_interested: "Rejected, no further outreach",
+  bounced: "Undeliverable, no follow-up",
   failed: "Send failed",
 };
 
@@ -91,6 +94,7 @@ const STAGE_ICON: Record<Stage, IconName> = {
   replied: "mail",
   booked: "calendar",
   not_interested: "close",
+  bounced: "close",
   failed: "close",
 };
 
@@ -102,6 +106,7 @@ const STAGE_TONE: Record<Stage, "accent" | "mint" | "amber" | "violet"> = {
   replied: "mint",
   booked: "violet",
   not_interested: "amber",
+  bounced: "amber",
   failed: "amber",
 };
 
@@ -113,6 +118,7 @@ const STAGE_EMPTY: Record<Stage, string> = {
   replied: "No replies yet",
   booked: "No meetings booked yet",
   not_interested: "No rejections yet",
+  bounced: "No bounces yet",
   failed: "No failed sends",
 };
 
@@ -124,6 +130,7 @@ const STAGE_EMPTY_SUB: Record<Stage, string> = {
   replied: "Replies will appear here once prospects respond.",
   booked: "Booked meetings will appear here once prospects confirm a time.",
   not_interested: "Prospects who clearly declined will land here automatically -- no follow-up is sent.",
+  bounced: "Emails the recipient's server rejected as undeliverable land here -- no follow-up is sent. Fix the address and re-open the card to try again.",
   failed: "Failed sends will appear here if delivery errors out.",
 };
 
@@ -295,7 +302,7 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
     setDraftReviseError(null);
     setExpandedQuotes(new Set());
     if (!selected) return;
-    if (!["sent", "waiting", "replied", "booked", "not_interested"].includes(selected.stage)) return;
+    if (!["sent", "waiting", "replied", "booked", "not_interested", "bounced"].includes(selected.stage)) return;
 
     let cancelled = false;
     setThreadLoading(true);
@@ -531,7 +538,7 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
   // buttons and the drag-and-drop columns react instantly instead of
   // waiting on the API round trip + refetch. Rolled back via invalidate()
   // (forces a real refetch) if the request turns out to have failed.
-  function advanceStage(item: OutreachItem, stage: "waiting" | "replied" | "booked" | "not_interested") {
+  function advanceStage(item: OutreachItem, stage: "waiting" | "replied" | "booked" | "not_interested" | "bounced") {
     const itemsKey = `campaign-items:${campaignId}`;
     patch<OutreachItem[]>(itemsKey, (cur) =>
       (cur ?? []).map((i) => (i.item_id === item.item_id ? { ...i, stage } : i)),
@@ -1286,7 +1293,10 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
             ))}
           </div>
 
-          <div className="kanban-board">
+          <div
+            className="kanban-board"
+            style={{ "--kanban-cols": STAGE_ORDER.length } as CSSProperties}
+          >
             {STAGE_ORDER.map((stage) => {
               const isDropTarget = stage === "waiting" || stage === "replied" || stage === "booked";
               return (
@@ -1325,7 +1335,7 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
                     const ready = Boolean(prospect?.pain_summary || prospect?.recommended_angle);
                     const draggable =
                       stage === "sent" || stage === "waiting" || stage === "replied" ||
-                      stage === "booked" || stage === "not_interested";
+                      stage === "booked" || stage === "not_interested" || stage === "bounced";
                     return (
                       <button
                         type="button"
@@ -1449,7 +1459,7 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
         const displaySubject = selected.subject || preview?.subject;
         const displayBody = selected.body || preview?.body;
         const isLiveDraft = selected.stage === "needs_review" || selected.stage === "pending"; // not sent yet -- still editable
-        const isConversationStage = ["sent", "waiting", "replied", "booked", "not_interested"].includes(selected.stage);
+        const isConversationStage = ["sent", "waiting", "replied", "booked", "not_interested", "bounced"].includes(selected.stage);
 
         // The "Message preview/sent" section -- extracted so it can render
         // in its original place for a pre-send item, or further down
@@ -1863,7 +1873,7 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
                 </>
               )}
 
-              {["sent", "waiting", "replied", "booked", "not_interested"].includes(selected.stage) && (
+              {["sent", "waiting", "replied", "booked", "not_interested", "bounced"].includes(selected.stage) && (
                 <>
                   <div className="drawer-section-head">
                     <h3 className="drawer-section-title">Conversation</h3>
@@ -2108,7 +2118,9 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
                   <h3 className="drawer-section-title">Advance stage</h3>
                   <div className="drawer-panel">
                     <p className="hint">
-                      {convSettings?.enabled
+                      {selected.stage === "bounced"
+                        ? "This email bounced as undeliverable, so no follow-up is sent. Fix the address (Change recipient / Manage contacts), then move the card back into the pipeline to try again."
+                        : convSettings?.enabled
                         ? "The Conversation Agent moves these automatically as replies come in — you can always override it here."
                         : "The Conversation Agent is off, so these are yours to set — here, or by dragging the card on the board."}
                     </p>

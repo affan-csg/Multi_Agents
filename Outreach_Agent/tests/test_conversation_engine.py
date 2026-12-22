@@ -183,15 +183,42 @@ def test_out_of_office_does_not_move_the_card(conn, cfg, monkeypatch):
     assert len(db.list_conversation_messages(conn, "item-1")) == 1
 
 
-def test_bounce_does_not_move_the_card(conn, cfg, monkeypatch):
-    """A delivery failure is not a reply either."""
+def test_bounce_moves_the_card_to_bounced_without_treating_it_as_a_reply(conn, cfg, monkeypatch):
+    """A delivery failure is its own terminal outcome: the card moves to the
+    `bounced` stage (off sent/waiting, so follow-ups stop structurally) but is
+    NOT engagement -- last_inbound_at stays unset so a bounce can never read as
+    "the prospect answered", and nothing is auto-replied (you cannot answer a
+    mailer-daemon)."""
+    _seed(conn)
+    set_settings(conn, "camp-1", enabled=True, auto_reply=True)
+    _fixed_intent(monkeypatch, "bounce")
+    _fixed_draft(monkeypatch)
+
+    result = engine.tick(conn, cfg, "camp-1", emails=[_reply("Undeliverable")], now=NOW)
+
+    item = db.get_item(conn, "item-1")
+    assert item.stage == "bounced"
+    assert item.last_inbound_at is None
+    assert result.replies_sent == 0
+    assert result.replies_drafted == 0
+    # Still recorded as history.
+    assert len(db.list_conversation_messages(conn, "item-1")) == 1
+
+
+def test_bounce_is_terminal_and_a_second_tick_leaves_it_alone(conn, cfg, monkeypatch):
+    """Once bounced, the agent never moves the card again (the stage has no
+    onward transition) and never follows up on it."""
     _seed(conn)
     set_settings(conn, "camp-1", enabled=True)
     _fixed_intent(monkeypatch, "bounce")
 
     engine.tick(conn, cfg, "camp-1", emails=[_reply("Undeliverable")], now=NOW)
+    assert db.get_item(conn, "item-1").stage == "bounced"
 
-    assert db.get_item(conn, "item-1").stage == "sent"
+    # A later tick with no new mail must not resurrect or re-chase it.
+    result = engine.tick(conn, cfg, "camp-1", emails=[], now=NOW)
+    assert db.get_item(conn, "item-1").stage == "bounced"
+    assert result.followups_sent == 0 and result.advanced == 0
 
 
 def test_not_interested_moves_to_failed_stage_but_sends_nothing(conn, cfg, monkeypatch):

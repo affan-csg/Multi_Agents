@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field
 
 Stage = Literal[
     "needs_review", "pending", "sent", "waiting", "replied", "booked", "failed", "not_interested",
+    "bounced",
 ]
 Channel = Literal["email"]
 
@@ -35,8 +36,22 @@ Channel = Literal["email"]
 # code: 'failed' stays in OUTREACH_STAGES, 'not_interested' lives in
 # CONVERSATION_STAGES below, and CONVERSATION_TRANSITIONS keeps the Outreach
 # Agent's 'failed' completely out of the Conversation Agent's reach.
+#
+# 'bounced' is a THIRD, distinct concept: the email was accepted by our own
+# mail server and sent (so it is not 'failed'), but the destination rejected
+# it as undeliverable -- an invalid/dead address, a full mailbox, a hard
+# reject. It is the Conversation Agent's terminal delivery-failure outcome,
+# reached automatically when an inbound message is classified as a 'bounce'
+# (the bounce notice itself -- see conversation/classifier.py), and set or
+# cleared manually by a person via POST /items/{id}/stage. Keeping it apart
+# from 'not_interested' matters: a bounce is a delivery problem a corrected
+# address can fix, not a prospect who declined, and conflating the two would
+# poison the reply/failure funnel. A bounced card never receives a follow-up
+# (followup._BLOCKING_INTENTS already blocks on the bounce intent, and the
+# stage is not 'sent'/'waiting' either) and is never auto-answered.
 STAGE_ORDER: list[Stage] = [
-    "needs_review", "pending", "sent", "waiting", "replied", "booked", "not_interested", "failed",
+    "needs_review", "pending", "sent", "waiting", "replied", "booked", "not_interested",
+    "bounced", "failed",
 ]
 
 # --- Stage ownership, split between the two agents ---------------------------
@@ -54,7 +69,14 @@ STAGE_ORDER: list[Stage] = [
 # (as the start of its own). Nothing else overlaps, and the Conversation
 # Agent never writes 'sent'.
 OUTREACH_STAGES: list[Stage] = ["needs_review", "pending", "sent", "failed"]
-CONVERSATION_STAGES: list[Stage] = ["sent", "waiting", "replied", "booked", "not_interested"]
+# 'bounced' is owned here, alongside 'not_interested': the Conversation Agent
+# reaches it from sent/waiting when it reads a bounce notice, and a person can
+# set or clear it. It is loaded on a tick (like every terminal conversation
+# stage) but is inert -- CONVERSATION_TRANSITIONS gives it no destinations, so
+# the agent never moves it, and it is not sent/waiting so no follow-up fires.
+CONVERSATION_STAGES: list[Stage] = [
+    "sent", "waiting", "replied", "booked", "not_interested", "bounced",
+]
 
 # Forward-only transitions the Conversation Agent is permitted to make. Any
 # move not in this map is rejected before it reaches the database -- a
@@ -67,12 +89,19 @@ CONVERSATION_STAGES: list[Stage] = ["sent", "waiting", "replied", "booked", "not
 # directly with actor="user" and is not bound by this whitelist -- see
 # WORKFLOW.md's "manual override always wins" guarantee. This map only limits
 # what the Conversation Agent may do on its own.
+# 'bounced' is a legal destination from sent/waiting (the only stages a card
+# can be in when its bounce notice arrives) but, like 'booked' and
+# 'not_interested', has no onward destinations: once a delivery has bounced
+# the agent leaves the card alone. A person can still re-open it by hand (via
+# api.set_item_stage, which is not bound by this map) after correcting the
+# address -- see WORKFLOW.md's "manual override always wins" guarantee.
 CONVERSATION_TRANSITIONS: dict[Stage, list[Stage]] = {
-    "sent": ["waiting", "replied", "booked", "not_interested"],
-    "waiting": ["replied", "booked", "not_interested"],
+    "sent": ["waiting", "replied", "booked", "not_interested", "bounced"],
+    "waiting": ["replied", "booked", "not_interested", "bounced"],
     "replied": ["booked", "not_interested"],
     "booked": [],
     "not_interested": [],
+    "bounced": [],
 }
 
 

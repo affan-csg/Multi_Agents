@@ -74,9 +74,10 @@ so there is nothing to copy across a boundary, and a second database would
 mean two sources of truth for one card's stage. The two agents are isolated
 from each other by **stage ownership** instead — Outreach writes
 `needs_review/pending → sent/failed`, Conversation writes
-`sent → waiting → replied → booked → not_interested` (the last one shown as
-"Failed" in the Dashboard, reached automatically from a clear rejection
-reply), and neither queries the other's stages.
+`sent → waiting → replied → booked → not_interested`, plus the terminal
+`bounced` stage ("Bounced" in the Dashboard, reached automatically from a
+bounce notice) — `not_interested` is shown as "Failed" and reached from a
+clear rejection reply — and neither queries the other's stages.
 It remains a self-contained package
 ([src/outreach/conversation/](Outreach_Agent/src/outreach/conversation/)) that
 can be switched off per campaign or removed entirely without touching the

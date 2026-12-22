@@ -332,7 +332,8 @@ function OverviewTab({ data }: { data: AnalyticsSummary }) {
         <h3 className="card-title"><Icon name="target" size={16} /> What happened to the {num(sent)} email{sent === 1 ? "" : "s"} sent</h3>
         <p className="card-sub">
           Each email sent counts once, so the parts add up to {num(sent)}. "Failed" is the campaign board's Failed
-          column: the prospect declined or was marked not interested.
+          column (the prospect declined); "Bounced" is the Bounced column (the address rejected delivery) — distinct
+          from a send error, which our own server never accepted.
         </p>
         <SegmentBar segments={outcomeSegments(o)} label={`Outcome of ${sent} emails sent`} />
       </div>
@@ -346,7 +347,7 @@ function OverviewTab({ data }: { data: AnalyticsSummary }) {
           icon="close"
           tone="amber"
           value={num(sendErrors)}
-          label={<>Send errors{sub(`rejected by the mail server · ${num(o.bounced)} bounce${o.bounced === 1 ? "" : "s"} detected`)}</>}
+          label={<>Send errors{sub("our server never accepted it")}</>}
         />
       </div>
 
@@ -363,6 +364,19 @@ function OverviewTab({ data }: { data: AnalyticsSummary }) {
         />
       </div>
 
+      <h3 className="analytics-group-title">Delivery</h3>
+      <div className="stat-grid stat-grid--four">
+        <StatCard
+          icon="close"
+          tone="amber"
+          value={num(o.bounced)}
+          label={<>Bounced{sub("undeliverable (board's Bounced column)")}</>}
+        />
+        <StatCard icon="chart" tone="amber" value={pct(o.bounce_rate)} label={rateLabel("Bounce rate", o.bounce_rate)} />
+        <StatCard icon="close" tone="amber" value={num(sendErrors)} label={<>Send errors{sub("rejected by our mail server")}</>} />
+        <StatCard icon="chart" tone="amber" value={pct(o.send_error_rate)} label={rateLabel("Send-error rate", o.send_error_rate)} />
+      </div>
+
       <h3 className="analytics-group-title">Rates</h3>
       <div className="stat-grid stat-grid--four">
         <StatCard icon="chart" tone="mint" value={pct(o.reply_rate)} label={rateLabel("Reply rate", o.reply_rate)} />
@@ -373,8 +387,8 @@ function OverviewTab({ data }: { data: AnalyticsSummary }) {
       <p className="hint">
         Counts and rates cover emails first sent in the selected dates. A card moved to Replied, Booked or Failed
         counts as a reply even when the reply itself was not read in. Failure rate is Failed (not interested) out of
-        emails sent; send errors are emails the mail server rejected and are counted apart. Bounces are detected from
-        bounce notices only.
+        emails sent. A bounce (the address rejected delivery) and a send error (our own server never accepted it) are
+        both counted apart from replies and from each other.
       </p>
 
       <div className="chart-grid">
@@ -496,7 +510,7 @@ function AccountsTab({
             <thead>
               <tr>
                 <th>Account</th><th>Sent</th><th>Replies</th><th>Positive</th><th>Follow-ups</th>
-                <th>Bookings</th><th>Failed (not interested)</th><th>Send errors</th>
+                <th>Bookings</th><th>Failed (not interested)</th><th>Bounced</th><th>Send errors</th>
                 <th>Reply rate</th><th>Positive rate</th><th>Booking rate</th><th>Failure rate</th>
               </tr>
             </thead>
@@ -510,7 +524,7 @@ function AccountsTab({
                   </td>
                   <td>{num(a.sent)}</td><td>{num(a.replies)}</td><td>{num(a.positive_replies)}</td>
                   <td>{num(a.follow_ups_sent)}</td><td>{num(a.bookings)}</td>
-                  <td>{num(a.not_interested)}</td><td>{num(a.send_errors ?? a.failed)}</td>
+                  <td>{num(a.not_interested)}</td><td>{num(a.bounced)}</td><td>{num(a.send_errors ?? a.failed)}</td>
                   <td><RateCell rate={a.reply_rate} /></td>
                   <td><RateCell rate={a.positive_reply_rate} /></td>
                   <td><RateCell rate={a.booking_rate} /></td>
@@ -601,7 +615,7 @@ function CampaignsTab({
 }) {
   const rows = data.campaigns;
   // Same stages, labels and colours as the pipeline funnel on the Overview tab.
-  const BAR_STAGES = ["needs_review", "pending", "sent", "waiting", "replied", "booked", "not_interested", "failed"] as const;
+  const BAR_STAGES = ["needs_review", "pending", "sent", "waiting", "replied", "booked", "not_interested", "bounced", "failed"] as const;
   const chart = rows.map((c) => {
     const row: Record<string, string | number> = { name: c.name };
     for (const s of BAR_STAGES) row[STAGE_LABEL[s]] = c.stages[s];
@@ -627,8 +641,8 @@ function CampaignsTab({
                 <tr>
                   <th>Campaign</th><th>Sending email</th><th>Prospects</th><th>Needs review</th><th>Pending</th>
                   <th>Sent</th><th>No reply yet</th><th>Replies</th><th>Positive</th><th>Bookings</th>
-                  <th>Failed (not interested)</th><th>Send errors</th><th>Follow-ups</th>
-                  <th>Reply rate</th><th>Positive rate</th><th>Booking rate</th><th>Failure rate</th>
+                  <th>Failed (not interested)</th><th>Bounced</th><th>Send errors</th><th>Follow-ups</th>
+                  <th>Reply rate</th><th>Positive rate</th><th>Booking rate</th><th>Failure rate</th><th>Bounce rate</th>
                 </tr>
               </thead>
               <tbody>
@@ -645,12 +659,14 @@ function CampaignsTab({
                     <td>{num(c.sent)}</td><td>{num(c.no_replies)}</td>
                     <td>{num(c.replies)}</td><td>{num(c.positive_replies)}</td><td>{num(c.bookings)}</td>
                     <td>{num(c.not_interested ?? c.stages.not_interested)}</td>
+                    <td>{num(c.bounced ?? c.stages.bounced)}</td>
                     <td>{num(c.send_errors ?? c.failed)}</td>
                     <td>{num(c.follow_ups_sent)}</td>
                     <td><RateCell rate={c.reply_rate} /></td>
                     <td><RateCell rate={c.positive_reply_rate} /></td>
                     <td><RateCell rate={c.booking_rate} /></td>
                     <td><RateCell rate={c.failure_rate} /></td>
+                    <td><RateCell rate={c.bounce_rate} /></td>
                   </tr>
                 ))}
               </tbody>
@@ -725,10 +741,11 @@ function ProspectsPanel({
                     <td>
                       {p.booked ? OUTCOME_LABEL.booked
                         : p.rejected ? OUTCOME_LABEL.not_interested
+                        : p.bounced ? OUTCOME_LABEL.bounced
                         : p.positive ? "Positive reply"
                         : p.replied ? OUTCOME_LABEL.replied
                         : p.failed ? `${STAGE_LABEL.failed}${p.error ? ` — ${p.error}` : ""}`
-                        : p.bounced ? "Bounce detected" : p.sent_at ? OUTCOME_LABEL.no_reply : "Not sent yet"}
+                        : p.sent_at ? OUTCOME_LABEL.no_reply : "Not sent yet"}
                     </td>
                   </tr>
                 ))}

@@ -221,7 +221,8 @@ class Config:
     @property
     def stage_order(self) -> list[str]:
         return list(self.stages.get("order") or [
-            "needs_review", "pending", "sent", "waiting", "replied", "booked", "not_interested",
+            "needs_review", "pending", "sent", "waiting", "replied", "booked",
+            "not_interested", "bounced",
         ])
 
     @property

@@ -5056,7 +5056,10 @@ button.ghost:hover:not(:disabled) {
 
 .kanban-board {
   display: grid;
-  grid-template-columns: repeat(7, minmax(260px, 1fr));
+  /* One column per pipeline stage, set from STAGE_ORDER.length (CampaignDetail
+     passes --kanban-cols) so a new stage never wraps to a second row -- the
+     board scrolls horizontally instead. Falls back to 8 if the var is absent. */
+  grid-template-columns: repeat(var(--kanban-cols, 8), minmax(260px, 1fr));
   gap: 16px;
   width: 100%;
   overflow-x: auto;

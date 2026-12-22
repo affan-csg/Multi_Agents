@@ -217,11 +217,18 @@ def refresh_draft_version_outcomes(conn: SupabaseConn, *, campaign_id: Optional[
 def comparable_item_ids(conn: SupabaseConn, *, now: Optional[datetime] = None) -> set[str]:
     """Items whose outcome may enter a reply-rate comparison: SENT, at least ``MATURITY_DAYS`` ago, and not one of
     the built-in test campaign's fixtures. Everything else (drafts, pending approvals, last week's sends) is left
-    out of every rate -- not counted as a non-reply."""
+    out of every rate -- not counted as a non-reply.
+
+    A ``bounced`` item is excluded too: the delivery failed, so no human ever
+    read the email. Counting it as a non-reply would blame the draft for a
+    bad address and drag every reply rate down -- the same reasoning that
+    keeps unsent drafts out of the denominator."""
     from . import snapshots
     out: set[str] = set()
     for row in conn.select("outreach_items", select="item_id,research_domain,sent_at,stage"):
         if row.get("stage") == "failed" and not row.get("sent_at"):
+            continue
+        if row.get("stage") == "bounced":
             continue
         if snapshots.is_synthetic(row.get("research_domain")):
             continue

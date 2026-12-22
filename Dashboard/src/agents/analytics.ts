@@ -17,11 +17,13 @@ export interface Rate {
 }
 
 /** What happened to each email sent: every one is in exactly one bucket, so
- *  the four add up to `sent`. */
+ *  the five add up to `sent`. */
 export interface Outcomes {
   booked: number;
   /** The board's "Failed" column: sent, then the prospect declined. */
   not_interested: number;
+  /** The board's "Bounced" column: sent, then rejected as undeliverable. */
+  bounced: number;
   replied: number;
   no_reply: number;
 }
@@ -40,6 +42,8 @@ export interface Totals {
   send_errors: number;
   /** Older name of `send_errors`. */
   failed: number;
+  /** Deliveries that bounced (the `bounced` stage): sent by our server,
+   *  rejected as undeliverable. Distinct from send_errors and not_interested. */
   bounced: number;
   outcomes: Outcomes;
   reply_rate: Rate;
@@ -47,6 +51,8 @@ export interface Totals {
   booking_rate: Rate;
   /** "Failed" (not interested) over emails sent. */
   failure_rate: Rate;
+  /** Bounced deliveries over emails sent. */
+  bounce_rate: Rate;
   /** Send errors over send attempts. */
   send_error_rate: Rate;
 }
@@ -75,7 +81,7 @@ export interface CampaignRow extends Totals {
   senders: string[];
   prospects: number;
   /** Current pipeline stage of every prospect (not date-filtered). */
-  stages: Record<"needs_review" | "pending" | "sent" | "waiting" | "replied" | "booked" | "not_interested" | "failed", number>;
+  stages: Record<"needs_review" | "pending" | "sent" | "waiting" | "replied" | "booked" | "not_interested" | "bounced" | "failed", number>;
 }
 
 export interface FollowupRow {

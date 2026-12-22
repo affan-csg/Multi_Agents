@@ -99,15 +99,24 @@ CREATE TABLE IF NOT EXISTS campaigns (
 -- `failed` value already in this column: `failed` means the Outreach Agent's
 -- own send attempt errored (SMTP/delivery failure, the prospect never saw
 -- the email); `not_interested` means the email was delivered and the
--- prospect explicitly declined. No CHECK constraint enforces the value set
--- here -- see that migration file for why, and models.Stage (Python) for the
--- authoritative list.
+-- prospect explicitly declined.
+--
+-- bounced (added by migrations/018_bounced_stage.sql, shown as "Bounced" in
+-- the Dashboard) is a THIRD, distinct concept: our own server accepted and
+-- sent the email (so it is not `failed`), but the destination rejected it as
+-- undeliverable -- a dead address, a full mailbox, a hard reject. It is the
+-- Conversation Agent's terminal delivery-failure outcome, reached when an
+-- inbound bounce notice is classified (conversation/classifier.py's existing
+-- `bounce` intent), and set/cleared by a person via POST /items/{id}/stage.
+--
+-- No CHECK constraint enforces the value set here -- see migration 007 for
+-- why, and models.Stage (Python) for the authoritative list.
 -- ---------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS outreach_items (
     item_id            TEXT PRIMARY KEY,
     campaign_id        TEXT NOT NULL REFERENCES campaigns(campaign_id) ON DELETE CASCADE,
     research_domain    TEXT NOT NULL REFERENCES prospects(research_domain) ON DELETE CASCADE,
-    stage              TEXT NOT NULL DEFAULT 'pending',  -- needs_review|pending|sent|waiting|replied|booked|not_interested|failed
+    stage              TEXT NOT NULL DEFAULT 'pending',  -- needs_review|pending|sent|waiting|replied|booked|not_interested|bounced|failed
     channel            TEXT NOT NULL DEFAULT 'email',
     subject            TEXT,
     body               TEXT,

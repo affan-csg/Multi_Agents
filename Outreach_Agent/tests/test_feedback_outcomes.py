@@ -118,6 +118,15 @@ def test_the_built_in_test_campaigns_fixtures_are_not_evidence(conn):
     assert [r["item_id"] for r in outcomes.sent_cohort(conn)] == ["real"]
 
 
+def test_bounced_items_are_not_counted_as_non_replies(conn):
+    """A bounced delivery was never read by a human, so it says nothing about
+    the draft. It must stay out of the reply-rate denominator exactly as an
+    unsent draft does -- otherwise a bad address would drag every rate down."""
+    add_item(conn, "bounced", stage="bounced", sent_days_ago=30)
+    add_item(conn, "real", sent_days_ago=30)
+    assert learning_db.comparable_item_ids(conn) == {"real"}
+
+
 # --- reply attribution -------------------------------------------------------------------------------------
 
 def test_a_reply_is_attributed_to_the_item_and_the_exact_text_that_was_sent(conn):

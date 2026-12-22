@@ -28,14 +28,18 @@ campaign board and the pipeline funnel:
 * Failed (not interested) -- a sent item in the `not_interested` stage, the
   board's "Failed" column. `failure_rate` is its share of emails sent, the
   same number the legacy /analytics page and Learning/Optimization report.
-* Send error -- an item in the `failed` stage (the send raised an error), dated
-  by its last stage change; reported as `send_errors` (`failed` is the older
-  name of the same count) and `send_error_rate`. Bounced -- an inbound
-  `bounce` message (detected from the bounce notice only; there is no
-  delivery-status tracking).
+* Send error -- an item in the `failed` stage (the send raised an error, our
+  own server never accepted it), dated by its last stage change; reported as
+  `send_errors` (`failed` is the older name of the same count) and
+  `send_error_rate`.
+* Bounced -- an item in the `bounced` stage: our server sent it, the
+  destination rejected it as undeliverable. Reached when an inbound `bounce`
+  notice is classified (conversation/classifier.py), or set by a person.
+  Reported as `bounced` and `bounce_rate`. Distinct from a send error (never
+  delivered by us) and from not_interested (delivered, then declined).
 * Outcome -- every sent email is in exactly one of booked / not_interested /
-  replied / no_reply (in that order of precedence), so the four add up to
-  `sent`; a bounce is reported beside them and stays in no_reply.
+  bounced / replied / no_reply (in that order of precedence), so the five add
+  up to `sent`; a bounced delivery is its own outcome, not hidden in no_reply.
 * Trends are by event date (the day each send/reply/booking happened), so they
   can include events from items sent before the range.
 """
@@ -117,8 +121,14 @@ class ItemFacts:
         self.stage = item.get("stage")
         self.first_reply_at: Optional[datetime] = None
         self.first_positive_at: Optional[datetime] = None
-        self.bounced = False
-        self.bounced_at: Optional[datetime] = None
+        # A delivery that bounced. The card's own `bounced` stage is the
+        # authoritative signal (the card decides, so analytics agree with the
+        # board); an inbound `bounce` message sets it too, covering a bounce
+        # recorded before this stage existed, or one a person never moved.
+        self.bounced = self.stage == "bounced"
+        self.bounced_at: Optional[datetime] = (
+            parse_dt(item.get("stage_updated_at")) if self.bounced else None
+        )
         self.booked = self.stage == "booked"
         self.booked_at: Optional[datetime] = parse_dt(item.get("stage_updated_at")) if self.booked else None
         self.followups: list[datetime] = []  # when each sent follow-up went out
@@ -129,11 +139,18 @@ class ItemFacts:
 
     @property
     def outcome(self) -> str:
-        """The one outcome of a sent email: booked > not_interested > replied > no_reply."""
+        """The one outcome of a sent email:
+        booked > not_interested > bounced > replied > no_reply.
+
+        bounced sits above replied and no_reply because a delivery that
+        bounced is a settled, distinct end state -- it was sent but never
+        reached anyone -- and must not be hidden inside the no-reply pool."""
         if self.booked:
             return "booked"
         if self.rejected:
             return "not_interested"
+        if self.bounced:
+            return "bounced"
         if self.replied:
             return "replied"
         return "no_reply"
@@ -169,9 +186,18 @@ def build_facts(
             if f.first_positive_at is None or at < f.first_positive_at:
                 f.first_positive_at = at
         if intent == "bounce":
-            f.bounced = True
-            if at is not None and (f.bounced_at is None or at < f.bounced_at):
-                f.bounced_at = at
+            # The card decides first: a bounce message only surfaces the item
+            # as bounced when the card has NOT already settled into another
+            # outcome. This covers the legacy/IMAP-less case (a real bounce the
+            # card was never moved for -- still in sent/waiting) without ever
+            # overriding a genuine reply, booking, rejection or send error that
+            # a person or the engine later recorded on the same thread. A card
+            # already in the `bounced` stage is caught by `f.bounced` above, so
+            # this never double-counts -- `bounced` is one boolean per item.
+            if f.stage not in REPLY_STAGES and f.stage != "failed":
+                f.bounced = True
+                if at is not None and (f.bounced_at is None or at < f.bounced_at):
+                    f.bounced_at = at
 
     # The card decides, so these figures always agree with the board and the
     # pipeline funnel: a reply always moves its card (conversation engine), and
@@ -239,7 +265,7 @@ def totals(sent: list[ItemFacts], failed: list[ItemFacts]) -> dict[str, Any]:
     positive = sum(1 for f in sent if f.positive)
     booked = sum(1 for f in sent if f.booked)
     n_failed = len(failed)
-    outcomes = {"booked": 0, "not_interested": 0, "replied": 0, "no_reply": 0}
+    outcomes = {"booked": 0, "not_interested": 0, "bounced": 0, "replied": 0, "no_reply": 0}
     for f in sent:
         outcomes[f.outcome] += 1
     return {
@@ -255,13 +281,18 @@ def totals(sent: list[ItemFacts], failed: list[ItemFacts]) -> dict[str, Any]:
         # the older name of the same count.
         "send_errors": n_failed,
         "failed": n_failed,
-        "bounced": sum(1 for f in sent if f.bounced),
+        # Deliveries that bounced: sent by our server, rejected as
+        # undeliverable by the destination (the `bounced` stage). Distinct
+        # from `send_errors` (our own server never accepted it) and from
+        # `not_interested` (delivered, then declined).
+        "bounced": outcomes["bounced"],
         # Mutually exclusive; they add up to `sent`.
         "outcomes": outcomes,
         "reply_rate": rate(replied, n_sent),
         "positive_reply_rate": rate(positive, n_sent),
         "booking_rate": rate(booked, n_sent),
         "failure_rate": rate(outcomes["not_interested"], n_sent),
+        "bounce_rate": rate(outcomes["bounced"], n_sent),
         "send_error_rate": rate(n_failed, n_sent + n_failed),
     }
 
@@ -319,7 +350,10 @@ def accounts_block(
     return rows
 
 
-STAGES = ("needs_review", "pending", "sent", "waiting", "replied", "booked", "not_interested", "failed")
+STAGES = (
+    "needs_review", "pending", "sent", "waiting", "replied", "booked",
+    "not_interested", "bounced", "failed",
+)
 
 
 def campaigns_block(

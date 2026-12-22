@@ -476,3 +476,36 @@ def test_manual_stage_route_can_reopen_a_failed_item(client, seeded, conn):
 
     assert r.status_code == 200
     assert db.get_item(seeded, "item-1").stage == "replied"
+
+
+# ---------------------------------------------------------------------------
+# bounced ("Bounced") via the manual stage route
+# ---------------------------------------------------------------------------
+
+def test_manual_stage_route_accepts_bounced(client, seeded):
+    """A person can manually mark a card Bounced -- e.g. they spotted a
+    bounce notice an IMAP-less deployment never read in automatically. The
+    move is recorded as an audited stage change, keeping the item, its
+    history, recipient and campaign intact."""
+    r = client.post("/items/item-1/stage", json={"stage": "bounced"})
+    assert r.status_code == 200
+    item = db.get_item(seeded, "item-1")
+    assert item.stage == "bounced"
+    # Nothing else about the item was lost.
+    assert item.to_email == "cto@acme.com"
+    events = db.list_events(seeded, "item-1")
+    assert any(e.event_type == "stage_change" and e.to_stage == "bounced"
+               and e.actor == "user" for e in events)
+
+
+def test_manual_stage_route_can_reopen_a_bounced_item(client, seeded, conn):
+    """Recovery: after correcting the address a person re-opens a bounced card
+    back into the pipeline. Bounced is terminal for the agent's automated
+    moves but this route is not bound by CONVERSATION_TRANSITIONS."""
+    db.set_stage(conn, "item-1", "bounced", actor="conversation_agent")
+    assert db.get_item(conn, "item-1").stage == "bounced"
+
+    r = client.post("/items/item-1/stage", json={"stage": "waiting"})
+
+    assert r.status_code == 200
+    assert db.get_item(seeded, "item-1").stage == "waiting"

@@ -1,13 +1,16 @@
 /** One vocabulary for Outreach → Analytics, so the overview tiles, the outcome
  *  bar, the pipeline funnel and the campaign table name and colour things alike.
  *
- *  Two different things were both called "failed" on that page:
+ *  Three different things were all called "failed"/"bounced" in plain English:
  *  - `not_interested` -- the campaign board's "Failed" column: the email was
  *    sent and the prospect declined (or a person moved the card there). This is
  *    what "Failure rate" means everywhere (legacy /analytics, Learning,
  *    Optimization, and now /analytics/v2).
- *  - `failed` -- a send error: the mail server rejected the email, so it was
- *    never delivered. Shown as "Send error".
+ *  - `bounced` -- the campaign board's "Bounced" column: our server sent the
+ *    email but the destination rejected it as undeliverable (a dead address, a
+ *    full mailbox). A delivery problem a corrected address can fix.
+ *  - `failed` -- a send error: our own mail server rejected the email, so it
+ *    was never delivered at all. Shown as "Send error".
  */
 
 import type { Stage } from "./agents/outreach";
@@ -33,9 +36,11 @@ export function pipelineCounts(rows: CampaignRow[], campaignId: string | "all"):
   return { prospects, stages };
 }
 
-/** Cards past Sent: every one of them was sent. */
+/** Cards past Sent: every one of them was sent. A bounced delivery was sent
+ *  too (it had to be sent before it could bounce), so it counts here. */
 export function sentSoFar(stages: Record<Stage, number>): number {
-  return stages.sent + stages.waiting + stages.replied + stages.booked + stages.not_interested;
+  return stages.sent + stages.waiting + stages.replied + stages.booked
+    + stages.not_interested + stages.bounced;
 }
 
 export const STAGE_LABEL: Record<Stage, string> = {
@@ -46,6 +51,7 @@ export const STAGE_LABEL: Record<Stage, string> = {
   replied: "Replied",
   booked: "Booked",
   not_interested: "Failed (not interested)",
+  bounced: "Bounced",
   failed: "Send error",
 };
 
@@ -58,21 +64,23 @@ export const STAGE_COLOR: Record<Stage, string> = {
   replied: "#23c08b",
   booked: "#8b5cf6",
   not_interested: "#e8734a",
+  bounced: "#b4713e",
   failed: "#d94560",
 };
 
 /** Board order, with send errors last. */
 export const FUNNEL_ORDER: Stage[] = [
-  "needs_review", "pending", "sent", "waiting", "replied", "booked", "not_interested", "failed",
+  "needs_review", "pending", "sent", "waiting", "replied", "booked", "not_interested", "bounced", "failed",
 ];
 
-export const OUTCOME_ORDER: Array<keyof Outcomes> = ["no_reply", "replied", "booked", "not_interested"];
+export const OUTCOME_ORDER: Array<keyof Outcomes> = ["no_reply", "replied", "booked", "not_interested", "bounced"];
 
 export const OUTCOME_LABEL: Record<keyof Outcomes, string> = {
   no_reply: "No reply yet",
   replied: "Replied",
   booked: "Booked",
   not_interested: "Failed (not interested)",
+  bounced: "Bounced",
 };
 
 export const OUTCOME_COLOR: Record<keyof Outcomes, string> = {
@@ -80,6 +88,7 @@ export const OUTCOME_COLOR: Record<keyof Outcomes, string> = {
   replied: STAGE_COLOR.replied,
   booked: STAGE_COLOR.booked,
   not_interested: STAGE_COLOR.not_interested,
+  bounced: STAGE_COLOR.bounced,
 };
 
 export interface Segment {
@@ -103,8 +112,9 @@ export function outcomeSegments(o: Partial<Totals>): Segment[] {
   const counts: Outcomes = o.outcomes ?? {
     booked: o.bookings ?? 0,
     not_interested: o.not_interested ?? 0,
+    bounced: o.bounced ?? 0,
     replied: Math.max(0, (o.replies ?? 0) - (o.bookings ?? 0) - (o.not_interested ?? 0)),
-    no_reply: o.no_replies ?? Math.max(0, sent - (o.replies ?? 0)),
+    no_reply: o.no_replies ?? Math.max(0, sent - (o.replies ?? 0) - (o.bounced ?? 0)),
   };
   return OUTCOME_ORDER.map((k) => ({ key: k, label: OUTCOME_LABEL[k], value: counts[k], color: OUTCOME_COLOR[k] }));
 }

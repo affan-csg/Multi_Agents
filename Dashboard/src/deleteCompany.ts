@@ -24,7 +24,8 @@ export interface DeleteSummary {
 
 const STAGE_WORDS: Record<string, string> = {
   needs_review: "needs review", pending: "pending", sent: "sent", waiting: "waiting for a reply",
-  replied: "replied", booked: "booked", not_interested: "declined", failed: "send failed",
+  replied: "replied", booked: "booked", not_interested: "declined", bounced: "bounced",
+  failed: "send failed",
 };
 
 function plural(n: number, one: string, many = `${one}s`): string {

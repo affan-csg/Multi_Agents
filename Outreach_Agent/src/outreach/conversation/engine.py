@@ -63,8 +63,9 @@ ACTOR = "conversation_agent"
 # reclaimed. Comfortably longer than a normal tick, which is seconds.
 _LOCK_STALE_AFTER = timedelta(minutes=10)
 
-# Where a reply lands, by intent. out_of_office and bounce are absent on
-# purpose: mail arrived, but no human replied, so the card must not move.
+# Where a reply lands, by intent. out_of_office is absent on purpose: an
+# autoresponder means mail arrived but no human replied, so the card must not
+# move and follow-ups continue for someone merely on holiday.
 #
 # not_interested routes to its own terminal stage (labeled "Failed" in the
 # UI), not to replied: a clear rejection is a different outcome from a reply
@@ -72,11 +73,18 @@ _LOCK_STALE_AFTER = timedelta(minutes=10)
 # the Replied column's counts everywhere they're used (analytics, learning,
 # optimization). responder._REPLYABLE already excludes not_interested, so no
 # automated reply is ever sent once a card lands here.
+#
+# bounce routes to its own terminal 'bounced' stage: the delivery failed, so
+# the card moves OFF sent/waiting (stopping follow-ups structurally, not only
+# via _BLOCKING_INTENTS) and out of the no-reply pool, but -- unlike a human
+# reply -- it is NOT engagement, so _process_inbound never sets last_inbound_at
+# for it and never composes an answer (see the bounce branch below).
 _INTENT_STAGE: dict[str, Stage] = {
     "interested": "replied",
     "unclear": "replied",
     "not_interested": "not_interested",
     "booked": "booked",
+    "bounce": "bounced",
 }
 
 
@@ -236,10 +244,24 @@ def _process_inbound(
     if intent == "unclear":
         _report_classification_failure(conn, item, message, result)
 
-    # An autoresponder or a bounce is not a reply. Recording it is useful
-    # history, but it must not move the card or mark the prospect as having
-    # engaged -- last_inbound_at deliberately stays unset so follow-ups
-    # continue for someone who was merely on holiday.
+    # A bounce is not a human reply, but it IS a terminal outcome: the delivery
+    # failed, so the card moves to its own 'bounced' stage and leaves the
+    # pipeline. It is deliberately NOT treated as engagement -- last_inbound_at
+    # stays unset (a bounce must never read as "the prospect answered") and no
+    # automated reply is ever composed (you cannot answer a mailer-daemon).
+    if intent == "bounce":
+        if _advance(
+            conn, item, "bounced", reason="delivery bounced",
+            detail={"intent": intent, "provider_message_id": email_in.message_id},
+        ):
+            result.advanced += 1
+            item.stage = "bounced"
+        return
+
+    # An autoresponder is not a reply either. Recording it is useful history,
+    # but it must not move the card or mark the prospect as having engaged --
+    # last_inbound_at deliberately stays unset so follow-ups continue for
+    # someone who was merely on holiday.
     if intent not in HUMAN_REPLY_INTENTS:
         return
 

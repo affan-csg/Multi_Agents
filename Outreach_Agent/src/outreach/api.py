@@ -248,7 +248,7 @@ class AddProspectsRequest(BaseModel):
 
 
 class SetStageRequest(BaseModel):
-    stage: str  # waiting | replied | booked | not_interested -- see item_app.set-stage in cli.py
+    stage: str  # waiting | replied | booked | not_interested | bounced -- see item_app.set-stage in cli.py
 
 
 class ScheduleRequest(BaseModel):
@@ -662,7 +662,8 @@ def _aggregate_analytics(campaigns: list, items: list, prospects_by_domain: dict
     from collections import defaultdict
 
     stage_counts: dict[str, int] = {
-        s: 0 for s in ("needs_review", "pending", "sent", "waiting", "replied", "booked", "not_interested", "failed")
+        s: 0 for s in ("needs_review", "pending", "sent", "waiting", "replied", "booked",
+                       "not_interested", "bounced", "failed")
     }
     tiers: dict[str, int] = {"A": 0, "B": 0, "C": 0, "D": 0}
     industries: dict[str, dict[str, Any]] = {}
@@ -690,19 +691,22 @@ def _aggregate_analytics(campaigns: list, items: list, prospects_by_domain: dict
             bucket["count"] += 1
 
     total = len(items)
-    # sent_total is every item past Sent, including the two terminal outcomes
-    # (Booked and Not Interested/Failed) -- both are still items that were
-    # sent and got a resolution, just opposite ones.
+    # sent_total is every item past Sent, including the terminal outcomes
+    # (Booked, Not Interested/Failed, and Bounced) -- all are items that were
+    # sent and got a resolution. A bounced delivery still left our server, so
+    # it belongs in the denominator, but it is NOT a reply (see `replied`).
     sent_total = (
         stage_counts["sent"] + stage_counts["waiting"] + stage_counts["replied"]
-        + stage_counts["booked"] + stage_counts["not_interested"]
+        + stage_counts["booked"] + stage_counts["not_interested"] + stage_counts["bounced"]
     )
     booked = stage_counts["booked"]
     not_interested = stage_counts["not_interested"]
+    bounced = stage_counts["bounced"]
     # replied counts any item that got a human reply at all, positive or
     # negative -- booked and not_interested both imply a reply happened, same
     # convention the Learning/Optimization agents' outcome_summary() already
-    # uses (see optimization/db.py and learning/db.py).
+    # uses (see optimization/db.py and learning/db.py). A bounce is NOT a
+    # reply: nobody read the email, so it is excluded here.
     replied = stage_counts["replied"] + stage_counts["booked"] + stage_counts["not_interested"]
 
     top_industries = sorted(industries.values(), key=lambda x: x["count"], reverse=True)[:8]
@@ -718,9 +722,14 @@ def _aggregate_analytics(campaigns: list, items: list, prospects_by_domain: dict
         # campaign-outcome metric alongside booking_rate, not a replacement
         # for reply_rate (which still counts a rejection as "replied").
         "failure_rate": round((not_interested / sent_total) * 100, 1) if sent_total else 0.0,
+        # Share of sent items whose delivery bounced -- a delivery-health
+        # metric, distinct from failure_rate (a prospect declined) and from
+        # the `failed` stage (our own server never accepted it).
+        "bounce_rate": round((bounced / sent_total) * 100, 1) if sent_total else 0.0,
         "stage_funnel": [{"stage": s, "count": stage_counts[s]} for s in STAGE_ORDER],
         "failed_count": stage_counts["failed"],
         "not_interested_count": not_interested,
+        "bounced_count": bounced,
         "needs_review_count": stage_counts["needs_review"],
         "tiers": [{"tier": k, "count": v} for k, v in sorted(tiers.items())],
         "industries": top_industries,
@@ -1893,11 +1902,12 @@ def set_item_stage(item_id: str, req: SetStageRequest) -> dict[str, str]:
     This route stays available either way, deliberately: dragging a card by
     hand is exactly how you drive the pipeline with the agent switched off,
     and an `actor="user"` move is always allowed to override the agent's --
-    including moving a card OUT of not_interested (e.g. a misclassified
-    rejection) since this route is not bound by CONVERSATION_TRANSITIONS,
-    only the Conversation Agent's own automated moves are."""
-    if req.stage not in ("waiting", "replied", "booked", "not_interested"):
-        raise HTTPException(400, "only waiting/replied/booked/not_interested can be set via this route")
+    including moving a card OUT of not_interested or bounced (e.g. a
+    misclassified rejection, or a bounce fixed by correcting the address)
+    since this route is not bound by CONVERSATION_TRANSITIONS, only the
+    Conversation Agent's own automated moves are."""
+    if req.stage not in ("waiting", "replied", "booked", "not_interested", "bounced"):
+        raise HTTPException(400, "only waiting/replied/booked/not_interested/bounced can be set via this route")
     conn = db.connect()
     try:
         db.set_stage(conn, item_id, req.stage, actor="user")

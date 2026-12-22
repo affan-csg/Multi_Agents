@@ -23,8 +23,9 @@ What is kept, on purpose:
   are exact matches on the one domain.
 * Research's own append-only history (it lives in another database and is never touched from here).
 
-Items a person has already acted on (sent, waiting, replied, booked, not_interested) carry real conversation
-history. They are never deleted by accident: the caller has to say it knows (``acknowledge_engaged``).
+Items a person has already acted on (sent, waiting, replied, booked, not_interested, bounced) carry real
+conversation history -- a message went out, including a bounced one whose bounce notice is on the thread. They are
+never deleted by accident: the caller has to say it knows (``acknowledge_engaged``).
 
 Nothing here sends an email, changes a stage, or touches auto-send.
 """
@@ -39,8 +40,11 @@ from . import db
 
 logger = logging.getLogger(__name__)
 
-# Items past "draft": a message went out, or a person answered, or a meeting exists.
-ENGAGED_STAGES = ("sent", "waiting", "replied", "booked", "not_interested")
+# Items past "draft": a message went out (incl. one that bounced), or a person
+# answered, or a meeting exists. `bounced` belongs here -- the email was sent
+# and its bounce notice is real conversation history; `failed` does not -- that
+# send errored and never left, so there is nothing to lose.
+ENGAGED_STAGES = ("sent", "waiting", "replied", "booked", "not_interested", "bounced")
 
 _DOMAIN = re.compile(r"^[a-z0-9]([a-z0-9._-]*[a-z0-9])?$")
 _BATCH = 40

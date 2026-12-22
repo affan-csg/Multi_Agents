@@ -445,8 +445,9 @@ class AddPlan:
 
 
 # A company may sit in several campaigns (uniqueness is per campaign), each card with its own recipient and draft. A
-# card in another campaign is only a reason for care when that campaign already reached the company.
-ENGAGED_STAGES = frozenset({"sent", "waiting", "replied", "booked", "not_interested"})
+# card in another campaign is only a reason for care when that campaign already reached the company. `bounced` counts
+# (the email was sent, even if it bounced); `failed` does not (the send errored and never left).
+ENGAGED_STAGES = frozenset({"sent", "waiting", "replied", "booked", "not_interested", "bounced"})
 
 
 def _row(p: ImportedProspect, **extra: Any) -> dict[str, Any]:

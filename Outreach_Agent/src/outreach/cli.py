@@ -245,14 +245,14 @@ def campaign_pipeline(campaign_id: str = typer.Argument(...)) -> None:
 @item_app.command("set-stage")
 def item_set_stage(
     item_id: str = typer.Argument(...),
-    stage: str = typer.Argument(..., help="waiting|replied|booked|not_interested (pending/sent/failed are agent-owned)"),
+    stage: str = typer.Argument(..., help="waiting|replied|booked|not_interested|bounced (pending/sent/failed are agent-owned)"),
 ) -> None:
     """Manually advance (or re-open) an item past 'sent', as a person.
 
     Always available, whether or not the Conversation Agent is switched on
     for the campaign -- a person's move always overrides the agent's."""
-    if stage not in ("waiting", "replied", "booked", "not_interested"):
-        console.print("[red]only waiting/replied/booked/not_interested can be set manually here[/red]")
+    if stage not in ("waiting", "replied", "booked", "not_interested", "bounced"):
+        console.print("[red]only waiting/replied/booked/not_interested/bounced can be set manually here[/red]")
         raise typer.Exit(1)
     conn = db.connect()
     try:

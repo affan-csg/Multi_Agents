@@ -1,0 +1,59 @@
+-- Migration 018 -- add the Conversation Agent's terminal `bounced` stage
+--
+-- Run this ONCE in the Outreach project's Supabase SQL editor if that
+-- project was provisioned before this migration existed. A freshly
+-- provisioned project does not need this file -- schema.sql already
+-- documents the new value. Nothing to run here -- see "Why no ALTER" below.
+--
+-- Why: the pipeline gained an 8th stage, `bounced` (shown as "Bounced" in
+-- the Dashboard). It is a THIRD distinct delivery outcome, deliberately kept
+-- apart from the two that already collide in plain English:
+--
+--   * `failed`         -- the Outreach Agent's OWN send attempt errored; our
+--                         mail server never accepted the message (SMTP error,
+--                         the prospect never saw anything). Not a board
+--                         column; see schema.sql's outreach_items comment.
+--   * `not_interested` -- the email was DELIVERED and the prospect explicitly
+--                         declined (shown as "Failed" in the UI). A human
+--                         decision, added by migration 007.
+--   * `bounced` (new)  -- our server accepted and SENT the email, but the
+--                         destination rejected it as undeliverable (dead
+--                         address, full mailbox, hard reject). A delivery
+--                         problem a corrected address can fix, NOT a send
+--                         error and NOT a prospect who declined.
+--
+-- It is the Conversation Agent's terminal delivery-failure outcome, reached
+-- automatically when an inbound message is classified as a `bounce` (see
+-- src/outreach/conversation/classifier.py's existing `bounce` ReplyIntent --
+-- this migration adds no new classification logic, it only changes what the
+-- engine does with that existing intent: previously the card stayed put, now
+-- it moves to this new stage; see conversation/engine.py's _INTENT_STAGE and
+-- the bounce branch in _process_inbound). A person can set it or re-open it
+-- (e.g. after fixing the address) via POST /items/{id}/stage, same as
+-- waiting/replied/booked/not_interested.
+--
+-- Follow-ups and auto-replies: a bounced card never receives either. It is
+-- off the `sent`/`waiting` stages that follow-ups require, and the bounce
+-- intent was already in followup._BLOCKING_INTENTS, so this is belt-and-
+-- suspenders. responder._REPLYABLE never answered a bounce.
+--
+-- Why no ALTER: outreach_items.stage has always been a plain TEXT column with
+-- no CHECK constraint or Postgres ENUM type (see schema.sql and migration
+-- 007) -- validity is enforced entirely in the Python layer (models.Stage's
+-- Literal type, models.CONVERSATION_STAGES, and models.CONVERSATION_TRANSITIONS
+-- for the Conversation Agent's own automated moves). A new stage value is
+-- therefore already writable on every existing Outreach project without any
+-- DDL; this file exists only so the migration history stays a complete,
+-- ordered record of every pipeline change (one file per feature, see 001-017).
+--
+-- Backfill: none needed or possible. No existing row can retroactively be
+-- known to have bounced -- a bounce was previously recorded only as an inbound
+-- `conversation_messages` row with intent='bounce' while the card stayed in
+-- `sent`/`waiting`. Those historical rows keep their current stage; analytics
+-- still surface them as bounced from the message intent (see
+-- analytics/metrics.ItemFacts, which reads BOTH the stage and the message).
+-- Only a NEW bounce classified from this point forward moves a card into the
+-- new stage. This is a forward-only behavior change, not a data correction.
+--
+-- A person may optionally reconcile history by moving known-bounced cards to
+-- the new stage by hand on the board; nothing requires it.

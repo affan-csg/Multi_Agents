@@ -134,8 +134,10 @@ def test_a_human_reply_blocks_even_without_an_intent_record():
     assert _act(item, 30).kind == "none"
 
 
-@pytest.mark.parametrize("stage", ["pending", "needs_review", "replied", "booked", "not_interested", "failed"])
+@pytest.mark.parametrize("stage", ["pending", "needs_review", "replied", "booked", "not_interested", "bounced", "failed"])
 def test_other_stages_are_never_touched(stage):
+    # A bounced card is doubly protected: it is off sent/waiting (this test),
+    # and its bounce intent is a blocker too (test_blockers_stop_everything).
     assert _act(_item(stage), 30).kind == "none"
 
 

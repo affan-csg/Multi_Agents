@@ -468,7 +468,8 @@ errors show as "Send Failed"). Cards from Sent onward are drag-and-drop between 
 
 Owns the pipeline after Sent: `sent → waiting → replied → booked`, plus the
 terminal `not_interested` stage (shown as "Failed" in the Dashboard) reached
-from any of those three when a reply is classified as a clear rejection. It
+when a reply is classified as a clear rejection, and the terminal `bounced`
+stage (shown as "Bounced") reached when a bounce notice is classified. It
 lives in [src/outreach/conversation/](src/outreach/conversation/) and runs
 inside this same backend process, against this same Supabase project.
 
@@ -566,9 +567,13 @@ Reply checking can be **manual** (the button or the CLI) or **automatic**: with
   two overlapping ticks never both act on one item; a lock stranded by a
   crashed tick is reclaimable after 10 minutes.
 - **Autoresponders and bounces are not replies.** Both are detected
-  deterministically, before any LLM call, and neither moves a card nor marks
-  the prospect as having engaged — so someone who was merely on holiday still
-  gets their follow-up.
+  deterministically, before any LLM call, and neither marks the prospect as
+  having engaged. An autoresponder does not move the card at all, so someone
+  merely on holiday still gets their follow-up. A bounce moves the card to the
+  terminal **`bounced`** stage ("Bounced" column) — a distinct delivery
+  outcome from `not_interested` (the prospect declined) and from `failed`
+  (our own server could not send it) — which stops follow-ups, is never
+  auto-replied, and can be re-opened by a person after the address is fixed.
 - **Rejections get silence.** A `not_interested` reply moves the card to
   Replied but is never answered automatically.
 - **Manual control always works.** Dragging cards and the drawer's stage
@@ -628,9 +633,9 @@ code changes needed to adjust it:
   [Calendly Integration](#calendly-integration); this is just a link in
   outbound text.
 - `stages.order` — the pipeline's stage sequence (defaults to
-  needs_review → pending → sent → waiting → replied → booked → not_interested;
-  `failed`, the Outreach Agent's own send-error stage, is separate -- see
-  `owned_by_this_agent`).
+  needs_review → pending → sent → waiting → replied → booked → not_interested
+  → bounced; `failed`, the Outreach Agent's own send-error stage, is separate
+  -- see `owned_by_this_agent`).
 - `conversation` — the Conversation Agent's defaults for a campaign that has
   never been configured (both switches off). The live switch is per campaign
   and lives in the database, not here. `followup_after_days` (default `2`)
@@ -757,11 +762,13 @@ a supplied batch of `InboundEmail` instead of IMAP, and a supplied clock —
 so the full reply path runs with no mailbox, no LLM, and no waiting:
 
 - [test_conversation_engine.py](tests/test_conversation_engine.py) — the
-  funnel `sent → waiting → replied → booked`, and the rejection funnel
-  `sent → waiting → not_interested` ("Failed"); that autoresponders and
-  bounces never move a card; forward-only transitions, including that
-  `not_interested` is terminal for the agent's own moves but always
-  reopenable by a person; that a Failed item never gets an automated
+  funnel `sent → waiting → replied → booked`, the rejection funnel
+  `sent → waiting → not_interested` ("Failed"), and the delivery-failure
+  funnel `sent → bounced` ("Bounced"); that an autoresponder never moves a
+  card and a bounce moves it to `bounced` without counting as engagement or
+  being auto-replied; forward-only transitions, including that
+  `not_interested` and `bounced` are terminal for the agent's own moves but
+  always reopenable by a person; that a Failed item never gets an automated
   follow-up; that the original message/classification/audit trail survive a
   move to Failed; that items in `pending`/`needs_review`/`failed` are never
   even loaded; and an end-to-end regression (real classifier + real matcher,

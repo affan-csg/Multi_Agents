@@ -133,8 +133,10 @@ def test_a_prospect_with_no_items_is_removed(conn):
     assert db.get_prospect(conn, "solo.com") is None
 
 
-@pytest.mark.parametrize("stage", ["sent", "waiting", "replied", "booked", "not_interested"])
+@pytest.mark.parametrize("stage", ["sent", "waiting", "replied", "booked", "not_interested", "bounced"])
 def test_an_item_already_acted_on_is_not_deleted_without_acknowledgement(conn, stage):
+    # `bounced` is engaged: the email was sent (then bounced) and its bounce
+    # notice is real conversation history, so it must not be deleted silently.
     seed(conn, "acme.com", stage=stage)
     before = snapshot(conn)
     with pytest.raises(prospect_delete.ProspectDeleteRefused, match="already sent or answered"):
@@ -146,6 +148,9 @@ def test_an_item_already_acted_on_is_not_deleted_without_acknowledgement(conn, s
 
 @pytest.mark.parametrize("stage", ["needs_review", "pending", "failed"])
 def test_unsent_drafts_need_no_acknowledgement(conn, stage):
+    # `failed` (a send error) is NOT engaged: our server never accepted the
+    # email, so nothing reached the company and there is nothing to lose --
+    # the deliberate opposite of `bounced` above.
     seed(conn, "acme.com", stage=stage)
     assert prospect_delete.delete(conn, "acme.com")["items_removed"] == 1
 

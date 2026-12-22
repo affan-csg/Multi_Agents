@@ -39,8 +39,14 @@ def list_sent_items_with_context(
     followup_count)."""
     # The built-in test campaign's fixtures (``*.csg-internal.invalid``) are not real outreach: one of them carries a
     # scripted "reply", which would otherwise count as a real reply in every rate.
+    #
+    # A ``bounced`` item is left out too: the delivery failed, so no human read
+    # the email and its outcome says nothing about the strategy that produced
+    # it. Counting it as a non-reply would blame the content for a bad address
+    # (same reasoning as learning/db.comparable_item_ids).
     items = [i for i in conn.select("outreach_items")
-             if i.get("sent_at") and not str(i.get("research_domain") or "").endswith(".csg-internal.invalid")]
+             if i.get("sent_at") and i.get("stage") != "bounced"
+             and not str(i.get("research_domain") or "").endswith(".csg-internal.invalid")]
     if campaign_ids:
         wanted = set(campaign_ids)
         items = [i for i in items if i.get("campaign_id") in wanted]

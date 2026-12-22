@@ -95,6 +95,9 @@ def test_overall_totals_and_rates(client):
     assert o["bookings"] == 1
     assert o["follow_ups_sent"] == 2   # the failed attempt is not counted
     assert o["failed"] == 1
+    # i5 carries a bounce notice (message intent=bounce) even though its card
+    # was never moved to the `bounced` stage -- analytics surface it as bounced
+    # from the message, the legacy path the migration describes.
     assert o["bounced"] == 1
     assert o["reply_rate"]["pct"] == 50.0
     assert o["booking_rate"] == {"n": 1, "d": 6, "pct": 16.7, "low_sample": True}
@@ -104,10 +107,12 @@ def test_overall_totals_and_rates(client):
     # the same definition as the legacy /analytics page and Learning/Optimization.
     assert o["not_interested"] == 1
     assert o["failure_rate"] == {"n": 1, "d": 6, "pct": 16.7, "low_sample": True}
-    # Every sent email has exactly one outcome.
-    assert o["outcomes"] == {"booked": 1, "not_interested": 1, "replied": 1, "no_reply": 3}
+    assert o["bounce_rate"] == {"n": 1, "d": 6, "pct": 16.7, "low_sample": True}
+    # Every sent email has exactly one outcome; a bounce is its own, not hidden
+    # inside no_reply.
+    assert o["outcomes"] == {"booked": 1, "not_interested": 1, "bounced": 1, "replied": 1, "no_reply": 2}
     assert sum(o["outcomes"].values()) == o["sent"]
-    assert o["no_replies"] == 3
+    assert o["no_replies"] == 2
     assert data["errors"] == {}
 
 
@@ -123,7 +128,8 @@ def test_the_card_decides_so_the_overview_matches_the_funnel(client, conn):
     assert o["bookings"] == 0 and o["booking_rate"]["n"] == 0
     assert o["replies"] == 3                 # i1, i2, i4 -- not i3
     assert o["positive_replies"] == 2        # i1 interested; i2 replied with a "booked" message
-    assert o["outcomes"] == {"booked": 0, "not_interested": 1, "replied": 2, "no_reply": 3}
+    # i5 still carries its bounce message, so it is the one bounced outcome.
+    assert o["outcomes"] == {"booked": 0, "not_interested": 1, "bounced": 1, "replied": 2, "no_reply": 2}
 
     # Outcomes and the current stages of the sent cards say the same thing.
     stages = {}
@@ -137,7 +143,11 @@ def test_the_card_decides_so_the_overview_matches_the_funnel(client, conn):
     assert o["outcomes"]["booked"] == by_stage.get("booked", 0)
     assert o["outcomes"]["not_interested"] == by_stage.get("not_interested", 0)
     assert o["outcomes"]["replied"] == by_stage.get("replied", 0)
-    assert o["outcomes"]["no_reply"] == by_stage.get("sent", 0) + by_stage.get("waiting", 0)
+    # i5 is a bounced OUTCOME (from its message) though its card is still in the
+    # `sent` stage -- a legacy bounce never moved. So the no_reply outcome is
+    # the sent+waiting cards minus that message-bounce.
+    assert o["outcomes"]["bounced"] == 1 and by_stage.get("bounced", 0) == 0
+    assert o["outcomes"]["no_reply"] == by_stage.get("sent", 0) + by_stage.get("waiting", 0) - 1
 
 
 def test_cards_moved_to_failed_without_a_reply_message_agree_with_the_board(client, conn):
@@ -161,7 +171,7 @@ def test_cards_moved_to_failed_without_a_reply_message_agree_with_the_board(clie
     assert o["replies"] == 2  # a card in a reply stage was answered
     assert o["failure_rate"]["n"] == 2 and o["failure_rate"]["pct"] == 6.7
     assert o["send_errors"] == 0 and o["send_error_rate"]["pct"] == 0.0
-    assert o["outcomes"] == {"booked": 0, "not_interested": 2, "replied": 0, "no_reply": 28}
+    assert o["outcomes"] == {"booked": 0, "not_interested": 2, "bounced": 0, "replied": 0, "no_reply": 28}
     # Dated by the stage change.
     trend = {d["date"]: d for d in data["trend"]}
     assert trend["2026-03-06"]["replies"] == 2
@@ -172,6 +182,84 @@ def test_cards_moved_to_failed_without_a_reply_message_agree_with_the_board(clie
     legacy = client.get("/analytics").json()
     assert legacy["failure_rate"] == o["failure_rate"]["pct"]
     assert legacy["reply_rate"] == o["reply_rate"]["pct"]
+
+
+def test_bounced_stage_is_its_own_outcome_not_a_reply_or_no_reply(client, conn):
+    """A card in the `bounced` stage is a distinct outcome on both analytics
+    paths: counted in `bounced`/`bounce_rate`, kept out of replies, failures
+    and send errors, and NOT hidden inside no_reply. Every sent email still
+    has exactly one outcome, so the five still add up to sent."""
+    conn.tables["campaigns"] = [{"campaign_id": "cb", "name": "Camp B", "created_at": "2026-03-01T00:00:00+00:00"}]
+    items = [_item(f"s{n}", "cb", A) for n in range(6)]          # plain sent -> no_reply
+    items += [
+        _item("b1", "cb", A, stage="bounced", stage_updated_at="2026-03-05T10:00:00+00:00"),
+        _item("b2", "cb", A, stage="bounced", stage_updated_at="2026-03-05T11:00:00+00:00"),
+        _item("r1", "cb", A, stage="replied", stage_updated_at="2026-03-05T12:00:00+00:00"),
+    ]
+    conn.tables["outreach_items"] = items
+    conn.tables["conversation_messages"] = []
+    conn.tables["followup_attempts"] = []
+    conn.tables["calendly_events"] = []
+
+    data = client.get("/analytics/v2/summary").json()
+    o = data["overall"]
+    assert o["sent"] == 9
+    assert o["bounced"] == 2
+    assert o["bounce_rate"] == {"n": 2, "d": 9, "pct": 22.2, "low_sample": True}
+    # A bounce is not a reply, not a rejection, not a send error.
+    assert o["replies"] == 1 and o["not_interested"] == 0 and o["send_errors"] == 0
+    assert o["outcomes"] == {"booked": 0, "not_interested": 0, "bounced": 2, "replied": 1, "no_reply": 6}
+    assert sum(o["outcomes"].values()) == o["sent"]
+    # The campaign board agrees: two cards in the Bounced column.
+    row = data["campaigns"][0]
+    assert row["stages"]["bounced"] == 2 and row["bounced"] == 2
+
+    # The legacy pipeline endpoint reports it as a sent resolution, not a reply.
+    legacy = client.get("/analytics").json()
+    assert legacy["bounced_count"] == 2
+    assert legacy["bounce_rate"] == o["bounce_rate"]["pct"]
+    # Reply rate excludes bounces (1 reply of 9 sent).
+    assert legacy["reply_rate"] == o["reply_rate"]["pct"] == round(100 / 9, 1)
+    stage_funnel = {s["stage"]: s["count"] for s in legacy["stage_funnel"]}
+    assert stage_funnel["bounced"] == 2
+
+
+def test_a_stray_bounce_message_never_overrides_a_settled_card(client, conn):
+    """The card decides first. A bounce message sitting on a thread that later
+    produced a genuine reply, booking, rejection or send error must NOT
+    reclassify that card as bounced -- otherwise `replies` (keyed off the
+    reply flag) and `outcomes["replied"]` would disagree, and a real outcome
+    would be hidden. A message-only bounce counts as bounced ONLY while the
+    card is still in sent/waiting (the legacy / IMAP-less case)."""
+    conn.tables["campaigns"] = [{"campaign_id": "cm", "name": "Camp M", "created_at": "2026-03-01T00:00:00+00:00"}]
+    items = [
+        _item("rep", "cm", A, stage="replied", stage_updated_at="2026-03-05T12:00:00+00:00"),
+        _item("bok", "cm", A, stage="booked", stage_updated_at="2026-03-05T12:00:00+00:00"),
+        _item("dec", "cm", A, stage="not_interested", stage_updated_at="2026-03-05T12:00:00+00:00"),
+        _item("legacy", "cm", A, stage="sent"),   # a bounce the card was never moved for
+    ]
+    conn.tables["outreach_items"] = items
+    # Every one of them also carries a stray bounce notice on its thread.
+    conn.tables["conversation_messages"] = [
+        _msg("mb1", "rep", "bounce"), _msg("mb2", "bok", "bounce"),
+        _msg("mb3", "dec", "bounce"), _msg("mb4", "legacy", "bounce"),
+    ]
+    conn.tables["followup_attempts"] = []
+    conn.tables["calendly_events"] = []
+
+    o = client.get("/analytics/v2/summary").json()["overall"]
+    assert o["sent"] == 4
+    # Only the still-in-sent card is bounced; the three settled cards keep
+    # their own outcomes.
+    assert o["bounced"] == 1
+    assert o["outcomes"] == {"booked": 1, "not_interested": 1, "bounced": 1, "replied": 1, "no_reply": 0}
+    assert sum(o["outcomes"].values()) == o["sent"]
+    # `replies` counts any answer incl. declines (rep + bok + dec), the
+    # existing convention. The bounce on each never removes that, and never
+    # disagrees with the outcome split: the single replied-stage card is the
+    # one `replied` outcome.
+    assert o["replies"] == 3
+    assert o["outcomes"]["replied"] == 1
 
 
 def test_per_account_attribution_and_future_accounts(client):
