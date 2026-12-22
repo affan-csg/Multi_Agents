@@ -16,19 +16,39 @@ export interface Rate {
   low_sample: boolean;
 }
 
+/** What happened to each email sent: every one is in exactly one bucket, so
+ *  the four add up to `sent`. */
+export interface Outcomes {
+  booked: number;
+  /** The board's "Failed" column: sent, then the prospect declined. */
+  not_interested: number;
+  replied: number;
+  no_reply: number;
+}
+
 export interface Totals {
   sent: number;
+  /** Includes cards a person moved to Replied / Booked / Failed. */
   replies: number;
   positive_replies: number;
   follow_ups_sent: number;
   bookings: number;
   no_replies: number;
+  /** The board's "Failed" column (not interested). */
+  not_interested: number;
+  /** Emails the mail server rejected (the `failed` stage). */
+  send_errors: number;
+  /** Older name of `send_errors`. */
   failed: number;
   bounced: number;
+  outcomes: Outcomes;
   reply_rate: Rate;
   positive_reply_rate: Rate;
   booking_rate: Rate;
+  /** "Failed" (not interested) over emails sent. */
   failure_rate: Rate;
+  /** Send errors over send attempts. */
+  send_error_rate: Rate;
 }
 
 export interface TrendPoint {
@@ -122,6 +142,8 @@ export interface ProspectRow {
   failed: boolean;
   rejected: boolean;
   bounced: boolean;
+  /** null while not sent yet. */
+  outcome: keyof Outcomes | null;
   error: string | null;
 }
 

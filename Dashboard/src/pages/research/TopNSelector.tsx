@@ -11,7 +11,7 @@ interface Props {
 /** The four ways to choose who advances, as one choice: a custom number, every Tier A, A + B, or A + B + C. */
 export function TopNSelector({ mode, topN, onMode, onTopN, disabled }: Props) {
   return (
-    <div className="field-group">
+    <div className="field-group field-group--wide">
       <label id="top-n-label">Top N to qualify + find contacts</label>
       <div className="region-grid region-grid--four" role="radiogroup" aria-labelledby="top-n-label">
         {TOP_N_MODES.map((m) => (
@@ -24,8 +24,10 @@ export function TopNSelector({ mode, topN, onMode, onTopN, disabled }: Props) {
             onClick={() => onMode(m.mode)}
             disabled={disabled}
           >
-            <span className="region-card-radio" aria-hidden="true" />
-            <span className="region-card-label">{m.label}</span>
+            <span className="region-card-head">
+              <span className="region-card-radio" aria-hidden="true" />
+              <span className="region-card-label">{m.label}</span>
+            </span>
             <span className="region-card-hubs">{m.sub}</span>
           </button>
         ))}

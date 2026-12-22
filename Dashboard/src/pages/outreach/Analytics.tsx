@@ -1,13 +1,10 @@
 import {
-  Area,
-  AreaChart,
   Bar,
   BarChart,
   CartesianGrid,
   Cell,
+  LabelList,
   Legend,
-  Line,
-  LineChart,
   Pie,
   PieChart,
   ResponsiveContainer,
@@ -17,7 +14,11 @@ import {
 } from "recharts";
 import { useCachedFetch } from "../../hooks/useCachedFetch";
 import { outreachApi, type Campaign, type OutreachAnalytics, type Stage } from "../../agents/outreach";
-import { ChartCardSkeleton, EmptyState, Icon, StatCard, StatCardSkeleton } from "../../components/ui";
+import { ChartCardSkeleton, EmptyState, Icon, StatCard } from "../../components/ui";
+import { SegmentBar } from "../../components/SegmentBar";
+import {
+  FUNNEL_ORDER, STAGE_COLOR, STAGE_LABEL, deliverySegments, sentSoFar, share, type PipelineCounts,
+} from "../../outreachAnalytics";
 import { AnalyticsDashboard } from "./AnalyticsDashboard";
 
 const TIER_COLORS: Record<string, string> = {
@@ -25,28 +26,6 @@ const TIER_COLORS: Record<string, string> = {
   B: "#23c08b",
   C: "#8b83f0",
   D: "#c9cdd8",
-};
-
-const STAGE_COLORS: Record<Stage, string> = {
-  needs_review: "#c9cdd8",
-  pending: "#4f7df3",
-  sent: "#23c08b",
-  waiting: "#e8a33d",
-  replied: "#23c08b",
-  booked: "#6f63f2",
-  not_interested: "#e8734a",
-  failed: "#e8734a",
-};
-
-const STAGE_LABEL: Record<Stage, string> = {
-  needs_review: "Needs Review",
-  pending: "Pending",
-  sent: "Sent",
-  waiting: "Waiting",
-  replied: "Replied",
-  booked: "Booked",
-  not_interested: "Failed",
-  failed: "Send Failed",
 };
 
 const SOURCE_LABEL: Record<string, string> = {
@@ -80,18 +59,14 @@ const tooltipStyle = {
   fontSize: 13,
 };
 
-interface Props {
+interface PageProps {
   campaignId: string | "all";
   campaigns: Campaign[];
-}
-
-interface PageProps extends Props {
   onCampaignChange: (id: string | "all") => void;
 }
 
 /** Outreach → Analytics: sending-account / campaign / booking dashboard (see
- *  AnalyticsDashboard.tsx) with the original pipeline view kept beneath its
- *  Overview tab. */
+ *  AnalyticsDashboard.tsx) with the pipeline view beneath its Overview tab. */
 export function Analytics({ campaignId, campaigns, onCampaignChange }: PageProps) {
   const campaignLabel =
     campaignId === "all" ? "All campaigns" : campaigns.find((c) => c.campaign_id === campaignId)?.name || campaignId;
@@ -102,73 +77,59 @@ export function Analytics({ campaignId, campaigns, onCampaignChange }: PageProps
         campaignId={campaignId}
         campaigns={campaigns}
         onCampaignChange={onCampaignChange}
-        pipeline={<PipelineOverview campaignId={campaignId} campaigns={campaigns} />}
+        renderPipeline={(counts, filteredByAccount) => (
+          <PipelineOverview campaignId={campaignId} counts={counts} filteredByAccount={filteredByAccount} />
+        )}
       />
     </>
   );
 }
 
-function PipelineOverview({ campaignId }: Props) {
-  const { data, error: fetchError } = useCachedFetch<OutreachAnalytics>(
-    `outreach-analytics:${campaignId}`,
-    () => outreachApi.analytics(campaignId),
-  );
-  const error = fetchError ? String(fetchError) : null;
+/** The funnel, its tiles and delivery health come from `counts` -- the same
+ *  summary (and the same account + campaign filters) as the Overview above.
+ *  Only the prospect-profile charts (personalization, tiers, industries) are
+ *  read from /analytics, which knows the prospects; they follow the campaign
+ *  filter and cover every account. */
+function PipelineOverview({
+  campaignId, counts, filteredByAccount,
+}: {
+  campaignId: string | "all";
+  counts: PipelineCounts;
+  filteredByAccount: boolean;
+}) {
+  const { stages, prospects } = counts;
 
-  if (error) {
-    return <p className="error-text">{error}</p>;
-  }
-
-  if (!data) {
+  if (prospects === 0) {
     return (
-      <>
-        <div className="stat-grid">
-          <StatCardSkeleton />
-          <StatCardSkeleton />
-          <StatCardSkeleton />
-          <StatCardSkeleton />
-        </div>
-        <div className="chart-grid">
-          <ChartCardSkeleton />
-          <ChartCardSkeleton />
-          <ChartCardSkeleton tall />
-          <ChartCardSkeleton tall />
-          <ChartCardSkeleton />
-          <ChartCardSkeleton />
-        </div>
-      </>
+      <div className="card">
+        <EmptyState
+          icon="chart"
+          message={
+            filteredByAccount
+              ? "No prospects for this account in this scope."
+              : campaignId === "all" ? "No campaigns have any prospects yet." : "This campaign has no prospects yet."
+          }
+        />
+      </div>
     );
   }
 
-  if (data.total_items === 0) {
-    return (
-      <>
-        <div className="card">
-          <EmptyState
-            icon="chart"
-            message={campaignId === "all" ? "No campaigns have any prospects yet." : "This campaign has no prospects yet."}
-          />
-        </div>
-      </>
-    );
-  }
-
-  const topIndustry = data.industries[0];
-  const donutData = data.personalized_from.map((s) => ({
-    name: SOURCE_LABEL[s.source] || s.source,
-    key: s.source,
-    value: s.count,
+  // Every stage in board order (send errors last), with a share of all prospects.
+  const funnel = FUNNEL_ORDER.map((stage) => ({
+    stage,
+    count: stages[stage],
+    label: `${stages[stage].toLocaleString()} · ${share(stages[stage], prospects)}`,
   }));
+  const sent = sentSoFar(stages);
+  const attempts = sent + stages.failed;
 
   return (
     <>
-      <div className="stat-grid">
-        <StatCard icon="send" tone="accent" value={data.total_items.toLocaleString()} label="Prospects in scope" />
-        <StatCard icon="info" tone="amber" value={data.needs_review_count.toLocaleString()} label="Needs review" />
-        <StatCard icon="check" tone="mint" value={data.sent_total.toLocaleString()} label="Messages sent" />
-        <StatCard icon="mail" tone="violet" value={`${data.reply_rate}%`} label="Reply rate" />
-        <StatCard icon="calendar" tone="amber" value={`${data.booking_rate}%`} label="Booking rate" />
-        <StatCard icon="close" tone="amber" value={`${data.failure_rate}%`} label="Failure rate" />
+      <div className="stat-grid stat-grid--four">
+        <StatCard icon="users" tone="accent" value={prospects.toLocaleString()} label="Prospects in scope" />
+        <StatCard icon="info" tone="amber" value={stages.needs_review.toLocaleString()} label="Needs review" />
+        <StatCard icon="send" tone="accent" value={stages.pending.toLocaleString()} label="Approved, waiting to send" />
+        <StatCard icon="check" tone="mint" value={sent.toLocaleString()} label="Sent so far" />
       </div>
 
       <div className="chart-grid">
@@ -177,13 +138,13 @@ function PipelineOverview({ campaignId }: Props) {
             <Icon name="chart" size={16} />
             Pipeline funnel
           </h3>
-          <p className="card-sub">Where every prospect currently sits in the 7-stage pipeline.</p>
-          <ResponsiveContainer width="100%" height={260}>
-            <BarChart
-              data={data.stage_funnel}
-              layout="vertical"
-              margin={{ top: 4, right: 24, bottom: 4, left: 8 }}
-            >
+          <p className="card-sub">
+            Where each of the {prospects.toLocaleString()} prospects is right now: the campaign board's columns, plus
+            send errors. "Failed (not interested)" is the board's Failed column; "Send error" is an email the mail
+            server rejected.
+          </p>
+          <ResponsiveContainer width="100%" height={funnel.length * 38 + 24}>
+            <BarChart data={funnel} layout="vertical" margin={{ top: 4, right: 72, bottom: 4, left: 8 }}>
               <CartesianGrid stroke={GRID} horizontal={false} />
               <XAxis type="number" tickLine={false} axisLine={false} tick={AXIS} allowDecimals={false} />
               <YAxis
@@ -192,118 +153,22 @@ function PipelineOverview({ campaignId }: Props) {
                 tickFormatter={(s) => STAGE_LABEL[s as Stage] ?? s}
                 tickLine={false}
                 axisLine={false}
-                tick={{ ...AXIS, fontSize: 11 }}
-                width={80}
+                tick={{ ...AXIS, fontSize: 12, fill: "#3b4256" }}
+                width={170}
+                interval={0}
               />
               <Tooltip
                 contentStyle={tooltipStyle}
                 cursor={{ fill: "rgba(81,69,232,.06)" }}
-                formatter={(v) => [v, "Prospects"]}
+                formatter={(v) => [`${v} (${share(Number(v), prospects)})`, "Prospects"]}
                 labelFormatter={(s) => STAGE_LABEL[s as Stage] ?? s}
               />
-              <Bar dataKey="count" radius={[0, 6, 6, 0]} maxBarSize={28}>
-                {data.stage_funnel.map((s) => (
-                  <Cell key={s.stage} fill={STAGE_COLORS[s.stage]} />
+              <Bar dataKey="count" radius={[0, 6, 6, 0]} maxBarSize={26} minPointSize={2}>
+                {funnel.map((s) => (
+                  <Cell key={s.stage} fill={STAGE_COLOR[s.stage]} />
                 ))}
+                <LabelList dataKey="label" position="right" style={{ fill: "#3b4256", fontSize: 12, fontWeight: 600 }} />
               </Bar>
-            </BarChart>
-          </ResponsiveContainer>
-        </div>
-
-        <div className="card">
-          <h3 className="card-title">
-            <Icon name="sparkle" size={16} />
-            Personalization source
-          </h3>
-          <p className="card-sub">How each drafted email was written.</p>
-          <ResponsiveContainer width="100%" height={260}>
-            <PieChart>
-              <Pie
-                data={donutData}
-                dataKey="value"
-                nameKey="name"
-                innerRadius={58}
-                outerRadius={90}
-                paddingAngle={2}
-              >
-                {donutData.map((d) => (
-                  <Cell key={d.key} fill={SOURCE_COLORS[d.key] || "#8e96a8"} />
-                ))}
-              </Pie>
-              <Tooltip contentStyle={tooltipStyle} />
-              <Legend wrapperStyle={{ fontSize: 11.5 }} verticalAlign="bottom" />
-            </PieChart>
-          </ResponsiveContainer>
-        </div>
-
-        <div className="card">
-          <h3 className="card-title">
-            <Icon name="target" size={16} />
-            Prospect tier mix
-          </h3>
-          <p className="card-sub">ICP tier of the prospects being messaged.</p>
-          <ResponsiveContainer width="100%" height={260}>
-            <BarChart data={data.tiers} margin={{ top: 4, right: 8, bottom: 4, left: -18 }}>
-              <CartesianGrid stroke={GRID} vertical={false} />
-              <XAxis dataKey="tier" tickLine={false} axisLine={false} tick={AXIS} />
-              <YAxis tickLine={false} axisLine={false} tick={AXIS} allowDecimals={false} />
-              <Tooltip contentStyle={tooltipStyle} cursor={{ fill: "rgba(81,69,232,.06)" }} />
-              <Bar dataKey="count" name="Prospects" radius={[6, 6, 0, 0]} maxBarSize={64}>
-                {data.tiers.map((t) => (
-                  <Cell key={t.tier} fill={TIER_COLORS[t.tier] || "#8e96a8"} />
-                ))}
-              </Bar>
-            </BarChart>
-          </ResponsiveContainer>
-        </div>
-
-        <div className="card chart-wide">
-          <h3 className="card-title">
-            <Icon name="analytics" size={16} />
-            Sends over time
-          </h3>
-          <p className="card-sub">Messages actually sent, by day.</p>
-          <ResponsiveContainer width="100%" height={260}>
-            <AreaChart data={data.sends_over_time} margin={{ top: 4, right: 8, bottom: 4, left: -18 }}>
-              <defs>
-                <linearGradient id="sendsFill" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0%" stopColor="#5145e8" stopOpacity={0.28} />
-                  <stop offset="100%" stopColor="#5145e8" stopOpacity={0.02} />
-                </linearGradient>
-              </defs>
-              <CartesianGrid stroke={GRID} vertical={false} />
-              <XAxis dataKey="date" tickLine={false} axisLine={false} tick={{ ...AXIS, fontSize: 11 }} />
-              <YAxis tickLine={false} axisLine={false} tick={AXIS} allowDecimals={false} />
-              <Tooltip contentStyle={tooltipStyle} />
-              <Area type="monotone" dataKey="count" name="Sent" stroke="#5145e8" strokeWidth={2} fill="url(#sendsFill)" />
-            </AreaChart>
-          </ResponsiveContainer>
-        </div>
-
-        <div className="card">
-          <h3 className="card-title">
-            <Icon name="briefcase" size={16} />
-            Top industries
-          </h3>
-          <p className="card-sub">Most represented industries in this scope.</p>
-          <ResponsiveContainer width="100%" height={260}>
-            <BarChart
-              data={data.industries}
-              layout="vertical"
-              margin={{ top: 4, right: 16, bottom: 4, left: 8 }}
-            >
-              <CartesianGrid stroke={GRID} horizontal={false} />
-              <XAxis type="number" tickLine={false} axisLine={false} tick={AXIS} allowDecimals={false} />
-              <YAxis
-                type="category"
-                dataKey="industry"
-                tickLine={false}
-                axisLine={false}
-                tick={{ ...AXIS, fontSize: 11 }}
-                width={120}
-              />
-              <Tooltip contentStyle={tooltipStyle} cursor={{ fill: "rgba(81,69,232,.06)" }} />
-              <Bar dataKey="count" name="Prospects" fill="#5145e8" radius={[0, 5, 5, 0]} />
             </BarChart>
           </ResponsiveContainer>
         </div>
@@ -314,26 +179,122 @@ function PipelineOverview({ campaignId }: Props) {
             Delivery health
           </h3>
           <p className="card-sub">
-            {data.failed_count} of {data.sent_total + data.failed_count} send attempt
-            {data.sent_total + data.failed_count === 1 ? "" : "s"} failed
-            {topIndustry ? ` · top industry: ${topIndustry.industry}` : ""}.
+            {attempts === 0
+              ? "Nothing has been sent yet."
+              : stages.failed === 0
+                ? `Every one of the ${attempts.toLocaleString()} send attempts was accepted by the mail server.`
+                : `${stages.failed.toLocaleString()} of ${attempts.toLocaleString()} send attempts were rejected by the mail server.`}{" "}
+            A prospect who declined is not a send error: see Failed (not interested) in the funnel.
           </p>
-          <ResponsiveContainer width="100%" height={220}>
-            <LineChart
-              data={[
-                { name: "Sent", value: data.sent_total },
-                { name: "Failed", value: data.failed_count },
-              ]}
-              margin={{ top: 8, right: 16, bottom: 4, left: -18 }}
-            >
-              <CartesianGrid stroke={GRID} vertical={false} />
-              <XAxis dataKey="name" tickLine={false} axisLine={false} tick={AXIS} />
-              <YAxis tickLine={false} axisLine={false} tick={AXIS} allowDecimals={false} />
-              <Tooltip contentStyle={tooltipStyle} />
-              <Line type="monotone" dataKey="value" stroke="#e8734a" strokeWidth={2} dot={{ r: 4 }} />
-            </LineChart>
-          </ResponsiveContainer>
+          <SegmentBar segments={deliverySegments(sent, stages.failed)} label="Send attempts" />
         </div>
+
+        <ProspectProfile campaignId={campaignId} filteredByAccount={filteredByAccount} />
+      </div>
+    </>
+  );
+}
+
+/** Personalization source, tier mix and industries of the prospects in the
+ *  selected campaign(s). */
+function ProspectProfile({ campaignId, filteredByAccount }: { campaignId: string | "all"; filteredByAccount: boolean }) {
+  const { data, error } = useCachedFetch<OutreachAnalytics>(
+    `outreach-analytics:${campaignId}`,
+    () => outreachApi.analytics(campaignId),
+  );
+  const scope = filteredByAccount ? " Every sending account (this chart has no account filter)." : "";
+
+  if (error) {
+    return (
+      <div className="card">
+        <p className="error-text">{String(error)}</p>
+      </div>
+    );
+  }
+  if (!data) {
+    return (
+      <>
+        <ChartCardSkeleton />
+        <ChartCardSkeleton />
+        <ChartCardSkeleton />
+      </>
+    );
+  }
+
+  const donutData = data.personalized_from.map((s) => ({
+    name: SOURCE_LABEL[s.source] || s.source,
+    key: s.source,
+    value: s.count,
+  }));
+
+  return (
+    <>
+      <div className="card">
+        <h3 className="card-title">
+          <Icon name="sparkle" size={16} />
+          Personalization source
+        </h3>
+        <p className="card-sub">How each drafted email was written.{scope}</p>
+        <ResponsiveContainer width="100%" height={260}>
+          <PieChart>
+            <Pie data={donutData} dataKey="value" nameKey="name" innerRadius={58} outerRadius={90} paddingAngle={2}>
+              {donutData.map((d) => (
+                <Cell key={d.key} fill={SOURCE_COLORS[d.key] || "#8e96a8"} />
+              ))}
+            </Pie>
+            <Tooltip contentStyle={tooltipStyle} />
+            <Legend wrapperStyle={{ fontSize: 11.5 }} verticalAlign="bottom" />
+          </PieChart>
+        </ResponsiveContainer>
+      </div>
+
+      <div className="card">
+        <h3 className="card-title">
+          <Icon name="target" size={16} />
+          Prospect tier mix
+        </h3>
+        <p className="card-sub">ICP tier of the prospects being messaged.{scope}</p>
+        <ResponsiveContainer width="100%" height={260}>
+          <BarChart data={data.tiers} margin={{ top: 16, right: 8, bottom: 4, left: -18 }}>
+            <CartesianGrid stroke={GRID} vertical={false} />
+            <XAxis dataKey="tier" tickLine={false} axisLine={false} tick={AXIS} tickFormatter={(t) => `Tier ${t}`} />
+            <YAxis tickLine={false} axisLine={false} tick={AXIS} allowDecimals={false} />
+            <Tooltip contentStyle={tooltipStyle} cursor={{ fill: "rgba(81,69,232,.06)" }} />
+            <Bar dataKey="count" name="Prospects" radius={[6, 6, 0, 0]} maxBarSize={64}>
+              {data.tiers.map((t) => (
+                <Cell key={t.tier} fill={TIER_COLORS[t.tier] || "#8e96a8"} />
+              ))}
+              <LabelList dataKey="count" position="top" style={{ fill: "#3b4256", fontSize: 12, fontWeight: 600 }} />
+            </Bar>
+          </BarChart>
+        </ResponsiveContainer>
+      </div>
+
+      <div className="card chart-wide">
+        <h3 className="card-title">
+          <Icon name="briefcase" size={16} />
+          Top industries
+        </h3>
+        <p className="card-sub">Most represented industries in this scope.{scope}</p>
+        <ResponsiveContainer width="100%" height={Math.max(200, data.industries.length * 34 + 24)}>
+          <BarChart data={data.industries} layout="vertical" margin={{ top: 4, right: 40, bottom: 4, left: 8 }}>
+            <CartesianGrid stroke={GRID} horizontal={false} />
+            <XAxis type="number" tickLine={false} axisLine={false} tick={AXIS} allowDecimals={false} />
+            <YAxis
+              type="category"
+              dataKey="industry"
+              tickLine={false}
+              axisLine={false}
+              tick={{ ...AXIS, fontSize: 12, fill: "#3b4256" }}
+              width={200}
+              interval={0}
+            />
+            <Tooltip contentStyle={tooltipStyle} cursor={{ fill: "rgba(81,69,232,.06)" }} />
+            <Bar dataKey="count" name="Prospects" fill="#5145e8" radius={[0, 5, 5, 0]} maxBarSize={24}>
+              <LabelList dataKey="count" position="right" style={{ fill: "#3b4256", fontSize: 12, fontWeight: 600 }} />
+            </Bar>
+          </BarChart>
+        </ResponsiveContainer>
       </div>
     </>
   );

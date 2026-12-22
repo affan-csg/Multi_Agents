@@ -12,15 +12,30 @@ Definitions (one place, so the numbers on every tab agree):
 * Cohort -- the items whose first email was sent inside the date range (and
   that match the sender/campaign filters). Counts and rates in the summary
   tables describe that cohort, so a rate can never exceed 100%.
-* Reply -- an inbound message classified as a human reply (models.
-  HUMAN_REPLY_INTENTS), counted once per item. Positive reply -- intent
-  `interested` or `booked` (same definition as the Learning module).
-* Booking -- an item with an active Calendly booking, or in the `booked` stage
-  (the classifier's email-confirmation path).
-* Follow-up sent -- a followup_attempts row with status `sent`.
-* Failed -- an item in the `failed` stage (the send raised an error), dated by
-  its last stage change. Bounced -- an inbound `bounce` message (detected from
-  the bounce notice only; there is no delivery-status tracking).
+The card's stage decides every outcome, so these figures always agree with the
+campaign board and the pipeline funnel:
+
+* Reply -- a card in a reply stage (`replied`, `booked`, `not_interested`), the
+  rule the legacy /analytics page and Learning/Optimization already use. A
+  human reply always moves its card there; a card a person moved back out
+  (a misclassified reply) is not a reply. Dated by the earliest human reply
+  message (models.HUMAN_REPLY_INTENTS), or by the stage change when none was
+  read in. Positive reply -- a replied card with an `interested`/`booked`
+  message, or a card in `booked`.
+* Booking -- a card in `booked` (Calendly sync moves the card on an active
+  booking and back on a cancel), dated by its Calendly event when there is one.
+  The Bookings tab lists the Calendly events themselves.
+* Failed (not interested) -- a sent item in the `not_interested` stage, the
+  board's "Failed" column. `failure_rate` is its share of emails sent, the
+  same number the legacy /analytics page and Learning/Optimization report.
+* Send error -- an item in the `failed` stage (the send raised an error), dated
+  by its last stage change; reported as `send_errors` (`failed` is the older
+  name of the same count) and `send_error_rate`. Bounced -- an inbound
+  `bounce` message (detected from the bounce notice only; there is no
+  delivery-status tracking).
+* Outcome -- every sent email is in exactly one of booked / not_interested /
+  replied / no_reply (in that order of precedence), so the four add up to
+  `sent`; a bounce is reported beside them and stays in no_reply.
 * Trends are by event date (the day each send/reply/booking happened), so they
   can include events from items sent before the range.
 """
@@ -34,6 +49,8 @@ from typing import Any, Iterable, Optional
 from ..models import HUMAN_REPLY_INTENTS
 
 POSITIVE_INTENTS = {"interested", "booked"}
+# A card in one of these stages has been answered (see the module docstring).
+REPLY_STAGES = {"replied", "booked", "not_interested"}
 UNKNOWN_SENDER = "unknown"
 UNKNOWN_LABEL = "Unknown / legacy"
 # Below this many sent emails a rate is flagged `low_sample` so the UI can
@@ -90,6 +107,7 @@ class ItemFacts:
     __slots__ = (
         "item", "sender", "sent_at", "stage", "first_reply_at", "first_positive_at",
         "bounced", "bounced_at", "booked", "booked_at", "followups", "failed", "failed_at",
+        "rejected",
     )
 
     def __init__(self, item: dict[str, Any], default_sender: Optional[str] = None):
@@ -106,6 +124,19 @@ class ItemFacts:
         self.followups: list[datetime] = []  # when each sent follow-up went out
         self.failed = self.stage == "failed"
         self.failed_at = parse_dt(item.get("stage_updated_at")) if self.failed else None
+        # The board's "Failed" column: the prospect declined (not a send error).
+        self.rejected = self.stage == "not_interested"
+
+    @property
+    def outcome(self) -> str:
+        """The one outcome of a sent email: booked > not_interested > replied > no_reply."""
+        if self.booked:
+            return "booked"
+        if self.rejected:
+            return "not_interested"
+        if self.replied:
+            return "replied"
+        return "no_reply"
 
     @property
     def replied(self) -> bool:
@@ -142,6 +173,22 @@ def build_facts(
             if at is not None and (f.bounced_at is None or at < f.bounced_at):
                 f.bounced_at = at
 
+    # The card decides, so these figures always agree with the board and the
+    # pipeline funnel: a reply always moves its card (conversation engine), and
+    # a card a person moved back out of a reply stage (a misclassified reply)
+    # is not a reply. Messages only date the reply and mark it positive; a card
+    # moved into a reply stage with no message read in is dated by that move.
+    for f in facts.values():
+        if f.stage not in REPLY_STAGES:
+            f.first_reply_at = None
+            f.first_positive_at = None
+            continue
+        moved_at = parse_dt(f.item.get("stage_updated_at")) or f.sent_at
+        if f.first_reply_at is None:
+            f.first_reply_at = moved_at
+        if f.stage == "booked" and f.first_positive_at is None:
+            f.first_positive_at = moved_at
+
     for a in attempts:
         f = facts.get(a.get("item_id"))
         if f is not None and a.get("status") == "sent":
@@ -149,14 +196,15 @@ def build_facts(
     for f in facts.values():
         f.followups.sort()
 
-    # A live Calendly booking dates the booking (earliest event wins); the
+    # A booking is a card in Booked (Calendly sync moves the card on every
+    # active booking and back on a cancel), so the overview and the funnel
+    # agree. A live Calendly booking dates it (earliest event wins); the
     # stage-change time is only the fallback for the email-confirmation path.
     cal_at: dict[str, datetime] = {}
     for e in calendly:
         f = facts.get(e.get("item_id"))
-        if f is None or e.get("status") != "active":
+        if f is None or e.get("status") != "active" or not f.booked:
             continue
-        f.booked = True
         at = parse_dt(e.get("created_at"))
         if at is not None and (e["item_id"] not in cal_at or at < cal_at[e["item_id"]]):
             cal_at[e["item_id"]] = at
@@ -191,19 +239,30 @@ def totals(sent: list[ItemFacts], failed: list[ItemFacts]) -> dict[str, Any]:
     positive = sum(1 for f in sent if f.positive)
     booked = sum(1 for f in sent if f.booked)
     n_failed = len(failed)
+    outcomes = {"booked": 0, "not_interested": 0, "replied": 0, "no_reply": 0}
+    for f in sent:
+        outcomes[f.outcome] += 1
     return {
         "sent": n_sent,
         "replies": replied,
         "positive_replies": positive,
         "follow_ups_sent": sum(len(f.followups) for f in sent),
         "bookings": booked,
-        "no_replies": sum(1 for f in sent if not f.replied and not f.booked),
+        "no_replies": outcomes["no_reply"],
+        # The board's "Failed" column: sent, then the prospect declined.
+        "not_interested": outcomes["not_interested"],
+        # Emails the mail server rejected (`failed` stage); `failed` is kept as
+        # the older name of the same count.
+        "send_errors": n_failed,
         "failed": n_failed,
         "bounced": sum(1 for f in sent if f.bounced),
+        # Mutually exclusive; they add up to `sent`.
+        "outcomes": outcomes,
         "reply_rate": rate(replied, n_sent),
         "positive_reply_rate": rate(positive, n_sent),
         "booking_rate": rate(booked, n_sent),
-        "failure_rate": rate(n_failed, n_sent + n_failed),
+        "failure_rate": rate(outcomes["not_interested"], n_sent),
+        "send_error_rate": rate(n_failed, n_sent + n_failed),
     }
 
 
@@ -419,8 +478,9 @@ def prospect_rows(
             "positive": f.positive,
             "booked": f.booked,
             "failed": f.failed,
-            "rejected": f.stage == "not_interested",
+            "rejected": f.rejected,
             "bounced": f.bounced,
+            "outcome": f.outcome if f.sent_at is not None else None,
             "error": item.get("error") if f.failed else None,
         })
     out.sort(key=lambda r: r["sent_at"] or "", reverse=True)

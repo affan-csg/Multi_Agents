@@ -26,6 +26,10 @@ import {
   type TrendPoint,
 } from "../../agents/analytics";
 import { AXIS, GRID, METRIC_COLORS, UNKNOWN_COLOR, senderColor, tooltipStyle } from "../../components/charts";
+import { SegmentBar } from "../../components/SegmentBar";
+import {
+  OUTCOME_LABEL, STAGE_COLOR, STAGE_LABEL, outcomeSegments, pipelineCounts, share, type PipelineCounts,
+} from "../../outreachAnalytics";
 import {
   ChartCardSkeleton,
   EmptyState,
@@ -84,12 +88,13 @@ interface Props {
   campaignId: string | "all";
   campaigns: Campaign[];
   onCampaignChange: (id: string | "all") => void;
-  /** The pre-existing pipeline view (funnel, tiers, industries ...), kept
-   *  unchanged beneath the new Overview. */
-  pipeline: ReactNode;
+  /** The pipeline view beneath the Overview (funnel, tiers, industries ...).
+   *  Given the stage counts for the page's own account + campaign filters, so
+   *  the funnel always describes the same prospects as the figures above it. */
+  renderPipeline: (counts: PipelineCounts, filteredByAccount: boolean) => ReactNode;
 }
 
-export function AnalyticsDashboard({ campaignId, campaigns, onCampaignChange, pipeline }: Props) {
+export function AnalyticsDashboard({ campaignId, campaigns, onCampaignChange, renderPipeline }: Props) {
   const [tab, setTab] = useState<Tab>("overview");
   const [sender, setSender] = useState<string>("all");
   const [range, setRange] = useState<Range>("all");
@@ -225,10 +230,11 @@ export function AnalyticsDashboard({ campaignId, campaigns, onCampaignChange, pi
               <OverviewTab data={data} />
               <h2 className="analytics-section-title">Pipeline</h2>
               <p className="hint">
-                Current stage of every prospect (all time, campaign filter only). Before/after trends and
-                strategy insights live under Learning &amp; Optimization.
+                Where each prospect is right now, for the account and campaign selected above. A stage is
+                current state, so the date filter does not apply here. Before/after trends and strategy
+                insights live under Learning &amp; Optimization.
               </p>
-              {pipeline}
+              {renderPipeline(pipelineCounts(data.campaigns, campaignId), sender !== "all")}
             </>
           )}
           {tab === "accounts" && <AccountsTab data={data} colorOf={colorOf} onDrill={drillAccount} />}
@@ -309,26 +315,66 @@ function OverviewTab({ data }: { data: AnalyticsSummary }) {
     { name: "Reply rate", pct: o.reply_rate.pct ?? 0, fill: METRIC_COLORS.replies },
     { name: "Positive-reply rate", pct: o.positive_reply_rate?.pct ?? 0, fill: METRIC_COLORS.positive_replies },
     { name: "Booking rate", pct: o.booking_rate?.pct ?? 0, fill: METRIC_COLORS.bookings },
+    { name: "Failure rate", pct: o.failure_rate?.pct ?? 0, fill: STAGE_COLOR.not_interested },
   ];
+  const sent = o.sent ?? 0;
+  const sendErrors = o.send_errors ?? o.failed ?? 0;
+  const sub = (text: string) => <span className="stat-label-sub">{text}</span>;
+  const rateLabel = (name: string, r: Rate | undefined) => (
+    <>
+      {name}
+      {r && sub(`${frac(r)}${r.low_sample && r.d > 0 ? " · small sample" : ""}`)}
+    </>
+  );
   return (
     <>
-      <div className="stat-grid">
+      <div className="card analytics-outcome-card">
+        <h3 className="card-title"><Icon name="target" size={16} /> What happened to the {num(sent)} email{sent === 1 ? "" : "s"} sent</h3>
+        <p className="card-sub">
+          Each email sent counts once, so the parts add up to {num(sent)}. "Failed" is the campaign board's Failed
+          column: the prospect declined or was marked not interested.
+        </p>
+        <SegmentBar segments={outcomeSegments(o)} label={`Outcome of ${sent} emails sent`} />
+      </div>
+
+      <h3 className="analytics-group-title">Sending</h3>
+      <div className="stat-grid stat-grid--four">
         <StatCard icon="send" tone="accent" value={num(o.sent)} label="Emails sent" />
-        <StatCard icon="mail" tone="mint" value={num(o.replies)} label="Replies" />
-        <StatCard icon="sparkle" tone="mint" value={num(o.positive_replies)} label="Positive replies" />
+        <StatCard icon="info" tone="amber" value={num(o.no_replies)} label={<>No reply yet{sub(share(o.no_replies ?? 0, sent) + " of sent")}</>} />
         <StatCard icon="clock" tone="amber" value={num(o.follow_ups_sent)} label="Follow-ups sent" />
+        <StatCard
+          icon="close"
+          tone="amber"
+          value={num(sendErrors)}
+          label={<>Send errors{sub(`rejected by the mail server · ${num(o.bounced)} bounce${o.bounced === 1 ? "" : "s"} detected`)}</>}
+        />
+      </div>
+
+      <h3 className="analytics-group-title">Responses</h3>
+      <div className="stat-grid stat-grid--four">
+        <StatCard icon="mail" tone="mint" value={num(o.replies)} label={<>Replies{sub("any answer, incl. declines")}</>} />
+        <StatCard icon="sparkle" tone="mint" value={num(o.positive_replies)} label="Positive replies" />
         <StatCard icon="calendar" tone="violet" value={num(o.bookings)} label="Bookings" />
-        <StatCard icon="info" tone="amber" value={num(o.no_replies)} label="No reply" />
-        <StatCard icon="close" tone="amber" value={num(o.failed)} label="Failed sends" />
-        <StatCard icon="close" tone="amber" value={num(o.bounced)} label="Bounces detected" />
-        <StatCard icon="chart" tone="mint" value={pct(o.reply_rate)} label={`Reply rate (${frac(o.reply_rate)})`} />
-        <StatCard icon="chart" tone="mint" value={pct(o.positive_reply_rate)} label="Positive-reply rate" />
-        <StatCard icon="chart" tone="violet" value={pct(o.booking_rate)} label="Booking rate" />
-        <StatCard icon="chart" tone="amber" value={pct(o.failure_rate)} label="Failure rate" />
+        <StatCard
+          icon="close"
+          tone="amber"
+          value={num(o.not_interested)}
+          label={<>Failed{sub("not interested (board's Failed column)")}</>}
+        />
+      </div>
+
+      <h3 className="analytics-group-title">Rates</h3>
+      <div className="stat-grid stat-grid--four">
+        <StatCard icon="chart" tone="mint" value={pct(o.reply_rate)} label={rateLabel("Reply rate", o.reply_rate)} />
+        <StatCard icon="chart" tone="mint" value={pct(o.positive_reply_rate)} label={rateLabel("Positive-reply rate", o.positive_reply_rate)} />
+        <StatCard icon="chart" tone="violet" value={pct(o.booking_rate)} label={rateLabel("Booking rate", o.booking_rate)} />
+        <StatCard icon="chart" tone="amber" value={pct(o.failure_rate)} label={rateLabel("Failure rate", o.failure_rate)} />
       </div>
       <p className="hint">
-        Counts and rates cover emails first sent in the selected dates. Bounces are detected from bounce
-        notices only; failed sends are emails the mail server rejected.
+        Counts and rates cover emails first sent in the selected dates. A card moved to Replied, Booked or Failed
+        counts as a reply even when the reply itself was not read in. Failure rate is Failed (not interested) out of
+        emails sent; send errors are emails the mail server rejected and are counted apart. Bounces are detected from
+        bounce notices only.
       </p>
 
       <div className="chart-grid">
@@ -350,7 +396,7 @@ function OverviewTab({ data }: { data: AnalyticsSummary }) {
         </div>
 
         <div className="card">
-          <h3 className="card-title"><Icon name="target" size={16} /> Reply vs positive vs booking</h3>
+          <h3 className="card-title"><Icon name="target" size={16} /> Reply, positive, booking and failure rates</h3>
           <p className="card-sub">Share of emails sent in the period.</p>
           <ResponsiveContainer width="100%" height={240}>
             <BarChart data={rates} margin={{ top: 4, right: 8, bottom: 4, left: -18 }}>
@@ -450,7 +496,8 @@ function AccountsTab({
             <thead>
               <tr>
                 <th>Account</th><th>Sent</th><th>Replies</th><th>Positive</th><th>Follow-ups</th>
-                <th>Bookings</th><th>Failed</th><th>Reply rate</th><th>Positive rate</th><th>Booking rate</th>
+                <th>Bookings</th><th>Failed (not interested)</th><th>Send errors</th>
+                <th>Reply rate</th><th>Positive rate</th><th>Booking rate</th><th>Failure rate</th>
               </tr>
             </thead>
             <tbody>
@@ -462,10 +509,12 @@ function AccountsTab({
                     {!a.configured && a.sender !== "unknown" && <span className="meta-chip">not configured</span>}
                   </td>
                   <td>{num(a.sent)}</td><td>{num(a.replies)}</td><td>{num(a.positive_replies)}</td>
-                  <td>{num(a.follow_ups_sent)}</td><td>{num(a.bookings)}</td><td>{num(a.failed)}</td>
+                  <td>{num(a.follow_ups_sent)}</td><td>{num(a.bookings)}</td>
+                  <td>{num(a.not_interested)}</td><td>{num(a.send_errors ?? a.failed)}</td>
                   <td><RateCell rate={a.reply_rate} /></td>
                   <td><RateCell rate={a.positive_reply_rate} /></td>
                   <td><RateCell rate={a.booking_rate} /></td>
+                  <td><RateCell rate={a.failure_rate} /></td>
                 </tr>
               ))}
             </tbody>
@@ -551,28 +600,22 @@ function CampaignsTab({
   onOpenItem: (p: ProspectRow) => void;
 }) {
   const rows = data.campaigns;
-  const chart = rows.map((c) => ({
-    name: c.name,
-    "Manual review": c.stages.needs_review,
-    Pending: c.stages.pending,
-    Waiting: c.stages.sent + c.stages.waiting,
-    Replied: c.stages.replied,
-    Booked: c.stages.booked,
-    "Not interested": c.stages.not_interested,
-    "Send failed": c.stages.failed,
-  }));
-  const STAGE_BARS: Array<[string, string]> = [
-    ["Manual review", "#c9cdd8"], ["Pending", "#4f7df3"], ["Waiting", "#e8a33d"], ["Replied", "#23c08b"],
-    ["Booked", "#6f63f2"], ["Not interested", "#e8734a"], ["Send failed", "#c0392b"],
-  ];
+  // Same stages, labels and colours as the pipeline funnel on the Overview tab.
+  const BAR_STAGES = ["needs_review", "pending", "sent", "waiting", "replied", "booked", "not_interested", "failed"] as const;
+  const chart = rows.map((c) => {
+    const row: Record<string, string | number> = { name: c.name };
+    for (const s of BAR_STAGES) row[STAGE_LABEL[s]] = c.stages[s];
+    return row;
+  });
+  const STAGE_BARS: Array<[string, string]> = BAR_STAGES.map((s) => [STAGE_LABEL[s], STAGE_COLOR[s]]);
 
   return (
     <>
       <div className="card" style={{ marginBottom: 16 }}>
         <h3 className="card-title"><Icon name="send" size={16} /> Campaign performance</h3>
         <p className="card-sub">
-          Every campaign is listed, including ones with no activity. Status columns are each campaign's
-          current pipeline; Sent, replies, bookings and rates cover emails sent in the selected dates.
+          Every campaign is listed, including ones with no activity. Needs review and Pending are each
+          campaign's current pipeline; every other column covers emails sent in the selected dates.
           Click a campaign to list its prospects, then a prospect to read the conversation.
         </p>
         {rows.length === 0 ? (
@@ -582,10 +625,10 @@ function CampaignsTab({
             <table className="data-table">
               <thead>
                 <tr>
-                  <th>Campaign</th><th>Sending email</th><th>Prospects</th><th>Manual review</th><th>Pending</th>
-                  <th>Sent</th><th>Send failed</th><th>No reply</th><th>Replied</th><th>Not interested</th>
-                  <th>Positive</th><th>Follow-ups</th><th>Bookings</th>
-                  <th>Reply rate</th><th>Positive rate</th><th>Booking rate</th>
+                  <th>Campaign</th><th>Sending email</th><th>Prospects</th><th>Needs review</th><th>Pending</th>
+                  <th>Sent</th><th>No reply yet</th><th>Replies</th><th>Positive</th><th>Bookings</th>
+                  <th>Failed (not interested)</th><th>Send errors</th><th>Follow-ups</th>
+                  <th>Reply rate</th><th>Positive rate</th><th>Booking rate</th><th>Failure rate</th>
                 </tr>
               </thead>
               <tbody>
@@ -599,12 +642,15 @@ function CampaignsTab({
                     <td>{c.senders.length ? c.senders.map((s) => senderLabel(s)).join(", ") : "—"}</td>
                     <td>{num(c.prospects)}</td>
                     <td>{num(c.stages.needs_review)}</td><td>{num(c.stages.pending)}</td>
-                    <td>{num(c.sent)}</td><td>{num(c.stages.failed)}</td><td>{num(c.no_replies)}</td>
-                    <td>{num(c.replies)}</td><td>{num(c.stages.not_interested)}</td>
-                    <td>{num(c.positive_replies)}</td><td>{num(c.follow_ups_sent)}</td><td>{num(c.bookings)}</td>
+                    <td>{num(c.sent)}</td><td>{num(c.no_replies)}</td>
+                    <td>{num(c.replies)}</td><td>{num(c.positive_replies)}</td><td>{num(c.bookings)}</td>
+                    <td>{num(c.not_interested ?? c.stages.not_interested)}</td>
+                    <td>{num(c.send_errors ?? c.failed)}</td>
+                    <td>{num(c.follow_ups_sent)}</td>
                     <td><RateCell rate={c.reply_rate} /></td>
                     <td><RateCell rate={c.positive_reply_rate} /></td>
                     <td><RateCell rate={c.booking_rate} /></td>
+                    <td><RateCell rate={c.failure_rate} /></td>
                   </tr>
                 ))}
               </tbody>
@@ -675,12 +721,14 @@ function ProspectsPanel({
                     <td>{senderLabel(p.sender)}</td>
                     <td>{formatDate(p.sent_at)}</td>
                     <td>{p.follow_ups}</td>
-                    <td>{p.stage.replace("_", " ")}</td>
+                    <td>{STAGE_LABEL[p.stage as keyof typeof STAGE_LABEL] ?? p.stage.replace("_", " ")}</td>
                     <td>
-                      {p.booked ? "Booked" : p.positive ? "Positive reply" : p.replied ? "Replied"
-                        : p.rejected ? "Not interested"
-                        : p.failed ? `Send failed${p.error ? ` — ${p.error}` : ""}`
-                        : p.bounced ? "Bounce detected" : p.sent_at ? "No reply" : "Not sent yet"}
+                      {p.booked ? OUTCOME_LABEL.booked
+                        : p.rejected ? OUTCOME_LABEL.not_interested
+                        : p.positive ? "Positive reply"
+                        : p.replied ? OUTCOME_LABEL.replied
+                        : p.failed ? `${STAGE_LABEL.failed}${p.error ? ` — ${p.error}` : ""}`
+                        : p.bounced ? "Bounce detected" : p.sent_at ? OUTCOME_LABEL.no_reply : "Not sent yet"}
                     </td>
                   </tr>
                 ))}
@@ -801,7 +849,9 @@ function ConversationDrawer({
         {data && (
           <>
             <div className="drawer-meta">
-              <span className="meta-chip">Stage: {data.stage.replace("_", " ")}</span>
+              <span className="meta-chip">
+                Stage: {STAGE_LABEL[data.stage as keyof typeof STAGE_LABEL] ?? data.stage.replace("_", " ")}
+              </span>
               <span className="meta-chip">
                 Follow-ups: {data.followup.followups_sent} of {data.followup.followups_total}
               </span>

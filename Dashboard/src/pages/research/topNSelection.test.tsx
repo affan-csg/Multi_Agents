@@ -118,7 +118,7 @@ describe("how the selected mode reads", () => {
   it("offers exactly the four modes, once each, with the existing three first and unchanged", () => {
     expect(TOP_N_MODES.map((m) => m.mode)).toEqual(["custom", "tier_a", "tier_ab", "tier_abc"]);
     expect(TOP_N_MODES.map((m) => m.label)).toEqual(
-      ["Custom number", "All Tier A", "All Tier A + B", "All Tier A + B + C"]);
+      ["Custom number", "All Tier A", "All Tier A\u00a0+\u00a0B", "All Tier A\u00a0+\u00a0B\u00a0+\u00a0C"]);
   });
 });
 
@@ -134,8 +134,8 @@ describe("the run form", () => {
     expect(html.match(/aria-checked="true"/g)).toHaveLength(1);
     expect(html).toContain("Custom number");
     expect(html).toContain("All Tier A");
-    expect(html).toContain("All Tier A + B");
-    expect(html).toContain("All Tier A + B + C");
+    expect(html).toContain("All Tier A\u00a0+\u00a0B");
+    expect(html).toContain("All Tier A\u00a0+\u00a0B\u00a0+\u00a0C");
   });
 
   it("starts on the custom number with the count it always had, and says so", () => {
@@ -163,8 +163,8 @@ describe("the Top N selector", () => {
   it.each([
     ["custom", "Custom number"],
     ["tier_a", "All Tier A"],
-    ["tier_ab", "All Tier A + B"],
-    ["tier_abc", "All Tier A + B + C"],
+    ["tier_ab", "All Tier A\u00a0+\u00a0B"],
+    ["tier_abc", "All Tier A\u00a0+\u00a0B\u00a0+\u00a0C"],
   ] as [TopNMode, string][])("%s selects only its own card and says so", (mode, label) => {
     const html = render(mode);
     expect(html.match(/aria-checked="true"/g)).toHaveLength(1);

@@ -6,8 +6,9 @@ export type TopNMode = "custom" | "tier_a" | "tier_ab" | "tier_abc";
 export const TOP_N_MODES: { mode: TopNMode; label: string; sub: string }[] = [
   { mode: "custom", label: "Custom number", sub: "The N highest-scoring Tier A/B companies" },
   { mode: "tier_a", label: "All Tier A", sub: "Every Tier A company, however many" },
-  { mode: "tier_ab", label: "All Tier A + B", sub: "Every Tier A and Tier B company" },
-  { mode: "tier_abc", label: "All Tier A + B + C", sub: "Every Tier A, Tier B and Tier C company" },
+  // Non-breaking spaces keep "A + B" / "A + B + C" on one line in narrow cards.
+  { mode: "tier_ab", label: "All Tier A\u00a0+\u00a0B", sub: "Every Tier A and Tier B company" },
+  { mode: "tier_abc", label: "All Tier A\u00a0+\u00a0B\u00a0+\u00a0C", sub: "Every Tier A, Tier B and Tier C company" },
 ];
 
 export type SelectionRequest = Pick<DiscoverRequest, "auto_qualify_top" | "auto_qualify_tiers">;

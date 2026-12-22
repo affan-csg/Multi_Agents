@@ -98,8 +98,80 @@ def test_overall_totals_and_rates(client):
     assert o["bounced"] == 1
     assert o["reply_rate"]["pct"] == 50.0
     assert o["booking_rate"] == {"n": 1, "d": 6, "pct": 16.7, "low_sample": True}
-    assert o["failure_rate"]["d"] == 7  # failed / (sent + failed)
+    assert o["send_errors"] == 1
+    assert o["send_error_rate"]["d"] == 7  # send errors / (sent + send errors)
+    # Failure rate is the board's "Failed" (not interested) column over emails sent,
+    # the same definition as the legacy /analytics page and Learning/Optimization.
+    assert o["not_interested"] == 1
+    assert o["failure_rate"] == {"n": 1, "d": 6, "pct": 16.7, "low_sample": True}
+    # Every sent email has exactly one outcome.
+    assert o["outcomes"] == {"booked": 1, "not_interested": 1, "replied": 1, "no_reply": 3}
+    assert sum(o["outcomes"].values()) == o["sent"]
+    assert o["no_replies"] == 3
     assert data["errors"] == {}
+
+
+def test_the_card_decides_so_the_overview_matches_the_funnel(client, conn):
+    """A reply a person moved back to Waiting (misclassified) is not a reply, and a
+    Calendly event on a card that is not in Booked is not a booking: every outcome
+    is the card's stage, so the overview, the campaign table and the funnel agree."""
+    conn.tables["outreach_items"][2]["stage"] = "waiting"          # i3, sent, no reply
+    conn.tables["conversation_messages"].append(_msg("m7", "i3", "interested"))  # ... misread, moved back
+    conn.tables["outreach_items"][1]["stage"] = "replied"          # i2: person took it out of Booked
+    data = client.get("/analytics/v2/summary", params=MARCH).json()
+    o = data["overall"]
+    assert o["bookings"] == 0 and o["booking_rate"]["n"] == 0
+    assert o["replies"] == 3                 # i1, i2, i4 -- not i3
+    assert o["positive_replies"] == 2        # i1 interested; i2 replied with a "booked" message
+    assert o["outcomes"] == {"booked": 0, "not_interested": 1, "replied": 2, "no_reply": 3}
+
+    # Outcomes and the current stages of the sent cards say the same thing.
+    stages = {}
+    for row in data["campaigns"]:
+        for s, n in row["stages"].items():
+            stages[s] = stages.get(s, 0) + n
+    sent_window_items = [i for i in conn.tables["outreach_items"] if i["sent_at"] and i["sent_at"] >= "2026-03"]
+    by_stage = {}
+    for i in sent_window_items:
+        by_stage[i["stage"]] = by_stage.get(i["stage"], 0) + 1
+    assert o["outcomes"]["booked"] == by_stage.get("booked", 0)
+    assert o["outcomes"]["not_interested"] == by_stage.get("not_interested", 0)
+    assert o["outcomes"]["replied"] == by_stage.get("replied", 0)
+    assert o["outcomes"]["no_reply"] == by_stage.get("sent", 0) + by_stage.get("waiting", 0)
+
+
+def test_cards_moved_to_failed_without_a_reply_message_agree_with_the_board(client, conn):
+    """The board shows 28 Sent + 2 Failed: the overview must say 2 failed, 28 no reply,
+    not 0 failed / 30 no reply because no reply message was read in."""
+    conn.tables["campaigns"] = [{"campaign_id": "c9", "name": "Camp 9", "created_at": "2026-03-01T00:00:00+00:00"}]
+    items = [_item(f"s{n}", "c9", A) for n in range(28)]
+    items += [
+        _item("f1", "c9", A, stage="not_interested", stage_updated_at="2026-03-06T10:00:00+00:00"),
+        _item("f2", "c9", A, stage="not_interested", stage_updated_at="2026-03-06T11:00:00+00:00"),
+    ]
+    conn.tables["outreach_items"] = items
+    conn.tables["conversation_messages"] = []
+    conn.tables["followup_attempts"] = []
+    conn.tables["calendly_events"] = []
+
+    data = client.get("/analytics/v2/summary").json()
+    o = data["overall"]
+    assert o["sent"] == 30
+    assert o["not_interested"] == 2 and o["no_replies"] == 28
+    assert o["replies"] == 2  # a card in a reply stage was answered
+    assert o["failure_rate"]["n"] == 2 and o["failure_rate"]["pct"] == 6.7
+    assert o["send_errors"] == 0 and o["send_error_rate"]["pct"] == 0.0
+    assert o["outcomes"] == {"booked": 0, "not_interested": 2, "replied": 0, "no_reply": 28}
+    # Dated by the stage change.
+    trend = {d["date"]: d for d in data["trend"]}
+    assert trend["2026-03-06"]["replies"] == 2
+    row = data["campaigns"][0]
+    assert row["stages"]["not_interested"] == 2 and row["not_interested"] == 2 and row["no_replies"] == 28
+
+    # The legacy pipeline endpoint reports the same failure rate.
+    legacy = client.get("/analytics").json()
+    assert legacy["failure_rate"] == o["failure_rate"]["pct"]
+    assert legacy["reply_rate"] == o["reply_rate"]["pct"]
 
 
 def test_per_account_attribution_and_future_accounts(client):

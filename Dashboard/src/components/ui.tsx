@@ -66,6 +66,7 @@ const PATHS = {
   shieldCheck: <><path d="M12 3.5 5 6v6c0 4.6 3 7.6 7 8.5 4-.9 7-3.9 7-8.5V6z" /><path d="m9 12 2 2 4-4.5" /></>,
   ban: <><circle cx="12" cy="12" r="8.5" /><path d="m6 6 12 12" /></>,
   activity: <><path d="M3 12h4l2.5-7L14 19l2.5-7H21" /></>,
+  lock: <><rect x="4.5" y="10.5" width="15" height="10" rx="2" /><path d="M8 10.5V7a4 4 0 0 1 8 0v3.5" /></>,
 } as const;
 
 const AVATAR_COLORS = [
