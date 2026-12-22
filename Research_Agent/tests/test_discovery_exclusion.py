@@ -321,3 +321,59 @@ def test_the_top_up_loop_drives_the_real_provider_through_two_rounds(monkeypatch
     assert all("other cities and towns" in s["contents"] for s in round1)
     assert len({json.dumps(s["config"], sort_keys=True) for s in sent}) == 1
     assert sent[0]["config"]["tools"] == [{"google_search": {}}]
+
+
+def test_progress_fires_before_the_grounded_search_so_the_ui_is_not_stuck_at_zero(monkeypatch):
+    """Regression: the dashboard sat at 0% during a long Gemini discovery round
+    because the only progress update was emitted AFTER provider.discover()
+    returned. Now a `discover`-stage progress event is emitted BEFORE each
+    grounded-search call, so the job row (and the UI) shows the stage is active.
+
+    The event's `done` is the REAL count of eligible companies found so far
+    (0 on the first round), never a fabricated figure, and the post-round
+    report still fires after the call returns."""
+    _stub_gemini(monkeypatch, [{"name": "Acme", "domain": "acme.com"}])
+
+    cfg = load_config()
+    conn = FakeConn()
+    provider = web_search.WebSearchProvider(fetcher=None, api_key="test-key", cfg=cfg)
+
+    # One shared, ordered log of what happened and when.
+    events: list[tuple] = []
+
+    real_discover = provider.discover
+
+    async def recording_discover(*args, **kwargs):
+        events.append(("discover_called",))
+        return await real_discover(*args, **kwargs)
+
+    monkeypatch.setattr(provider, "discover", recording_discover)
+
+    def on_progress(stage, done, total, detail):
+        events.append(("progress", stage, done, total, detail))
+
+    stats = discover.DiscoveryStats(region="GA", run_id="r1")
+    asyncio.run(discover._discover_candidates(
+        provider, conn, cfg, "GA", 3, "r1", stats, on_progress, None, None, None))
+
+    # The grounded-search call happened at least once...
+    assert ("discover_called",) in events
+    first_discover = events.index(("discover_called",))
+
+    # ...and a `discover`-stage progress event was emitted BEFORE it.
+    pre = [e for e in events[:first_discover] if e[0] == "progress" and e[1] == "discover"]
+    assert pre, "no discover-stage progress was emitted before provider.discover() ran"
+
+    # The progress emitted before the first search reports done=0 (nothing found
+    # yet) against the real target -- a real count, not a fabricated percentage.
+    before_first = pre[-1]
+    assert before_first[2] == 0          # done
+    assert before_first[3] == 3          # total == the run's company target (limit)
+
+    # The post-round report (_report) still fires AFTER the search returns, so
+    # the round's actual result is recorded too.
+    after = [e for e in events[first_discover + 1:] if e[0] == "progress" and e[1] == "discover"]
+    assert after, "the post-discovery _report() progress event is missing"
+    # No progress event ever fabricates a count: 0 <= done <= total throughout.
+    for e in [x for x in events if x[0] == "progress"]:
+        assert 0 <= e[2] <= e[3]

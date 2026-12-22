@@ -1149,6 +1149,15 @@ async def _discover_candidates(
         for name, domain in [(c.name or c.domain, c.domain) for c in eligible] + rejected + stored_hint:
             if all(domain != d for _, d in hint):
                 hint.append((name, domain))
+        # Emit progress BEFORE the (long) grounded-search call so the job row,
+        # and therefore the dashboard, shows the discovery stage is active
+        # instead of sitting at done=0 for the whole round. `done` stays the
+        # real count of eligible companies found so far (0 on the first round),
+        # never a fabricated figure; only the stage detail advances. The
+        # post-round `_report()` below still records the round's results.
+        if on_progress:
+            on_progress("discover", len(eligible), limit,
+                        f"Searching (round {rounds + 1})...")
         try:
             found = await _call_with_compatible_kwargs(
                 provider.discover, region=region, limit=ask, round_index=rounds, exclude=hint[:cap])
