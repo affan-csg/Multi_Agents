@@ -230,6 +230,20 @@ def list_campaigns(conn: SupabaseConn) -> list[Campaign]:
     return [Campaign(**r) for r in rows]
 
 
+def campaigns_for_run(conn: SupabaseConn, research_run_id: str) -> list[Campaign]:
+    """Every campaign tagged with this research run, oldest first. Read only.
+
+    This is the set a run may already have handed off to -- the automatic
+    hand-off's deterministic campaign, a manual "New campaign" made for the run
+    (a name-based id), or both. Research uses it to find the campaign a run is
+    ALREADY using so recovery reconciles THAT campaign instead of minting a
+    second one under a different id (which would split the run's cards)."""
+    if not research_run_id:
+        return []
+    rows = conn.select("campaigns", research_run_id=f"eq.{research_run_id}", order="created_at.asc")
+    return [Campaign(**r) for r in rows]
+
+
 def find_campaign_by_run_and_name(
     conn: SupabaseConn, research_run_id: Optional[str], name: Optional[str],
 ) -> Optional[Campaign]:

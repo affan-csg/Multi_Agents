@@ -59,14 +59,30 @@ def _detail(response: Any) -> Optional[str]:
 
 
 DEFAULT_CAMPAIGN_TIMEOUT_SECONDS = 300.0
+# How long to poll an Outreach import job to completion. The old hard-coded 120s
+# was too short for a job that fetches every selected company's detail back from
+# Research one at a time and then drafts a card per company (an LLM call each):
+# a dozen companies could easily outrun it, so the poll raised a (retryable)
+# timeout while the job kept running, and the hand-off reported failure for work
+# that in fact finished moments later. Default now matches the campaign ceiling
+# (the Cloud Run request limit), and is overridable for ops.
+DEFAULT_IMPORT_TIMEOUT_SECONDS = 300.0
+
+
+def _timeout_env(name: str, default: float) -> float:
+    try:
+        value = float(os.environ.get(name, ""))
+    except ValueError:
+        return default
+    return value if value > 0 else default
 
 
 def _campaign_timeout() -> float:
-    try:
-        value = float(os.environ.get("OUTREACH_CAMPAIGN_TIMEOUT_SECONDS", ""))
-    except ValueError:
-        return DEFAULT_CAMPAIGN_TIMEOUT_SECONDS
-    return value if value > 0 else DEFAULT_CAMPAIGN_TIMEOUT_SECONDS
+    return _timeout_env("OUTREACH_CAMPAIGN_TIMEOUT_SECONDS", DEFAULT_CAMPAIGN_TIMEOUT_SECONDS)
+
+
+def _import_timeout() -> float:
+    return _timeout_env("OUTREACH_IMPORT_TIMEOUT_SECONDS", DEFAULT_IMPORT_TIMEOUT_SECONDS)
 
 
 def _body(r: httpx.Response, method: str, base: str, path: str) -> dict[str, Any]:
@@ -145,16 +161,26 @@ class OutreachClient:
 
     def import_prospects(
         self, run_id: str, *, tiers: list[str], idempotency_key: Optional[str] = None,
-        poll_interval: float = 1.0, timeout: float = 120.0, domains: Optional[list[str]] = None,
+        poll_interval: float = 1.0, timeout: Optional[float] = None, domains: Optional[list[str]] = None,
+        campaign_id: Optional[str] = None,
     ) -> dict[str, Any]:
         """Start an import job on Outreach and block until it finishes.
-        Returns the job's result dict (e.g. {"imported": N, "domains": [...]}).
+        Returns the job's result dict (e.g. {"imported": N, "domains": [...],
+        "fetch_failed": [...]}; with a `campaign_id`, also a `campaign` block and
+        a `reconciliation` block -- see `_run_import_job`).
         `domains`, when given, is the run's Top-N selection: Outreach imports
-        exactly those companies and no others."""
+        exactly those companies and no others. `campaign_id`, when given, also
+        puts every imported eligible company into that campaign as a Manual
+        Review card (idempotent -- a company that already has one is left alone),
+        so a single call both caches the prospects and reconciles the campaign.
+        `timeout` defaults to OUTREACH_IMPORT_TIMEOUT_SECONDS (300s)."""
+        timeout = timeout if timeout is not None else _import_timeout()
         headers = {"Idempotency-Key": idempotency_key} if idempotency_key else None
         body: dict[str, Any] = {"run_id": run_id, "tiers": tiers}
         if domains is not None:
             body["domains"] = domains
+        if campaign_id is not None:
+            body["campaign_id"] = campaign_id
         started = self._post("/import", body, headers=headers)
         job_id = started.get("job_id")
         if not job_id:
@@ -206,6 +232,27 @@ class OutreachClient:
         if tiers:
             body["tiers"] = tiers
         return self._post(f"/campaigns/{quote(campaign_id, safe='')}/prospects", body, timeout=self.campaign_timeout)
+
+    def run_campaign_id(self, run_id: str) -> Optional[str]:
+        """The campaign this run is ALREADY handing off to, or ``None``.
+
+        Lets the hand-off reconcile the campaign a run is actually using -- a
+        manual "New campaign" made for the run uses a name-based id, different
+        from the deterministic hand-off id, and recovery must target the one in
+        use rather than mint a second one and split the run's cards. Degrades to
+        ``None`` (fall back to the deterministic id) when Outreach has no such
+        route yet (404) or returns no campaign: never raises for that, because a
+        lookup failure must not stop a hand-off that can still proceed on the
+        deterministic id. A genuine transport/5xx error is still raised so the
+        caller's retry/record logic sees it."""
+        try:
+            body = self._get(f"/runs/{quote(run_id, safe='')}/campaign")
+        except OutreachClientError as exc:
+            if exc.status == 404:
+                return None  # older Outreach without this route: use the deterministic id
+            raise
+        campaign_id = body.get("campaign_id")
+        return campaign_id if isinstance(campaign_id, str) and campaign_id else None
 
     def prospect_delete_plan(self, domain: str) -> dict[str, Any]:
         """What Outreach would remove for this company (items, drafts, conversation, audit rows), counted."""

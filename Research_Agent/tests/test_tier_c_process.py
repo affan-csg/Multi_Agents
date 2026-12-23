@@ -354,6 +354,18 @@ def test_outreach_is_asked_to_refresh_exactly_these_companies_for_a_b_and_c_only
     assert result["awaiting_contact"] == ["c-ok1.com"] and client.closed
 
 
+def test_tier_c_refresh_targets_the_runs_existing_campaign_not_the_deterministic_id(world, outreach, monkeypatch):
+    """When the run already has a campaign (a manual "New campaign" under a name-based id), the Tier C refresh adds its
+    cards THERE, not into an empty deterministic twin -- the same consistency the automatic hand-off and
+    complete-handoff keep."""
+    monkeypatch.setattr(FakeClient, "run_campaign_id", lambda self, run_id: "manual-live-campaign", raising=False)
+    tier_c_process.sync_outreach(None, outreach.cfg, RUN, ADDED)
+
+    [client] = outreach.clients
+    assert client.adds[0]["campaign_id"] == "manual-live-campaign"
+    assert client.adds[0]["campaign_id"] != discover_mod._handoff_campaign_id(RUN)
+
+
 def test_a_refresh_is_never_blocked_by_an_earlier_identical_request(world, outreach):
     """Outreach answers a repeated idempotency key with the earlier job, a failed one included: so none is sent, and a
     retry after a failure runs again."""

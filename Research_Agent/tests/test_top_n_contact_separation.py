@@ -116,18 +116,21 @@ def _handoff(monkeypatch, world, stats):
         def __init__(self, base):
             pass
 
-        def import_prospects(self, run_id, *, tiers, idempotency_key=None, domains=None):
-            # as Outreach does: a selected company is imported with or without an address
-            world.outreach_calls.append(("import", run_id, list(domains or [])))
-            return {"imported": len(domains or []), "excluded_no_contact": []}
-
         def create_campaign(self, *, name=None, research_run_id, tiers, campaign_id=None,
                             limit=None, domains=None):
+            # The campaign is created first now (empty), so the import can card into it.
             world.outreach_calls.append(("campaign", research_run_id, list(domains or [])))
-            return {"campaign": {"campaign_id": "camp-1"},
-                    "item_count": len(domains or []),
-                    "excluded_no_contact": [],
-                    "awaiting_contact": [{"domain": d} for d in (domains or []) if d not in world.contacts]}
+            return {"campaign": {"campaign_id": "camp-1"}, "excluded_no_contact": []}
+
+        def import_prospects(self, run_id, *, tiers, idempotency_key=None, domains=None, campaign_id=None):
+            # as Outreach does: a selected company is imported+carded with or without an address, and the
+            # reconciliation reports which carded companies still have no contact (mirrors _reconcile_campaign).
+            wanted = list(domains or [])
+            world.outreach_calls.append(("import", run_id, wanted))
+            return {"imported": len(wanted), "excluded_no_contact": [], "fetch_failed": [],
+                    "reconciliation": {"campaign_id": campaign_id, "selected": wanted, "carded": wanted,
+                                       "missing": [], "fetch_failed": [], "complete": True,
+                                       "awaiting_contact": [d for d in wanted if d not in world.contacts]}}
 
         def close(self):
             pass
@@ -173,9 +176,12 @@ def test_a_selected_company_without_a_contact_is_still_handed_to_outreach_and_ge
 
     _handoff(monkeypatch, world, stats)
 
-    assert world.outreach_calls == [("import", RUN, [TIER_B]), ("campaign", RUN, [TIER_B])]   # nothing is skipped
+    # The campaign is created first, then the company is imported straight into it -- nothing is skipped.
+    assert world.outreach_calls == [("campaign", RUN, [TIER_B]), ("import", RUN, [TIER_B])]
     assert stats.outreach["excluded_no_contact"] == []
-    assert stats.outreach["campaign_id"] == "camp-1" and stats.outreach["item_count"] == 1
+    # The hand-off campaign id is deterministic from the run (so a retry reaches the same campaign).
+    assert stats.outreach["campaign_id"] == discover._handoff_campaign_id(RUN) and stats.outreach["item_count"] == 1
+    assert stats.outreach["status"] == "complete" and stats.outreach["carded"] == [TIER_B]
     assert stats.outreach["awaiting_contact"] == [{"domain": TIER_B}]          # reported: it waits for a contact
 
 
@@ -190,7 +196,7 @@ def test_n1_with_contacts_found_advances_and_carries_them(monkeypatch, world):
     assert world.contacts[TIER_B] == [PERSON]
     assert stats.contacts["outcomes"][TIER_B]["status"] == "found"
     assert stats.contacts["contacts_saved"] == 1
-    assert world.outreach_calls == [("import", RUN, [TIER_B]), ("campaign", RUN, [TIER_B])]
+    assert world.outreach_calls == [("campaign", RUN, [TIER_B]), ("import", RUN, [TIER_B])]
     assert stats.needs_contact == []
 
 
@@ -222,7 +228,7 @@ def test_a_failed_hunter_lookup_does_not_reverse_selection_or_qualification(monk
     # the company is reported as needing a contact, and goes on to Outreach all the same (it waits there)
     assert stats.needs_contact == [TIER_B]
     _handoff(monkeypatch, world, stats)
-    assert world.outreach_calls == [("import", RUN, [TIER_B]), ("campaign", RUN, [TIER_B])]
+    assert world.outreach_calls == [("campaign", RUN, [TIER_B]), ("import", RUN, [TIER_B])]
     assert stats.outreach["excluded_no_contact"] == [] and stats.outreach["awaiting_contact"] == [{"domain": TIER_B}]
 
 

@@ -174,19 +174,21 @@ def outreach(monkeypatch, research):
 
 
 class _DirectOutreach:
-    """OutreachClient stand-in that calls Outreach's real import/campaign code."""
+    """OutreachClient stand-in that calls Outreach's real import/campaign code.
+
+    Mirrors the real flow exactly: the hand-off creates the (possibly empty)
+    campaign first, then imports every selected company STRAIGHT INTO it (an import
+    with a campaign_id imports + cards + reconciles in one job, like
+    ``outreach.api._run_import_job``). ``create_campaign`` ensures the campaign row;
+    ``import_prospects`` imports, cards via ``add_prospects_to_campaign`` and returns
+    the ``reconciliation`` block the hand-off uses to tell complete from incomplete.
+    """
 
     ctx: SimpleNamespace = None
     calls: list = []
 
     def __init__(self, base):
         pass
-
-    def import_prospects(self, run_id, *, tiers, idempotency_key=None, domains=None):
-        type(self).calls.append(("import", domains))
-        imported, excluded = ingest.import_prospects(self.ctx.conn, self.ctx.cfg, run_id, tiers=tiers, domains=domains)
-        return {"imported": len(imported), "domains": [p.research_domain for p in imported],
-                "excluded_no_contact": excluded}
 
     def create_campaign(self, *, name=None, research_run_id, tiers, campaign_id=None, limit=None, domains=None):
         type(self).calls.append(("campaign", domains))
@@ -197,6 +199,22 @@ class _DirectOutreach:
         return {"campaign": campaign.model_dump(mode="json"), "item_count": len(items),
                 "excluded_no_contact": excluded,
                 "awaiting_contact": [{"domain": i.research_domain} for i in items if not i.to_email]}
+
+    def import_prospects(self, run_id, *, tiers, idempotency_key=None, domains=None, campaign_id=None):
+        from outreach import api as outreach_api
+        type(self).calls.append(("import", domains))
+        imported, excluded, _blocked, fetch_failed = ingest.import_prospects_detailed(
+            self.ctx.conn, self.ctx.cfg, run_id, tiers=tiers, domains=domains)
+        result = {"imported": len(imported), "domains": [p.research_domain for p in imported],
+                  "excluded_no_contact": excluded, "fetch_failed": fetch_failed}
+        if campaign_id:
+            ingest.add_prospects_to_campaign(
+                self.ctx.conn, self.ctx.cfg, campaign_id,
+                domains=[p.research_domain for p in imported], tiers=tiers)
+            result["reconciliation"] = outreach_api._reconcile_campaign(
+                self.ctx.conn, campaign_id, selected=domains,
+                fetch_failed=[f["domain"] for f in fetch_failed])
+        return result
 
     def close(self):
         pass
@@ -254,8 +272,8 @@ def test_the_hand_off_imports_and_prepares_exactly_the_top_five(monkeypatch, res
     stats = _select(research)
     _hand_off(monkeypatch, outreach, stats)
 
-    # one selection drove both calls
-    assert _DirectOutreach.calls == [("import", SELECTED), ("campaign", SELECTED)]
+    # one selection drove both calls -- the campaign is created first, then the import cards into it
+    assert _DirectOutreach.calls == [("campaign", SELECTED), ("import", SELECTED)]
     prospects = {p.research_domain: p for p in outreach_db.list_prospects(outreach.conn, run_id=RUN)}
     assert set(prospects) == set(SELECTED)                     # with or without a contact
     assert not set(BEYOND) & set(prospects)                    # not even b5, which passes every check
@@ -380,7 +398,7 @@ def test_a_resumed_run_hands_over_its_original_five_even_if_n_changed(monkeypatc
 
     assert stats.advanced_domains == SELECTED
     _hand_off(monkeypatch, outreach, stats)
-    assert _DirectOutreach.calls == [("import", SELECTED), ("campaign", SELECTED)]
+    assert _DirectOutreach.calls == [("campaign", SELECTED), ("import", SELECTED)]
     assert {p.research_domain for p in outreach_db.list_prospects(outreach.conn)} == set(SELECTED)
 
 

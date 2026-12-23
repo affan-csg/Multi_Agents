@@ -196,8 +196,9 @@ def sync_outreach(conn: Any, cfg: Any, run_id: str, domains: list[str]) -> dict[
        a card with no recipient of its own gets the company's default contact (stays in Manual Review); a card whose
        recipient is still one of the company's usable contacts keeps it, so a person's choice and each campaign's own
        recipient are never replaced; nothing is approved and nothing is sent.
-    2. ``POST /campaigns/{id}/prospects`` in the run's own campaign (the deterministic hand-off campaign): a company with
-       no card there gets a Manual Review card; one that has a card is left exactly as it is.
+    2. ``POST /campaigns/{id}/prospects`` in the run's own campaign (the one the run is already using -- a manual "New
+       campaign" included, resolved like the automatic hand-off; the deterministic hand-off campaign only when the run
+       has none): a company with no card there gets a Manual Review card; one that has a card is left exactly as it is.
     Safe to repeat and to retry after a failure (see the note at the import). Outreach is reached only through its HTTP routes, like the run hand-off. Skipped (not failed) without
     ``OUTREACH_API_BASE``; a failure is reported and changes nothing here."""
     from .discover import _handoff_campaign_id
@@ -216,7 +217,12 @@ def sync_outreach(conn: Any, cfg: Any, run_id: str, domains: list[str]) -> dict[
         # contact already does, and a second pass changes nothing), which is what makes a plain retry correct.
         imported = client.import_prospects(run_id, tiers=SYNC_TIERS, domains=list(domains))
         stage = "campaign"
-        added = client.add_prospects(_handoff_campaign_id(run_id), domains=list(domains), tiers=SYNC_TIERS)
+        # Target the campaign the run is ALREADY using (a manual "New campaign" uses a name-based id, different from the
+        # deterministic hand-off id), so Tier C cards are never added to an empty deterministic twin while the run's real
+        # cards live elsewhere. Fall back to the deterministic id only when the run has no campaign yet.
+        resolve = getattr(client, "run_campaign_id", None)
+        campaign_id = (resolve(run_id) if callable(resolve) else None) or _handoff_campaign_id(run_id)
+        added = client.add_prospects(campaign_id, domains=list(domains), tiers=SYNC_TIERS)
         return {"imported": imported.get("imported", 0), "campaign_id": added.get("campaign_id"),
                 "added": [r.get("domain") for r in added.get("added") or []],
                 "awaiting_contact": added.get("awaiting_contact") or [],

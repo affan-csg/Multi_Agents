@@ -71,6 +71,8 @@ cd Dashboard && npm test
 
 The in-memory fake PostgREST used by the suites lives in `Outreach_Agent/tests/conftest.py` and, for Research, `Research_Agent/tests/test_db_roundtrip.py` (Research has no `conftest.py`).
 
+When one test module reuses fixtures or helpers from another, import it by its **bare module name** (`from test_site_profile import ...`), not as `tests.test_site_profile`. Neither agent ships a `tests` package (no `tests/__init__.py`), so the `tests.` form fails to import and breaks whole-suite *collection* (not just that file) under `python -m pytest`, which is how CI runs it — a single mis-written import takes the suite down. Every sibling-test import in the repo uses the bare form; match it.
+
 ## Code style & conventions
 
 - **Python**: Follow PEP 8. Type hints are expected. Use `pytest` for tests.

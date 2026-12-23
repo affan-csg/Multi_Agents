@@ -306,6 +306,43 @@ class RenameRequest(BaseModel):
 # background job runners
 # ----------------------------------------------------------------------------
 
+def _reconcile_campaign(
+    conn: "db.SupabaseConn", campaign_id: str, *, selected: Optional[list[str]],
+    fetch_failed: Optional[list[str]] = None,
+) -> dict[str, Any]:
+    """Compare a run's selection against the cards actually in ``campaign_id`` now.
+
+    Read-only: it writes nothing, it only reports. ``carded`` is every company
+    with an item in THIS campaign (any stage -- a card is a card). ``missing`` is
+    every selected company that has no card here and is not explained by a fetch
+    failure; ``complete`` is true only when nothing is missing. A hand-off (or a
+    person reading the import result) uses this to know whether the campaign
+    really holds every eligible company, instead of trusting an import that
+    reported ``done`` after silently skipping some. With no ``selected`` list
+    (a cache-only import, or one with no recorded selection to compare against)
+    there is nothing to reconcile and ``complete`` is true.
+    """
+    items = db.list_items(conn, campaign_id=campaign_id)
+    carded = {i.research_domain for i in items}
+    sel = [d for d in (selected or []) if d]
+    failed = set(fetch_failed or [])
+    missing = [d for d in sel if d not in carded and d not in failed]
+    in_scope = set(sel) if sel else carded
+    return {
+        "campaign_id": campaign_id,
+        "selected": sel,
+        "carded": sorted(carded & set(sel)) if sel else sorted(carded),
+        "missing": missing,
+        "fetch_failed": sorted(failed),
+        # Carded companies that have no recipient yet: they wait in Manual Review as
+        # "Contact needed" (authoritative and cumulative -- read from the items now,
+        # so it is right whether a card was made this pass or an earlier one).
+        "awaiting_contact": sorted({i.research_domain for i in items
+                                    if not i.to_email and i.research_domain in in_scope}),
+        "complete": not missing and not failed,
+    }
+
+
 def _run_import_job(job: Job, req: ImportRequest) -> None:
     conn = db.connect()
     try:
@@ -351,6 +388,16 @@ def _run_import_job(job: Job, req: ImportRequest) -> None:
             except Exception as exc:
                 logger.exception("could not add the imported prospects to campaign %s", req.campaign_id)
                 job.result["campaign_error"] = f"{type(exc).__name__}: {exc}"
+            # End-to-end reconciliation, computed from what is actually in the
+            # database now (not from this call's return value), so a caller can
+            # tell whether every selected company really reached THIS campaign
+            # as a card. ``missing`` is what the selection still lacks: a company
+            # that is neither carded here nor explained by a fetch failure
+            # (surfaced above for a safe, idempotent retry). A hand-off treats a
+            # non-empty ``missing`` as "not done yet" instead of reporting success.
+            job.result["reconciliation"] = _reconcile_campaign(
+                conn, req.campaign_id, selected=req.domains,
+                fetch_failed=[f["domain"] for f in fetch_failed])
         job.status = "done"
         job.publish()
     except ResearchClientError as exc:
@@ -590,6 +637,46 @@ def add_prospects(campaign_id: str, req: AddProspectsRequest) -> dict[str, Any]:
                 confirm_engaged=req.confirm_engaged)
         except ingest.AddProspectsError as exc:
             raise HTTPException(exc.status, str(exc))
+    finally:
+        conn.close()
+
+
+@app.get("/runs/{run_id}/campaign")
+def run_campaign(run_id: str) -> dict[str, Any]:
+    """The campaign this research run is ALREADY handing off to, if any.
+
+    A run may have one or more campaigns tagged with its ``research_run_id`` --
+    the automatic hand-off's deterministic campaign, a manual "New campaign"
+    made for the run (a different, name-based id), or both. This tells Research
+    which one a run is actually using, so recovery (the automatic hand-off and
+    ``csg complete-handoff``) reconciles THAT campaign instead of minting a
+    second one under a different id and splitting the run's cards across two.
+
+    When several exist, the chosen one is the campaign that already holds the
+    most of the run's cards (an in-use campaign wins over an empty twin), oldest
+    first on a tie -- a deterministic, idempotent answer. ``campaign_id`` is
+    null when the run has no campaign yet (the ordinary first hand-off), and the
+    caller then falls back to its deterministic id. Reads only."""
+    conn = db.connect()
+    try:
+        campaigns = db.campaigns_for_run(conn, run_id)
+        if not campaigns:
+            return {"run_id": run_id, "campaign_id": None, "campaign_name": None,
+                    "item_count": 0, "candidates": []}
+        # Count each candidate's cards now, so a campaign that is actually in use
+        # is preferred over an empty same-run twin. campaigns_for_run is already
+        # oldest-first, so Python's stable sort keeps the oldest on a tie.
+        counts = [(c, len(db.list_items(conn, campaign_id=c.campaign_id))) for c in campaigns]
+        counts.sort(key=lambda cn: cn[1], reverse=True)
+        chosen, chosen_count = counts[0]
+        return {
+            "run_id": run_id,
+            "campaign_id": chosen.campaign_id,
+            "campaign_name": chosen.name or chosen.campaign_id,
+            "item_count": chosen_count,
+            "candidates": [{"campaign_id": c.campaign_id, "campaign_name": c.name or c.campaign_id,
+                            "item_count": n} for c, n in counts],
+        }
     finally:
         conn.close()
 
@@ -1101,6 +1188,34 @@ def campaign_items(campaign_id: str) -> list[dict[str, Any]]:
                 for i in items]
     finally:
         conn.close()
+
+
+@app.get("/campaigns/export/excel")
+def export_all_campaigns_excel() -> Response:
+    """Download every campaign as one Excel workbook, a worksheet per campaign.
+
+    Each sheet is the same layout, formatting and data as the single-campaign export
+    (`GET /campaigns/{id}/export/excel`), so this is that export for all campaigns at
+    once; it stays in step as campaigns are added or removed because it reads whatever
+    `list_campaigns` returns now. Read-only: reads only the campaigns' own records,
+    writes nothing, sends nothing. With no campaigns the workbook has a single empty
+    sheet with only the headings."""
+    conn = db.connect()
+    try:
+        campaigns = db.list_campaigns(conn)
+        try:
+            content = export_excel.all_campaigns_to_bytes(conn, campaigns)
+        except Exception as exc:
+            logger.exception("all-campaigns export failed")
+            raise HTTPException(500, f"the export could not be built ({type(exc).__name__}); nothing was changed") from exc
+    finally:
+        conn.close()
+    return Response(
+        content=content,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{export_excel.all_campaigns_filename()}"',
+                 "Access-Control-Expose-Headers": "Content-Disposition"},
+    )
 
 
 @app.get("/campaigns/{campaign_id}/export/excel")

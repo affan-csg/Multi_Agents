@@ -272,21 +272,65 @@ has no usable email gives its place back, so a person can choose another; no pla
 
 Unset `OUTREACH_API_BASE` (the default) and nothing changes about how a
 research run behaves — the hand-off is skipped, not attempted-and-failed.
-A hand-off failure (Outreach unreachable, a timeout, a 5xx, ...) is
-recorded on the run's result but never fails the research run itself, which
-already succeeded before this step runs: the job finishes `done` and
-`stats.outreach` says how far the hand-off got --
-`{"status": "incomplete", "stage": "import" | "campaign", "error": ..., "retryable": ...}`,
-plus `imported` once the import succeeded. A failure at the `campaign` stage
-is `campaign_status: "unconfirmed"` when retryable (a timeout does not mean
-nothing happened: `POST /campaigns` drafts synchronously and Outreach keeps
-going after the caller stops waiting) and `"failed"` when not; the
-deterministic `campaign_id` is included so it can be looked up in Outreach.
-A retryable failure leaves the hand-off checkpoint open, so resuming the job
-asks again (the import and the campaign id are idempotent). Because drafting
-takes about ten seconds per prospect, `POST /campaigns` waits up to
-`OUTREACH_CAMPAIGN_TIMEOUT_SECONDS` (default 300) instead of the 30 seconds
-every other call gets.
+
+**Every selected company reaches the campaign, or the hand-off says it didn't.**
+The hand-off first resolves the run's **one** campaign: if the run already has a
+campaign it asks Outreach which one (`OutreachClient.run_campaign_id` →
+`GET /runs/{id}/campaign`, the campaign tagged with the run that holds the most of
+its cards) and reconciles **that** one — so a manual "New campaign" made for the
+run (which uses a different, name-based id) is never left behind and a second
+campaign is never minted under the deterministic id, which would split the run's
+cards across two. Only a run with no campaign yet (the ordinary first hand-off)
+falls back to the deterministic `_handoff_campaign_id`. It then imports every
+selected company (selection + any refill + any Tier C additions) **straight into
+that campaign** in a single idempotent Outreach job that imports and cards in one
+pass. Because a slow or briefly-unreachable Research can leave some companies'
+detail fetches failing, the import runs in a **bounded retry loop** that re-asks
+only for whatever is still missing (`RESEARCH_HANDOFF_IMPORT_ATTEMPTS`, default 3),
+and then **reconciles**: it compares what the run selected against the cards that
+are actually in the campaign now. The hand-off is reported `complete` only when
+every selected company is carded; otherwise it is `incomplete` — never a silent
+success. `stats.outreach` carries `status` (`complete`/`incomplete`), `selected`,
+`carded`, `missing` (selected but not carded and not a fetch failure),
+`fetch_failed` (couldn't be read from Research this pass, with `retryable`),
+`imported`, `item_count` and the deterministic `campaign_id`. An `incomplete`
+hand-off leaves its checkpoint open, so a resumed job (and the next discovery pass)
+finishes it; both the import and the carding are idempotent, so re-running only
+brings in what is missing and never duplicates a card, a prospect or a campaign.
+
+A hand-off *failure* (Outreach unreachable, a timeout, a 5xx, ...) is recorded on
+the run's result but never fails the research run itself, which already succeeded
+before this step runs: the job finishes `done` and `stats.outreach` says how far
+the hand-off got —
+`{"status": "incomplete", "stage": "campaign" | "import", "error": ..., "retryable": ...}`.
+A failure at the `campaign` stage (creating the campaign) is
+`campaign_status: "unconfirmed"` when retryable (a timeout does not mean nothing
+happened: `POST /campaigns` drafts synchronously and Outreach keeps going after the
+caller stops waiting) and `"failed"` when not; the deterministic `campaign_id` is
+included so it can be looked up in Outreach. A retryable failure leaves the hand-off
+checkpoint open, so resuming the job asks again (the import and the campaign id are
+idempotent). Because drafting takes about ten seconds per prospect, the import job
+is polled up to `OUTREACH_IMPORT_TIMEOUT_SECONDS` (default 300) and `POST /campaigns`
+waits up to `OUTREACH_CAMPAIGN_TIMEOUT_SECONDS` (default 300), instead of the 30
+seconds every other call gets.
+
+**Completing a partial hand-off by hand.** For a run whose hand-off reached Outreach
+only partly (reported `incomplete`, or a historical run from before this fix), run:
+
+```bash
+csg complete-handoff RUN_ID
+```
+
+It reads the run's recorded selection, imports and cards whatever is still missing
+in the run's campaign — the one the run is already using (a manual "New campaign"
+included), resolved the same way as the automatic hand-off, so recovery never
+targets an empty deterministic twin and duplicates cards into the wrong campaign —
+using the same idempotent import+card+reconcile loop, and reports
+`complete`/`incomplete` with the carded and
+missing companies, exiting non-zero while anything is still missing. It never
+re-researches, re-scores, re-qualifies or searches contacts, never approves and
+never sends; a company already carded is left exactly as it is. Safe to run as many
+times as needed. Needs `OUTREACH_API_BASE` set and the run's selection on record.
 
 The hand-off fires any time qualify + contacts actually ran for Tier A/B
 companies — the Dashboard's automatic path, **and** the CLI's
@@ -430,8 +474,14 @@ integration is fully covered:
   [src/csg/ats/smartrecruiters.py](src/csg/ats/smartrecruiters.py)).
 - [test_discover_handoff.py](tests/test_discover_handoff.py) — the automatic
   Tier A/B selection/cap logic and the Outreach hand-off's call sequence
-  (import → poll → campaign), including that a hand-off failure never fails
-  the research run.
+  (create campaign → import-and-card into it → reconcile, with bounded retries),
+  including that a hand-off is reported `incomplete` (never a silent success)
+  while any selected company is still missing from the campaign, that a retry
+  brings in only what is missing, and that a hand-off failure never fails the
+  research run.
+- [test_complete_handoff_cli.py](tests/test_complete_handoff_cli.py) — the
+  `csg complete-handoff RUN_ID` recovery command: reading the run's full advanced
+  set, choosing the tier mode, and exiting non-zero while anything is still missing.
 - [test_outreach_client.py](tests/test_outreach_client.py) — `OutreachClient`
   against a mocked HTTP transport: job polling, timeouts, and error surfacing.
 - [test_db_qualification_attempts.py](tests/test_db_qualification_attempts.py) —

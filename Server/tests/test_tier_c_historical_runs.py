@@ -348,11 +348,6 @@ def test_a_future_run_that_selects_every_tier_a_b_and_c_company_reaches_a_campai
         def __init__(self, base):
             pass
 
-        def import_prospects(self, run_id, *, tiers, idempotency_key=None, domains=None):
-            recorded["tiers"] = list(tiers)
-            imported, excluded = ingest.import_prospects(outreach.conn, outreach.cfg, run_id, tiers=tiers, domains=domains)
-            return {"imported": len(imported), "excluded_no_contact": excluded}
-
         def create_campaign(self, *, name=None, research_run_id, tiers, campaign_id=None, limit=None, domains=None):
             campaign, excluded = ingest.create_campaign_from_prospects(
                 outreach.conn, outreach.cfg, name=name, research_run_id=research_run_id, tiers=tiers,
@@ -360,6 +355,21 @@ def test_a_future_run_that_selects_every_tier_a_b_and_c_company_reaches_a_campai
             items = outreach_db.list_items(outreach.conn, campaign_id=campaign.campaign_id)
             return {"campaign": campaign.model_dump(mode="json"), "item_count": len(items),
                     "excluded_no_contact": excluded, "awaiting_contact": []}
+
+        def import_prospects(self, run_id, *, tiers, idempotency_key=None, domains=None, campaign_id=None):
+            from outreach import api as outreach_api
+            recorded["tiers"] = list(tiers)
+            imported, excluded, _blocked, fetch_failed = ingest.import_prospects_detailed(
+                outreach.conn, outreach.cfg, run_id, tiers=tiers, domains=domains)
+            result = {"imported": len(imported), "excluded_no_contact": excluded, "fetch_failed": fetch_failed}
+            if campaign_id:
+                ingest.add_prospects_to_campaign(
+                    outreach.conn, outreach.cfg, campaign_id,
+                    domains=[p.research_domain for p in imported], tiers=tiers)
+                result["reconciliation"] = outreach_api._reconcile_campaign(
+                    outreach.conn, campaign_id, selected=domains,
+                    fetch_failed=[f["domain"] for f in fetch_failed])
+            return result
 
         def close(self):
             pass

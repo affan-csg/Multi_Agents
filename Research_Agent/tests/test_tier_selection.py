@@ -531,9 +531,10 @@ def _handed_over(tiers):
 
 
 def test_the_abc_hand_off_imports_and_creates_the_campaign_with_tier_c_included():
+    # The campaign is created first, then the selection (Tier C included) is imported into it.
     assert _handed_over("ABC") == [
-        ("import", "run-78", ("A", "B", "C"), ["a1.com", "c1.com"]),
         ("campaign", "run-78", ("A", "B", "C"), ["a1.com", "c1.com"]),
+        ("import", "run-78", ("A", "B", "C"), ["a1.com", "c1.com"]),
     ]
 
 

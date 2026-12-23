@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { exportErrorMessage, exportFileName } from "./campaignExport";
+import { allCampaignsFileName, exportErrorMessage, exportFileName } from "./campaignExport";
 
 const day = new Date("2026-12-17T10:00:00Z");
 
@@ -18,6 +18,22 @@ describe("exportFileName", () => {
   it("never takes a path or another file type from the header", () => {
     expect(exportFileName('attachment; filename="../../evil.exe"', "Spring", day)).toBe("campaign-Spring-2026-12-17.xlsx");
     expect(exportFileName('attachment; filename="a/b.xlsx"', "Spring", day)).toBe("campaign-Spring-2026-12-17.xlsx");
+  });
+});
+
+describe("allCampaignsFileName", () => {
+  it("uses the name the server suggests", () => {
+    expect(allCampaignsFileName('attachment; filename="all-campaigns-2026-12-17.xlsx"', day))
+      .toBe("all-campaigns-2026-12-17.xlsx");
+  });
+
+  it("falls back to a dated default when the server gave none", () => {
+    expect(allCampaignsFileName(null, day)).toBe("all-campaigns-2026-12-17.xlsx");
+  });
+
+  it("never takes a path or another file type from the header", () => {
+    expect(allCampaignsFileName('attachment; filename="../../evil.exe"', day)).toBe("all-campaigns-2026-12-17.xlsx");
+    expect(allCampaignsFileName('attachment; filename="a/b.xlsx"', day)).toBe("all-campaigns-2026-12-17.xlsx");
   });
 });
 

@@ -825,6 +825,19 @@ export const outreachApi = {
     return { blob: await res.blob(), disposition: res.headers.get("Content-Disposition") };
   },
 
+  /** Every campaign as one Excel workbook, a worksheet per campaign (read-only). Resolves with the file and the
+   *  name the server suggests; rejects with a message a person can read. */
+  exportAllCampaignsExcel: async (): Promise<{ blob: Blob; disposition: string | null }> => {
+    let res: Response;
+    try {
+      res = await fetch(`${BASE}/campaigns/export/excel`);
+    } catch (e) {
+      throw new Error(exportErrorMessage(null, "", e));
+    }
+    if (!res.ok) throw new Error(exportErrorMessage(res.status, await res.text().catch(() => "")));
+    return { blob: await res.blob(), disposition: res.headers.get("Content-Disposition") };
+  },
+
   renameCampaign: (campaignId: string, name: string) =>
     req<{ campaign_id: string; name: string }>(`/campaigns/${campaignId}/rename`, {
       method: "POST",

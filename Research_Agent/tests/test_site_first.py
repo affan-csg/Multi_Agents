@@ -7,7 +7,7 @@ import asyncio
 
 from csg.discovery import research, site_profile
 from csg.models import Company
-from tests.test_site_profile import FakeFetcher, HOME_HTML, TEAM_HTML, _page, _site_pages
+from test_site_profile import FakeFetcher, HOME_HTML, TEAM_HTML, _page, _site_pages
 
 
 def _run(coro):

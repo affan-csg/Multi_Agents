@@ -485,10 +485,11 @@ def test_a_retryable_outreach_failure_does_not_turn_finished_research_into_a_fai
         def __init__(self, base_url):
             pass
 
-        def import_prospects(self, run_id, *, tiers, idempotency_key=None):
-            return {"imported": 5, "domains": ["a.com"], "excluded_no_contact": []}
+        def create_campaign(self, *, name=None, research_run_id, tiers, campaign_id=None, limit=None, domains=None):
+            # The campaign is created first; the drafting import below is what times out.
+            return {"campaign": {"campaign_id": campaign_id}, "excluded_no_contact": []}
 
-        def create_campaign(self, *, name=None, research_run_id, tiers, campaign_id=None, limit=None):
+        def import_prospects(self, run_id, *, tiers, idempotency_key=None, domains=None, campaign_id=None):
             raise OutreachClientError("Outreach Agent API unreachable: The read operation timed out", retryable=True)
 
         def close(self):
@@ -506,6 +507,7 @@ def test_a_retryable_outreach_failure_does_not_turn_finished_research_into_a_fai
 
     async def finished_research_then_handoff(cfg, *_args, **kwargs):
         stats = discover.DiscoveryStats(region="GA", run_id="run-1")
+        stats.advanced_domains = ["a.com", "b.com"]
         await discover._handoff_to_outreach(
             cfg, "run-1", stats, kwargs.get("on_progress"),
             checkpoint_load=kwargs.get("checkpoint_load"), checkpoint_save=kwargs.get("checkpoint_save"),
@@ -525,6 +527,8 @@ def test_a_retryable_outreach_failure_does_not_turn_finished_research_into_a_fai
     assert not row.get("error")
     outreach = json.loads(row["result"]) if isinstance(row.get("result"), str) else row["result"]
     outreach = outreach["outreach"]
-    assert outreach["stage"] == "campaign" and outreach["campaign_status"] == "unconfirmed"
-    assert outreach["imported"] == 5 and outreach["status"] == "incomplete"
+    # The campaign was created; the drafting import timed out -- a retryable failure, so the job is still
+    # "done" (research succeeded) and the hand-off is reported incomplete, never a silent success.
+    assert outreach["stage"] == "import" and outreach["status"] == "incomplete"
+    assert outreach["retryable"] is True
     assert saved == [("outreach_handoff", "started")]      # a resumed job may try the hand-off again

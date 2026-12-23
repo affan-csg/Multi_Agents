@@ -294,12 +294,14 @@ class FakeOutreachClient:
     def __init__(self, _base):
         pass
 
-    def import_prospects(self, run_id, **kwargs):
-        return {"imported": 2, "excluded_no_contact": []}
+    def create_campaign(self, *, campaign_id=None, domains=None, **kwargs):
+        return {"campaign": {"campaign_id": campaign_id}, "item_count": 0, "excluded_no_contact": []}
 
-    def create_campaign(self, **kwargs):
-        return {"campaign": {"campaign_id": "campaign-e2e"}, "item_count": 2,
-                "excluded_no_contact": []}
+    def import_prospects(self, run_id, *, domains=None, campaign_id=None, **kwargs):
+        wanted = list(domains or [])
+        return {"imported": len(wanted) or 2, "excluded_no_contact": [], "fetch_failed": [],
+                "reconciliation": {"campaign_id": campaign_id, "selected": wanted, "carded": wanted,
+                                   "missing": [], "fetch_failed": [], "complete": True, "awaiting_contact": []}}
 
     def close(self):
         pass
@@ -436,7 +438,7 @@ def test_full_research_campaign_persists_and_serves_complete_company_records(mon
         cfg, "e2e-run", stats, None,
         checkpoint_load=checkpoint_load, checkpoint_save=checkpoint_save,
     ))
-    assert stats.outreach["campaign_id"] == "campaign-e2e"
+    assert stats.outreach["campaign_id"] == discover._handoff_campaign_id("e2e-run")
 
     complete = api.company_detail("e2e-run", "complete.example")
     assert complete["company"]["employee_count"]["value"] == 500

@@ -374,16 +374,21 @@ def create_campaign_from_prospects(
         # Every selected prospect is already carded. If the campaign exists
         # (a retry / double-submit / concurrent twin of the same create), that is
         # success: return it unchanged -- the earlier call already made the cards.
-        # Only when there is genuinely nothing to return -- no prospects imported
-        # and no campaign to reuse -- is this an error (a zero-item campaign is
-        # never useful and would just have to be deleted and redone).
         if campaign is not None:
             return campaign, excluded
-        raise ValueError(
-            f"no eligible cached prospects for research_run_id={research_run_id!r} tiers={tiers!r} -- "
-            "none have been imported yet, every one already has an item in a campaign, or none were advanced by "
-            "a run's recorded Top-N selection (a prospect cached before that selection existed must be re-imported)"
-        )
+        # With an explicit campaign_id this call's job is to ENSURE that campaign
+        # exists so companies can be carded into it afterward -- the Research
+        # hand-off creates the campaign first and then imports every selected
+        # company straight into it in a separate idempotent job. An empty campaign
+        # here is expected, not an error: fall through and create the row.
+        if campaign_id is None:
+            # No id and nothing to card: a brand-new campaign would be a useless
+            # zero-item row that would just have to be deleted and redone.
+            raise ValueError(
+                f"no eligible cached prospects for research_run_id={research_run_id!r} tiers={tiers!r} -- "
+                "none have been imported yet, every one already has an item in a campaign, or none were advanced by "
+                "a run's recorded Top-N selection (a prospect cached before that selection existed must be re-imported)"
+            )
 
     if campaign is None:
         campaign = Campaign(

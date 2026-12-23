@@ -203,7 +203,16 @@ def test_auto_qualify_no_tier_ab_skips_qualify_and_contacts_entirely(monkeypatch
 
 class _FakeOutreachClient:
     """Stands in for OutreachClient -- captures calls, returns scripted
-    results, never touches the network."""
+    results, never touches the network.
+
+    The hand-off now creates the campaign first, then imports every selected
+    company straight into it (``campaign_id`` on the import) and reconciles,
+    retrying what is still missing. This fake mirrors that Outreach contract:
+    ``import_prospects`` imports ``_importable`` of the requested ``domains`` and
+    returns a ``reconciliation`` block (``carded`` = what is in the campaign,
+    ``missing`` = selected companies with no card and no fetch failure), so the
+    hand-off can tell complete from incomplete exactly as production does.
+    """
 
     instances: list["_FakeOutreachClient"] = []
 
@@ -212,24 +221,55 @@ class _FakeOutreachClient:
         self.closed = False
         self.import_calls: list[tuple] = []
         self.campaign_calls: list[tuple] = []
-        self._import_result: dict = {"imported": 2, "domains": ["a.com", "b.com"]}
-        self._campaign_result: dict = {
-            "campaign": {"campaign_id": "camp-1"}, "item_count": 2,
-        }
+        # Which of the requested domains this fake actually imports+cards. None = all of them.
+        self._importable: list[str] | None = None
+        self._fetch_failed: list[dict] = []
+        self._import_excluded: list[dict] = []
+        self._campaign_result: dict = {"campaign": {"campaign_id": "camp-1"}, "item_count": 0}
         self._raise: Exception | None = None
+        self._raise_on_import: Exception | None = None
+        # The campaign this run is ALREADY using, if any (a manual "New campaign"
+        # under a name-based id). None = the run has no campaign yet, so the
+        # hand-off falls back to its deterministic id (the common case these
+        # tests assert). Set per test to exercise recovery into an existing one.
+        self._existing_campaign: str | None = None
+        self.run_campaign_calls: list[str] = []
+        # Everything carded across passes (the campaign is cumulative + idempotent).
+        self._carded: set[str] = set()
         type(self).instances.append(self)
 
-    def import_prospects(self, run_id, *, tiers, idempotency_key=None):
-        self.import_calls.append((run_id, tuple(tiers), idempotency_key))
-        if self._raise:
-            raise self._raise
-        return self._import_result
+    def run_campaign_id(self, run_id):
+        self.run_campaign_calls.append(run_id)
+        return self._existing_campaign
+
+    def import_prospects(self, run_id, *, tiers, idempotency_key=None, domains=None, campaign_id=None):
+        self.import_calls.append((run_id, tuple(tiers), idempotency_key, tuple(domains or ()), campaign_id))
+        if self._raise or self._raise_on_import:
+            raise self._raise or self._raise_on_import
+        requested = list(domains or [])
+        importable = requested if self._importable is None else [d for d in requested if d in self._importable]
+        self._carded.update(importable)
+        failed_domains = {f["domain"] for f in self._fetch_failed}
+        carded = [d for d in requested if d in self._carded]
+        missing = [d for d in requested if d not in self._carded and d not in failed_domains]
+        return {
+            "imported": len(importable),
+            "domains": importable,
+            "excluded_no_contact": list(self._import_excluded),
+            "fetch_failed": list(self._fetch_failed),
+            "reconciliation": {
+                "campaign_id": campaign_id, "selected": requested, "carded": carded,
+                "missing": missing, "fetch_failed": sorted(failed_domains),
+                "complete": not missing and not failed_domains,
+            },
+        }
 
     def set_excluded(self, import_excluded=None, campaign_excluded=None) -> None:
-        self._import_result = {**self._import_result, "excluded_no_contact": import_excluded or []}
+        # ``campaign_excluded`` is surfaced via create_campaign now; ``import_excluded`` via the import.
+        self._import_excluded = import_excluded or []
         self._campaign_result = {**self._campaign_result, "excluded_no_contact": campaign_excluded or []}
 
-    def create_campaign(self, *, name=None, research_run_id, tiers, campaign_id=None, limit=None):
+    def create_campaign(self, *, name=None, research_run_id, tiers, campaign_id=None, limit=None, domains=None):
         self.campaign_calls.append((name, research_run_id, tuple(tiers), campaign_id))
         return self._campaign_result
 
@@ -260,26 +300,82 @@ def test_handoff_skipped_when_outreach_api_base_unset(monkeypatch):
     assert _FakeOutreachClient.instances == []  # never even constructed
 
 
-def test_handoff_imports_then_creates_campaign_for_tier_ab(monkeypatch):
+def test_handoff_creates_campaign_then_imports_every_selected_company(monkeypatch):
+    """The hand-off creates the run's one deterministic campaign, then imports every
+    selected company straight into it and reconciles. The campaign is created BEFORE
+    the import so the import can card companies into it in a single idempotent job."""
     cfg = load_config()
     monkeypatch.setenv("OUTREACH_API_BASE", "http://fake-outreach:8001")
     _patch_outreach_client(monkeypatch, _FakeOutreachClient)
 
     stats = discover.DiscoveryStats(region="GA", run_id="run1")
     stats.pipeline = discover.pipeline.Stats(tiers={"A": 1, "B": 1, "C": 0, "D": 0})
+    stats.advanced_domains = ["a.com", "b.com"]
     asyncio.run(discover._handoff_to_outreach(cfg, "run1", stats, on_progress=None))
 
     client = _FakeOutreachClient.instances[0]
-    assert client.import_calls == [("run1", ("A", "B"), "research-handoff-import:run1")]
+    # Campaign created first (so the import can card into it), then one import pass of both companies.
     name, campaign_run_id, tiers, campaign_id = client.campaign_calls[0]
     assert name.startswith("GA — 1 Tier A + 1 Tier B (")
-    assert campaign_run_id == "run1"
-    assert tiers == ("A", "B")
-    assert campaign_id
+    assert campaign_run_id == "run1" and tiers == ("A", "B") and campaign_id
+    assert len(client.import_calls) == 1
+    run, imp_tiers, key, imp_domains, imp_campaign = client.import_calls[0]
+    assert run == "run1" and imp_tiers == ("A", "B")
+    assert key == "research-handoff-import:run1:0"
+    assert imp_domains == ("a.com", "b.com") and imp_campaign == campaign_id   # imported straight into the campaign
     assert client.closed is True
-    assert stats.outreach == {
-        "imported": 2, "campaign_id": "camp-1", "item_count": 2, "excluded_no_contact": [],
-    }
+    assert stats.outreach["status"] == "complete"
+    assert stats.outreach["imported"] == 2
+    assert stats.outreach["campaign_id"] == campaign_id
+    assert sorted(stats.outreach["carded"]) == ["a.com", "b.com"]
+    assert stats.outreach["missing"] == []
+    assert stats.outreach["item_count"] == 2
+    assert stats.outreach["excluded_no_contact"] == []
+
+
+def test_handoff_reconciles_the_runs_existing_campaign_not_the_deterministic_id(monkeypatch):
+    """When the run already has a campaign (a manual "New campaign" under a name-based id,
+    different from the deterministic hand-off id), recovery must reconcile THAT campaign --
+    never mint a second one under the deterministic id and split the run's cards. This is
+    the remaining inconsistency being fixed; the live incident had exactly this shape."""
+    cfg = load_config()
+    monkeypatch.setenv("OUTREACH_API_BASE", "http://fake-outreach:8001")
+
+    class _WithExistingCampaign(_FakeOutreachClient):
+        def __init__(self, base_url):
+            super().__init__(base_url)
+            self._existing_campaign = "manual-live-campaign"
+
+    _patch_outreach_client(monkeypatch, _WithExistingCampaign)
+
+    stats = discover.DiscoveryStats(region="GA", run_id="run1")
+    stats.pipeline = discover.pipeline.Stats(tiers={"A": 1, "B": 1, "C": 0, "D": 0})
+    stats.advanced_domains = ["a.com", "b.com"]
+    asyncio.run(discover._handoff_to_outreach(cfg, "run1", stats, on_progress=None))
+
+    client = _WithExistingCampaign.instances[0]
+    assert client.run_campaign_calls == ["run1"]                 # it asked which campaign the run uses
+    deterministic = discover._handoff_campaign_id("run1")
+    # Every create and import targets the EXISTING manual campaign, never the deterministic id.
+    assert client.campaign_calls[0][3] == "manual-live-campaign"
+    assert client.campaign_calls[0][3] != deterministic
+    assert client.import_calls[0][4] == "manual-live-campaign"
+    assert stats.outreach["campaign_id"] == "manual-live-campaign"
+    assert stats.outreach["status"] == "complete"
+
+
+def test_handoff_falls_back_to_the_deterministic_id_when_the_run_has_no_campaign(monkeypatch):
+    """A run with no campaign yet (the ordinary first hand-off) uses the deterministic id."""
+    cfg = load_config()
+    monkeypatch.setenv("OUTREACH_API_BASE", "http://fake-outreach:8001")
+    _patch_outreach_client(monkeypatch, _FakeOutreachClient)   # _existing_campaign is None
+
+    stats = discover.DiscoveryStats(region="GA", run_id="run1")
+    stats.advanced_domains = ["a.com"]
+    asyncio.run(discover._handoff_to_outreach(cfg, "run1", stats, on_progress=None))
+
+    client = _FakeOutreachClient.instances[0]
+    assert client.campaign_calls[0][3] == discover._handoff_campaign_id("run1")
 
 
 def test_handoff_uses_same_campaign_id_after_retry(monkeypatch):
@@ -326,6 +422,7 @@ def test_transient_handoff_error_is_recorded_not_raised_and_kept_open_for_a_retr
     _patch_outreach_client(monkeypatch, UnavailableClient)
     saved = []
     stats = discover.DiscoveryStats(region="GA", run_id="run1")
+    stats.advanced_domains = ["a.com", "b.com"]
 
     asyncio.run(discover._handoff_to_outreach(                      # must not raise
         cfg, "run1", stats, on_progress=None,
@@ -339,16 +436,17 @@ def test_transient_handoff_error_is_recorded_not_raised_and_kept_open_for_a_retr
     assert UnavailableClient.instances[0].closed is True
 
 
-def test_a_campaign_timeout_after_a_good_import_is_reported_as_unconfirmed_not_as_a_failed_run(monkeypatch):
-    """The 2026-12-14 run: /import succeeded, then POST /campaigns (synchronous drafting, about a minute
-    for five prospects) hit the client's read timeout. Outreach finished the campaign anyway."""
+def test_a_campaign_create_timeout_is_reported_as_unconfirmed_not_as_a_failed_run(monkeypatch):
+    """A retryable failure while asking for the campaign is "unconfirmed", not "failed": the campaign
+    may well exist (POST /campaigns keeps drafting after the caller stops waiting). The checkpoint stays
+    "started" so a resumed job (or `csg complete-handoff`) finishes it -- both calls are idempotent."""
     from csg.outreach_client import OutreachClientError
 
     cfg = load_config()
     monkeypatch.setenv("OUTREACH_API_BASE", "http://fake-outreach:8001")
 
     class SlowCampaignClient(_FakeOutreachClient):
-        def create_campaign(self, *, name=None, research_run_id, tiers, campaign_id=None, limit=None):
+        def create_campaign(self, *, name=None, research_run_id, tiers, campaign_id=None, limit=None, domains=None):
             self.campaign_calls.append((name, research_run_id, tuple(tiers), campaign_id))
             raise OutreachClientError(
                 "Outreach Agent API unreachable at http://fake-outreach:8001/campaigns: The read operation timed out",
@@ -358,6 +456,7 @@ def test_a_campaign_timeout_after_a_good_import_is_reported_as_unconfirmed_not_a
     _patch_outreach_client(monkeypatch, SlowCampaignClient)
     saved = []
     stats = discover.DiscoveryStats(region="GA", run_id="run1")
+    stats.advanced_domains = ["a.com", "b.com"]
 
     asyncio.run(discover._handoff_to_outreach(
         cfg, "run1", stats, on_progress=None,
@@ -367,11 +466,10 @@ def test_a_campaign_timeout_after_a_good_import_is_reported_as_unconfirmed_not_a
     client = SlowCampaignClient.instances[0]
     assert stats.outreach["stage"] == "campaign" and stats.outreach["status"] == "incomplete"
     assert stats.outreach["retryable"] is True
-    assert stats.outreach["imported"] == 2                           # the import is known to have succeeded
     assert stats.outreach["campaign_status"] == "unconfirmed"        # not "failed": Outreach may have finished
     assert stats.outreach["campaign_id"] == client.campaign_calls[0][3]   # the id a retry or a person can look up
-    assert "item_count" not in stats.outreach                        # never invented
-    assert [status for _, status, _ in saved] == ["started"]
+    assert client.import_calls == []                                 # import never reached -- campaign is created first
+    assert [status for _, status, _ in saved] == ["started"]         # never "done": a retry is allowed
 
 
 def test_a_permanent_campaign_refusal_is_final_and_says_failed(monkeypatch):
@@ -387,6 +485,7 @@ def test_a_permanent_campaign_refusal_is_final_and_says_failed(monkeypatch):
     _patch_outreach_client(monkeypatch, RefusingClient)
     saved = []
     stats = discover.DiscoveryStats(region="GA", run_id="run1")
+    stats.advanced_domains = ["a.com", "b.com"]
 
     asyncio.run(discover._handoff_to_outreach(
         cfg, "run1", stats, on_progress=None,
@@ -414,6 +513,7 @@ def test_handoff_reports_excluded_no_contact_companies(monkeypatch):
     _patch_outreach_client(monkeypatch, ExcludingClient)
 
     stats = discover.DiscoveryStats(region="GA", run_id="run1")
+    stats.advanced_domains = ["a.com", "b.com"]
     asyncio.run(discover._handoff_to_outreach(cfg, "run1", stats, on_progress=None))
 
     assert stats.outreach["excluded_no_contact"] == [
@@ -439,34 +539,85 @@ def test_handoff_merges_import_and_campaign_exclusions_without_duplicates(monkey
     _patch_outreach_client(monkeypatch, DoubleExcludingClient)
 
     stats = discover.DiscoveryStats(region="GA", run_id="run1")
+    stats.advanced_domains = ["c.com", "d.com"]
     asyncio.run(discover._handoff_to_outreach(cfg, "run1", stats, on_progress=None))
 
     assert {e["domain"] for e in stats.outreach["excluded_no_contact"]} == {"a.com", "b.com"}
     assert len(stats.outreach["excluded_no_contact"]) == 2
 
 
-def test_handoff_stops_after_import_when_nothing_was_imported(monkeypatch):
-    """Zero prospects imported (e.g. contact discovery found nothing usable)
-    must not still call /campaigns to draft an empty campaign."""
+def test_handoff_is_incomplete_not_done_when_no_selected_company_could_be_imported(monkeypatch):
+    """When every selected company fails to import (a transient fetch failure, say),
+    the hand-off is INCOMPLETE, never a quiet success: the campaign is created, the
+    missing companies are reported, and the checkpoint stays "started" so a resumed
+    job (or `csg complete-handoff`) brings them in. This is the core of the fix --
+    the hand-off is never reported done while eligible companies are still missing."""
     cfg = load_config()
     monkeypatch.setenv("OUTREACH_API_BASE", "http://fake-outreach:8001")
 
-    class ZeroImportClient(_FakeOutreachClient):
+    class NothingImportsClient(_FakeOutreachClient):
         def __init__(self, base_url):
             super().__init__(base_url)
-            self._import_result = {"imported": 0, "domains": []}
+            self._importable = []  # nothing imports this run
+            self._fetch_failed = [
+                {"domain": "a.com", "name": "A", "tier": "A", "error": "timed out", "status": None, "retryable": True},
+                {"domain": "b.com", "name": "B", "tier": "B", "error": "timed out", "status": None, "retryable": True},
+            ]
 
-    _patch_outreach_client(monkeypatch, ZeroImportClient)
-
+    _patch_outreach_client(monkeypatch, NothingImportsClient)
+    saved = []
     stats = discover.DiscoveryStats(region="GA", run_id="run1")
-    asyncio.run(discover._handoff_to_outreach(cfg, "run1", stats, on_progress=None))
+    stats.advanced_domains = ["a.com", "b.com"]
+    asyncio.run(discover._handoff_to_outreach(
+        cfg, "run1", stats, on_progress=None,
+        checkpoint_save=lambda key, status, payload: saved.append((key, status, payload)) or True,
+    ))
 
-    client = ZeroImportClient.instances[0]
-    assert client.import_calls == [("run1", ("A", "B"), "research-handoff-import:run1")]
-    assert client.campaign_calls == []  # never reached
-    assert stats.outreach == {
-        "imported": 0, "campaign_id": None, "item_count": 0, "excluded_no_contact": [],
-    }
+    client = NothingImportsClient.instances[0]
+    assert len(client.campaign_calls) == 1               # the campaign is created (empty is fine)
+    assert stats.outreach["status"] == "incomplete"
+    assert stats.outreach["imported"] == 0
+    assert sorted(stats.outreach["carded"]) == []
+    assert [status for _, status, _ in saved] == ["started"]   # never "done"
+
+
+def test_handoff_retries_only_what_is_missing_and_completes(monkeypatch):
+    """A first pass imports some companies and misses one (transient); a later pass
+    brings it in, and the hand-off ends complete with every selected company carded."""
+    cfg = load_config()
+    monkeypatch.setenv("OUTREACH_API_BASE", "http://fake-outreach:8001")
+
+    class FlakyThenGoodClient(_FakeOutreachClient):
+        def __init__(self, base_url):
+            super().__init__(base_url)
+            self._pass = 0
+
+        def import_prospects(self, run_id, *, tiers, idempotency_key=None, domains=None, campaign_id=None):
+            # First pass: only a.com imports (b.com is a transient fetch failure). Later passes: all import.
+            self._importable = ["a.com"] if self._pass == 0 else None
+            self._fetch_failed = (
+                [{"domain": "b.com", "name": "B", "tier": "B", "error": "timed out", "status": None, "retryable": True}]
+                if self._pass == 0 else []
+            )
+            self._pass += 1
+            return super().import_prospects(run_id, tiers=tiers, idempotency_key=idempotency_key,
+                                            domains=domains, campaign_id=campaign_id)
+
+    _patch_outreach_client(monkeypatch, FlakyThenGoodClient)
+    saved = []
+    stats = discover.DiscoveryStats(region="GA", run_id="run1")
+    stats.advanced_domains = ["a.com", "b.com"]
+    asyncio.run(discover._handoff_to_outreach(
+        cfg, "run1", stats, on_progress=None,
+        checkpoint_save=lambda key, status, payload: saved.append((key, status, payload)) or True,
+    ))
+
+    client = FlakyThenGoodClient.instances[0]
+    assert len(client.import_calls) == 2                       # one retry brought in the missing company
+    assert stats.outreach["status"] == "complete"
+    assert sorted(stats.outreach["carded"]) == ["a.com", "b.com"]
+    assert stats.outreach["missing"] == []
+    assert [status for _, status, _ in saved] == ["started", "done"]
 
 
 def test_handoff_failure_is_recorded_not_raised(monkeypatch):
@@ -484,6 +635,7 @@ def test_handoff_failure_is_recorded_not_raised(monkeypatch):
     _patch_outreach_client(monkeypatch, FailingClient)
 
     stats = discover.DiscoveryStats(region="GA", run_id="run1")
+    stats.advanced_domains = ["a.com", "b.com"]
     asyncio.run(discover._handoff_to_outreach(cfg, "run1", stats, on_progress=None))  # must not raise
 
     assert stats.outreach == {

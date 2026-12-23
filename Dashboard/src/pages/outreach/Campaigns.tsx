@@ -4,7 +4,7 @@ import { outreachApi, type Campaign, type ExcludedProspect, type ImportedProspec
 import { EmptyState, Icon, StatCard } from "../../components/ui";
 import { useCachedFetch, invalidate, patch } from "../../hooks/useCachedFetch";
 import { ConfirmModal } from "../../components/ConfirmModal";
-import { EXCEL_TYPE, exportFileName } from "../../campaignExport";
+import { EXCEL_TYPE, exportFileName, allCampaignsFileName } from "../../campaignExport";
 
 interface Props {
   onOpenCampaign: (campaignId: string, campaignName?: string | null) => void;
@@ -61,6 +61,7 @@ export function Campaigns({ onOpenCampaign }: Props) {
   const [renameSaving, setRenameSaving] = useState(false);
   const [renameError, setRenameError] = useState<string | null>(null);
   const [exportingId, setExportingId] = useState<string | null>(null);
+  const [exportingAll, setExportingAll] = useState(false);
 
   function requestDelete(c: Campaign) {
     setMenuOpenId(null);
@@ -113,6 +114,28 @@ export function Campaigns({ onOpenCampaign }: Props) {
       setExportError(e instanceof Error ? e.message : String(e));
     } finally {
       setExportingId(null);
+    }
+  }
+
+  // Every campaign in one workbook (a worksheet per campaign), built on the server when asked and
+  // saved from the browser. Reads only; the per-campaign export above is unchanged.
+  async function exportAllCampaigns() {
+    setExportingAll(true);
+    setExportError(null);
+    try {
+      const { blob, disposition } = await outreachApi.exportAllCampaignsExcel();
+      const url = URL.createObjectURL(new Blob([blob], { type: EXCEL_TYPE }));
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = allCampaignsFileName(disposition);
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
+    } catch (e) {
+      setExportError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setExportingAll(false);
     }
   }
 
@@ -187,6 +210,16 @@ export function Campaigns({ onOpenCampaign }: Props) {
           <p>Select the configured top prospects and send research-based personalized outreach.</p>
         </div>
         <div className="page-head-actions">
+          <button
+            type="button"
+            className="ghost"
+            onClick={exportAllCampaigns}
+            disabled={exportingAll || campaigns.length === 0}
+            title={campaigns.length === 0 ? "There are no campaigns to export yet" : "Download every campaign as one Excel workbook (a sheet per campaign)"}
+          >
+            <Icon name="export" size={15} />
+            {exportingAll ? "Exporting…" : "Export all campaigns"}
+          </button>
           <button type="button" className="primary" onClick={() => setShowCreate((v) => !v)}>
             <Icon name="plus" size={15} />
             New campaign

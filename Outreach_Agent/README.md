@@ -119,6 +119,25 @@ only for companies a person ticked, and never pre-ticks them). The answer lists 
 still skips any company that has a live card in any campaign; only the explicit add-prospects step crosses campaigns. The campaign's own `research_run_id` is not changed or
 required to match.
 
+**Reconciliation (an import with a `campaign_id`).** When an import is run with a `campaign_id`, the job reports a
+`reconciliation` block computed from the database after it has imported and carded: `selected` (the requested
+`domains`), `carded` (every selected company that now has a card in that campaign), `missing` (selected companies
+with no card and no fetch failure), `fetch_failed` (companies whose Research detail could not be read this pass, with
+`retryable`), and `complete` (true only when nothing is missing and nothing failed). This is how the Research hand-off
+knows whether every selected company really reached the campaign instead of trusting an import that reported `done`
+after silently skipping some (`api._reconcile_campaign`, `tests/test_handoff_reconciliation.py`). A cache-only import
+(no `campaign_id`) reports no `reconciliation` block. The import still never aborts the batch for one company and
+still surfaces `fetch_failed` for a safe, idempotent retry.
+
+**Which campaign a run is already using (`GET /runs/{run_id}/campaign`).** A run may have more than one campaign
+tagged with its `research_run_id`: the automatic hand-off's deterministic campaign, a manual "New campaign" made for
+the run (a different, name-based id), or both. This read-only route tells Research which one the run is actually using
+— the campaign that already holds the most of the run's cards, oldest first on a tie (a deterministic, idempotent
+answer); `campaign_id` is `null` when the run has no campaign yet. The Research hand-off and `csg complete-handoff`
+use it so recovery reconciles **that** campaign instead of minting a second one under the deterministic id and
+splitting the run's cards across two (`db.campaigns_for_run`, `api.run_campaign`, `tests/test_run_campaign_lookup.py`).
+A run with no campaign falls back to the deterministic id; an older Research that never calls this route is unaffected.
+
 **Exporting a campaign to Excel.** On the Dashboard's Campaigns page the kebab menu of each campaign has **Export to
 Excel** (`GET /campaigns/{id}/export/excel`, `outreach/export_excel.py`). One row per company and contact of that
 campaign, built when the option is chosen and never stored: company, domain, contact name, email and job title,
@@ -127,6 +146,16 @@ Unverified / Invalid / No email), and the dates created, last updated and sent. 
 held ones first. No internal id, key, message id or sending mailbox is exported, every cell is text (a subject that
 begins with `=` cannot run as a formula), and an empty campaign gives a workbook with the headings only. It reads the
 campaign and changes nothing (`tests/test_campaign_export.py`). `openpyxl` is now an Outreach dependency.
+
+**Exporting every campaign at once.** The Campaigns page header also has **Export all campaigns**
+(`GET /campaigns/export/excel`, `export_excel.all_campaigns_to_bytes`): one Excel workbook with a **worksheet per
+campaign**, each sheet built by the same code as the single-campaign export, so a sheet is identical to that
+campaign's own download (same columns, formatting, order and data). Sheets follow the campaigns' created order; each
+is titled from its campaign's name, made legal for Excel (<=31 chars, none of `:\/?*[]`) and unique (a shared name or
+one truncated to the same title gets a ` (2)` suffix). It is dynamic -- a sheet for whatever `list_campaigns` returns
+now, so added or removed campaigns are reflected without any change -- read-only, and with no campaigns gives a valid
+workbook with a single headings-only sheet (`tests/test_all_campaigns_export.py`). The per-campaign export is
+unchanged.
 
 **Fixing a held draft by hand never approves it (`outreach/draft_review.py`).** An item sits in `needs_review` for
 independent reasons: the recipient, research Research does not stand behind, or because personalization failed

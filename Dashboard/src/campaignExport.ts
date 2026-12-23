@@ -12,6 +12,13 @@ export function exportFileName(disposition: string | null, campaignName: string 
   return `campaign-${base}-${today.toISOString().slice(0, 10)}.xlsx`;
 }
 
+/** The name for the every-campaign workbook: the server's suggestion (Content-Disposition), else a dated default. */
+export function allCampaignsFileName(disposition: string | null, today = new Date()): string {
+  const suggested = /filename="?([^";]+)"?/i.exec(disposition ?? "")?.[1]?.trim();
+  if (suggested && /\.xlsx$/i.test(suggested) && !/[\\/]/.test(suggested)) return suggested;
+  return `all-campaigns-${today.toISOString().slice(0, 10)}.xlsx`;
+}
+
 /** What a person reads when the download fails: the server's reason when it gave one, never a raw dump. */
 export function exportErrorMessage(status: number | null, body: string, thrown?: unknown): string {
   if (status === null) {

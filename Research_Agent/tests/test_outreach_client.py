@@ -223,3 +223,87 @@ def test_a_200_answer_that_is_not_json_is_a_retryable_client_error():
     with pytest.raises(OutreachClientError, match="not JSON") as error:
         client.create_campaign(research_run_id="run-1", tiers=["A", "B"])
     assert error.value.retryable is True
+
+
+def test_import_prospects_sends_campaign_id_and_domains_in_the_body():
+    """The hand-off imports straight into its campaign now: the body carries both
+    the selection (``domains``) and the ``campaign_id`` so Outreach imports AND cards
+    in one idempotent job."""
+    captured = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/import":
+            captured["body"] = json.loads(request.content)
+            return httpx.Response(200, json={"job_id": "job-1"})
+        return httpx.Response(200, json={"status": "done", "result": {"imported": 2}})
+
+    _client(handler).import_prospects(
+        "run-1", tiers=["A", "B"], domains=["a.com", "b.com"], campaign_id="camp-9", poll_interval=0)
+
+    assert captured["body"]["campaign_id"] == "camp-9"
+    assert captured["body"]["domains"] == ["a.com", "b.com"]
+    assert captured["body"]["run_id"] == "run-1"
+
+
+def test_import_prospects_omits_campaign_id_when_not_given():
+    captured = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/import":
+            captured["body"] = json.loads(request.content)
+            return httpx.Response(200, json={"job_id": "job-1"})
+        return httpx.Response(200, json={"status": "done", "result": {"imported": 1}})
+
+    _client(handler).import_prospects("run-1", tiers=["A"], poll_interval=0)
+    assert "campaign_id" not in captured["body"]
+
+
+def test_the_import_poll_timeout_defaults_to_300_and_can_be_set(monkeypatch):
+    """The old hard-coded 120s was too short for a dozen-company import that drafts a
+    card each; the default now matches the campaign ceiling and is overridable."""
+    from csg import outreach_client as oc
+    monkeypatch.delenv("OUTREACH_IMPORT_TIMEOUT_SECONDS", raising=False)
+    assert oc._import_timeout() == 300.0
+    monkeypatch.setenv("OUTREACH_IMPORT_TIMEOUT_SECONDS", "600")
+    assert oc._import_timeout() == 600.0
+    for bad in ("soon", "0", "-5"):
+        monkeypatch.setenv("OUTREACH_IMPORT_TIMEOUT_SECONDS", bad)
+        assert oc._import_timeout() == 300.0
+
+
+def test_run_campaign_id_returns_the_runs_existing_campaign():
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/runs/run-7/campaign":
+            return httpx.Response(200, json={"run_id": "run-7", "campaign_id": "manual-live",
+                                             "campaign_name": "GA", "item_count": 12, "candidates": []})
+        return httpx.Response(404)
+
+    assert _client(handler).run_campaign_id("run-7") == "manual-live"
+
+
+def test_run_campaign_id_is_none_when_the_run_has_no_campaign():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"run_id": "run-7", "campaign_id": None,
+                                         "campaign_name": None, "item_count": 0, "candidates": []})
+
+    assert _client(handler).run_campaign_id("run-7") is None
+
+
+def test_run_campaign_id_is_none_on_an_older_outreach_without_the_route():
+    """A 404 means the route does not exist yet: fall back to the deterministic id,
+    never raise -- a missing lookup must not stop a hand-off that can still proceed."""
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(404, json={"detail": "Not Found"})
+
+    assert _client(handler).run_campaign_id("run-7") is None
+
+
+def test_run_campaign_id_raises_on_a_transport_or_server_error():
+    """A genuine 5xx is retryable and must surface, so the hand-off does not silently
+    proceed on the deterministic id and split the run's cards."""
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, json={"detail": "down"})
+
+    with pytest.raises(OutreachClientError) as exc:
+        _client(handler).run_campaign_id("run-7")
+    assert exc.value.retryable is True

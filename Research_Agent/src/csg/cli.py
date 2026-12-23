@@ -353,9 +353,21 @@ def _print_auto_qualify_result(stats: discover_mod.DiscoveryStats) -> None:
     if stats.outreach and "error" in stats.outreach:
         console.print(f"[red]Outreach hand-off failed:[/red] {stats.outreach['error']}")
     elif stats.outreach:
-        console.print(f"[green]Outreach:[/green] {stats.outreach['imported']} prospect(s) imported, "
+        incomplete = stats.outreach.get("status") == "incomplete"
+        label = "[yellow]Outreach (incomplete):[/yellow]" if incomplete else "[green]Outreach:[/green]"
+        console.print(f"{label} {stats.outreach['imported']} prospect(s) imported, "
                       f"{stats.outreach['item_count']} campaign item(s) drafted "
                       f"(campaign {stats.outreach.get('campaign_id') or '-'})")
+        missing = stats.outreach.get("missing") or []
+        failed = stats.outreach.get("fetch_failed") or []
+        if missing:
+            names = ", ".join(missing)
+            console.print(f"  [yellow]still missing from the campaign:[/yellow] {names} "
+                          f"(the research run is finished; re-run the hand-off to bring them in — "
+                          f"it is idempotent and adds only what is missing)")
+        if failed:
+            fnames = ", ".join(f.get("domain", f) if isinstance(f, dict) else f for f in failed)
+            console.print(f"  [yellow]could not fetch from Research this pass:[/yellow] {fnames}")
 
 
 def _reqs_cell(r: dict) -> str:
@@ -595,6 +607,83 @@ def select_top(
                           f"{', '.join(r['domain'] for r in selection.beyond)}[/dim]")
     finally:
         conn.close()
+
+
+@app.command("complete-handoff")
+def complete_handoff(
+    run_id: str = typer.Argument(..., help="Research run_id that has a recorded selection"),
+    config: Optional[Path] = typer.Option(None, "--config", "-c"),
+) -> None:
+    """Make sure every company a run selected is in its Outreach hand-off campaign.
+
+    The idempotent recovery for a hand-off that reached Outreach only partly (a slow or
+    briefly-unreachable Research let some companies' detail fetches fail, so the campaign
+    ended up with fewer cards than the run selected). It imports every selected company
+    (selection + any refill + any Tier C additions) and adds a Manual Review card for any
+    that has none in the campaign the run is already using (a manual "New campaign"
+    included, resolved like the automatic hand-off -- the deterministic hand-off campaign
+    only when the run has none), with bounded retries, then reports what is carded and what
+    -- if anything -- is still missing. It never
+    re-researches, re-scores, re-qualifies or searches contacts, never approves and never
+    sends; a company already carded is left exactly as it is. Safe to run as many times as
+    needed. Needs OUTREACH_API_BASE set and the run's selection on record."""
+    cfg = _cfg(config)
+    base = getattr(cfg, "outreach_api_base", None)
+    if not base:
+        console.print("[yellow]OUTREACH_API_BASE is not set[/yellow], so there is no Outreach to hand off to.")
+        raise typer.Exit(1)
+    conn = db.connect()
+    try:
+        try:
+            advanced = handoff.advancement(conn, run_id, strict=True)
+        except handoff.SelectionReadError as exc:
+            console.print(f"[red]{exc}[/red]\nNothing was changed; try again once the database is reachable.")
+            raise typer.Exit(1)
+        if advanced is None:
+            console.print(f"[red]run {run_id} has no recorded selection[/red], so nothing advances to Outreach. "
+                          "Record one first with [bold]csg select-top[/bold].")
+            raise typer.Exit(1)
+        selected = sorted(advanced)
+        if not selected:
+            console.print(f"run {run_id} selected no companies; there is nothing to hand off.")
+            return
+        tiers = list(handoff.TIER_MODES["ABC"] if handoff.selected_tiers(advanced) == "ABC"
+                     else handoff.ADVANCING_TIERS)
+        if any(advanced.tiers_for(d) == "ABC" for d in selected):
+            tiers = list(handoff.SELECTABLE_TIERS)
+    finally:
+        conn.close()
+
+    from .outreach_client import OutreachClient, OutreachClientError
+    client = OutreachClient(base)
+    try:
+        result = discover_mod.run_handoff_import(
+            client, run_id=run_id, selected=selected, tiers=tiers,
+            campaign_name=f"{run_id} hand-off",
+        )
+    except OutreachClientError as exc:
+        console.print(f"[red]Outreach could not be reached:[/red] {exc} "
+                      f"({'try again' if exc.retryable else 'not retryable'})")
+        raise typer.Exit(1)
+    finally:
+        client.close()
+
+    status = result.get("status")
+    carded, missing = result.get("carded") or [], result.get("missing") or []
+    failed = result.get("fetch_failed") or []
+    color = "green" if status == "complete" else "yellow"
+    console.print(f"[{color}]{status}[/{color}]: {len(carded)}/{len(selected)} selected companies are in campaign "
+                  f"{result.get('campaign_id')} ({result.get('imported')} imported this run).")
+    if missing:
+        console.print(f"  [yellow]still missing:[/yellow] {', '.join(missing)} — run this again to bring them in.")
+    if failed:
+        fnames = ", ".join(f.get("domain", f) if isinstance(f, dict) else f for f in failed)
+        console.print(f"  [yellow]could not fetch from Research this pass:[/yellow] {fnames}")
+    if result.get("awaiting_contact"):
+        console.print(f"  [dim]awaiting a contact (held in Manual Review as 'Contact needed'): "
+                      f"{', '.join(result['awaiting_contact'])}[/dim]")
+    if status != "complete":
+        raise typer.Exit(2)
 
 
 @app.command("extend-tier-c")

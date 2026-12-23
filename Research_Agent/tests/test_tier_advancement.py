@@ -366,14 +366,18 @@ def test_the_hand_off_only_imports_and_prepares_a_campaign(monkeypatch):
             self.calls = []
             type(self).instances.append(self)
 
-        def import_prospects(self, run_id, *, tiers, idempotency_key=None):
-            self.calls.append(("import", run_id, tuple(tiers)))
-            return {"imported": 2, "domains": ["a.com", "b.com"], "excluded_no_contact": []}
-
-        def create_campaign(self, *, name=None, research_run_id, tiers, campaign_id=None, limit=None):
+        def create_campaign(self, *, name=None, research_run_id, tiers, campaign_id=None, limit=None, domains=None):
+            # The campaign is created first now, so the import can card straight into it.
             self.calls.append(("campaign", research_run_id, tuple(tiers)))
-            return {"campaign": {"campaign_id": "camp-1"}, "item_count": 2,
-                    "excluded_no_contact": [], "awaiting_contact": [{"domain": "b.com"}]}
+            return {"campaign": {"campaign_id": campaign_id}, "item_count": 0, "excluded_no_contact": []}
+
+        def import_prospects(self, run_id, *, tiers, idempotency_key=None, domains=None, campaign_id=None):
+            self.calls.append(("import", run_id, tuple(tiers)))
+            wanted = list(domains or [])
+            return {"imported": len(wanted), "domains": wanted, "excluded_no_contact": [], "fetch_failed": [],
+                    "reconciliation": {"campaign_id": campaign_id, "selected": wanted, "carded": wanted,
+                                       "missing": [], "fetch_failed": [], "complete": True,
+                                       "awaiting_contact": ["b.com"]}}
 
         def close(self):
             pass
@@ -381,14 +385,16 @@ def test_the_hand_off_only_imports_and_prepares_a_campaign(monkeypatch):
     monkeypatch.setenv("OUTREACH_API_BASE", "http://fake-outreach:8001")
     monkeypatch.setattr(outreach_client_mod, "OutreachClient", Client)
     stats = discover.DiscoveryStats(region="US", run_id="run-78")
+    stats.advanced_domains = ["a.com", "b.com"]
 
     asyncio.run(discover._handoff_to_outreach(load_config(), "run-78", stats, None))
 
     [client] = Client.instances
-    assert client.calls == [("import", "run-78", ("A", "B")), ("campaign", "run-78", ("A", "B"))]
+    # Campaign first, then the import cards into it -- Research still has no way to send.
+    assert client.calls == [("campaign", "run-78", ("A", "B")), ("import", "run-78", ("A", "B"))]
     assert not [n for n in dir(outreach_client_mod.OutreachClient) if "send" in n.lower()]
     assert stats.outreach["awaiting_contact"] == [{"domain": "b.com"}]
-    assert stats.outreach["campaign_id"] == "camp-1"
+    assert stats.outreach["campaign_id"] == discover._handoff_campaign_id("run-78")
 
 
 # --- the Top-N cap: 10 companies, 8 Tier A/B, N = 5 --------------------------------------
@@ -507,13 +513,16 @@ class _Outreach:
         self.calls = []
         type(self).instances.append(self)
 
-    def import_prospects(self, run_id, *, tiers, idempotency_key=None, domains=None):
-        self.calls.append(("import", run_id, tuple(tiers), domains))
-        return {"imported": len(domains or []), "excluded_no_contact": []}
-
     def create_campaign(self, *, name=None, research_run_id, tiers, campaign_id=None, limit=None, domains=None):
         self.calls.append(("campaign", research_run_id, tuple(tiers), domains))
-        return {"campaign": {"campaign_id": "camp-1"}, "item_count": len(domains or []), "excluded_no_contact": []}
+        return {"campaign": {"campaign_id": campaign_id}, "item_count": 0, "excluded_no_contact": []}
+
+    def import_prospects(self, run_id, *, tiers, idempotency_key=None, domains=None, campaign_id=None):
+        self.calls.append(("import", run_id, tuple(tiers), domains))
+        wanted = list(domains or [])
+        return {"imported": len(wanted), "excluded_no_contact": [], "fetch_failed": [],
+                "reconciliation": {"campaign_id": campaign_id, "selected": wanted, "carded": wanted,
+                                   "missing": [], "fetch_failed": [], "complete": True, "awaiting_contact": []}}
 
     def close(self):
         pass
@@ -531,11 +540,13 @@ def test_the_hand_off_carries_exactly_the_recorded_selection_to_import_and_campa
     asyncio.run(discover._handoff_to_outreach(load_config(), "run-78", stats, None))
 
     [client] = _Outreach.instances
+    # The campaign is created first, then the whole selection is imported straight into it.
     assert client.calls == [
-        ("import", "run-78", ("A", "B"), stats.advanced_domains),
         ("campaign", "run-78", ("A", "B"), stats.advanced_domains),
+        ("import", "run-78", ("A", "B"), stats.advanced_domains),
     ]
     assert stats.outreach["imported"] == 5 and stats.outreach["item_count"] == 5
+    assert stats.outreach["status"] == "complete"
 
 
 def test_nothing_selected_means_nothing_is_handed_over(monkeypatch):

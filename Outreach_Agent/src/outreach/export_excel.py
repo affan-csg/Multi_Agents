@@ -69,6 +69,33 @@ def filename(campaign: Any) -> str:
     return f"campaign-{base[:60]}-{datetime.now(timezone.utc):%Y-%m-%d}.xlsx"
 
 
+def all_campaigns_filename() -> str:
+    """A name for the every-campaign workbook (one sheet per campaign)."""
+    return f"all-campaigns-{datetime.now(timezone.utc):%Y-%m-%d}.xlsx"
+
+
+# Excel worksheet-title rules: at most 31 characters and none of : \ / ? * [ ].
+_SHEET_TITLE_ILLEGAL = re.compile(r"[:\\/?*\[\]]")
+
+
+def _sheet_title(name: Optional[str], index: int, used: set[str]) -> str:
+    """A legal, unique worksheet title from a campaign's name (<=31 chars, no :\\/?*[]).
+
+    A blank or all-illegal name falls back to ``Campaign N``; a clash (two
+    campaigns sharing a name, or one truncated to the same 31 chars) is settled
+    with a `` (2)`` suffix so every sheet keeps a distinct, stable title."""
+    cleaned = _SHEET_TITLE_ILLEGAL.sub(" ", str(name or "")).strip()
+    base = cleaned[:31] or f"Campaign {index}"
+    title = base
+    bump = 2
+    while title.casefold() in used:
+        suffix = f" ({bump})"
+        title = base[: 31 - len(suffix)].rstrip() + suffix
+        bump += 1
+    used.add(title.casefold())
+    return title
+
+
 def _verification(prospect: Optional[ImportedProspect]) -> str:
     state = recipients.status(prospect)
     if prospect is None or not prospect.contact_email:
@@ -154,11 +181,11 @@ def rows(conn: SupabaseConn, campaign_id: str) -> list[dict[str, Any]]:
     return out
 
 
-def to_bytes(conn: SupabaseConn, campaign_id: str) -> bytes:
-    """The workbook. A campaign with no items still gets a valid workbook with the headings only."""
-    book = Workbook()
-    sheet = book.active
-    sheet.title = "Campaign"
+def _write_sheet(sheet: Any, data: list[dict[str, Any]]) -> None:
+    """Write the headings and the given export rows into ``sheet`` with the one
+    layout and formatting every campaign export uses (shared by the single-campaign
+    workbook and the all-campaigns one, so a sheet is identical whichever route built
+    it). ``data`` is the output of ``rows()`` for the campaign."""
     head_fill = PatternFill("solid", start_color="1F3A5F")
     for column, (_, heading, width) in enumerate(COLUMNS, start=1):
         cell = sheet.cell(row=1, column=column, value=heading)
@@ -167,7 +194,7 @@ def to_bytes(conn: SupabaseConn, campaign_id: str) -> bytes:
         cell.alignment = Alignment(vertical="center", wrap_text=True)
         sheet.column_dimensions[get_column_letter(column)].width = width
     sheet.row_dimensions[1].height = 24
-    for number, row in enumerate(rows(conn, campaign_id), start=2):
+    for number, row in enumerate(data, start=2):
         for column, (key, _, _) in enumerate(COLUMNS, start=1):
             value = row.get(key)
             cell = sheet.cell(row=number, column=column)
@@ -181,6 +208,34 @@ def to_bytes(conn: SupabaseConn, campaign_id: str) -> bytes:
     sheet.freeze_panes = "A2"
     if sheet.max_row > 1:
         sheet.auto_filter.ref = f"A1:{get_column_letter(len(COLUMNS))}{sheet.max_row}"
+
+
+def to_bytes(conn: SupabaseConn, campaign_id: str) -> bytes:
+    """The workbook. A campaign with no items still gets a valid workbook with the headings only."""
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "Campaign"
+    _write_sheet(sheet, rows(conn, campaign_id))
+    buffer = BytesIO()
+    book.save(buffer)
+    return buffer.getvalue()
+
+
+def all_campaigns_to_bytes(conn: SupabaseConn, campaigns: list[Any]) -> bytes:
+    """Every campaign in one workbook, a worksheet per campaign (same layout, formatting
+    and data as the single-campaign export; the sheet order follows ``campaigns``).
+
+    Each sheet is titled from its campaign's name (made legal and unique for Excel).
+    With no campaigns at all, the workbook has a single empty "Campaigns" sheet with
+    only the headings, so the download is always a valid .xlsx."""
+    book = Workbook()
+    book.remove(book.active)      # drop the default sheet; add one per campaign below
+    used: set[str] = set()
+    for index, campaign in enumerate(campaigns, start=1):
+        sheet = book.create_sheet(title=_sheet_title(getattr(campaign, "name", None), index, used))
+        _write_sheet(sheet, rows(conn, campaign.campaign_id))
+    if not book.worksheets:
+        _write_sheet(book.create_sheet(title="Campaigns"), [])
     buffer = BytesIO()
     book.save(buffer)
     return buffer.getvalue()

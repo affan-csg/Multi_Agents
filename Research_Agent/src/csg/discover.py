@@ -1821,6 +1821,43 @@ def _campaign_name(run_id: str, stats: DiscoveryStats, imported_count: int) -> s
     return f"{region} — {tier_summary} ({when.strftime('%b')} {when.day}, {when.year})"
 
 
+# How many times one hand-off pass re-asks Outreach to import+card the companies
+# the campaign is still missing before it gives up for this pass and reports the
+# hand-off incomplete (a resumed job, or the next discovery run, picks it up from
+# the "started" checkpoint -- the import and carding are idempotent). Bounded so a
+# genuinely unreachable Research never turns into a retry storm. Overridable for
+# ops, clamped to a sane range.
+def _handoff_import_attempts() -> int:
+    try:
+        n = int(os.environ.get("RESEARCH_HANDOFF_IMPORT_ATTEMPTS", "") or 3)
+    except ValueError:
+        n = 3
+    return max(1, min(10, n))
+
+
+HANDOFF_IMPORT_ATTEMPTS = _handoff_import_attempts()
+
+
+def _handoff_retryable_missing(imported: dict[str, Any]) -> bool:
+    """Whether another import pass could bring in anything the campaign still lacks.
+
+    Two kinds of company keep a hand-off from completing: ``missing`` (selected,
+    not carded, and not a fetch failure -- simply not imported yet) and a
+    ``fetch_failed`` company (its Research detail could not be read this pass).
+    A ``missing`` company is always worth another pass. A fetch failure is worth
+    re-asking only if it was transient (a timeout, a 5xx, a throttle); a permanent
+    one (a 404) would fail the same way, so there is no point looping on it.
+    Returns True when at least one still-absent company could be recovered."""
+    recon = imported.get("reconciliation") or {}
+    missing = list(recon.get("missing") or [])
+    fetch_failed = imported.get("fetch_failed") or []
+    # A plain "not imported yet" company is always retryable.
+    if missing:
+        return True
+    # Otherwise, retry only if a fetch failure was transient.
+    return any((f.get("retryable") if isinstance(f, dict) else False) for f in fetch_failed)
+
+
 def _handoff_campaign_id(run_id: str) -> str:
     """The campaign a run's hand-off creates. Deterministic, so a hand-off asked twice (a timeout
     that did not stop Outreach from finishing, a resumed job) reaches the same campaign."""
@@ -1898,75 +1935,31 @@ async def _handoff_to_outreach(
     client = OutreachClient(base)
     # Outreach admits a prospect only if its tier is asked for; the "ABC" selection includes Tier C companies.
     handoff_tiers = list(handoff.TIER_MODES["ABC"] if stats.auto_qualify_tiers == "ABC" else handoff.ADVANCING_TIERS)
-    stage = "import"
-    imported_count: Optional[int] = None
-    excluded: list[dict[str, Any]] = []
+    selected = list(stats.advanced_domains or [])
     try:
-        imported = _call_with_compatible_kwargs(
-            client.import_prospects,
-            run_id,
-            tiers=handoff_tiers,
-            idempotency_key=f"research-handoff-import:{run_id}",
-            domains=stats.advanced_domains,
+        result = run_handoff_import(
+            client, run_id=run_id, selected=selected, tiers=handoff_tiers,
+            campaign_name=_campaign_name(run_id, stats, len(selected)),
+            on_progress=on_progress, ensure_owned=ensure_owned,
         )
-        if ensure_owned:
-            ensure_owned()
-        imported_count = imported.get("imported", 0)
-        excluded = imported.get("excluded_no_contact", [])
-        if not imported_count:
-            stats.outreach = {
-                "imported": 0, "campaign_id": None, "item_count": 0,
-                "excluded_no_contact": excluded,
-            }
+        stats.outreach = result
+        if result.get("status") == "complete":
+            # Only a complete hand-off is recorded "done". An incomplete one keeps
+            # its "started" checkpoint, so a resumed job (and the next discovery
+            # pass) finishes it; the import and the carding are both idempotent, so
+            # re-running only brings in what is still missing.
             if checkpoint_save and not checkpoint_save(
                 handoff_key, "done", {"run_id": run_id, "result": stats.outreach},
             ):
                 raise asyncio.CancelledError()
-            return
-
-        if on_progress:
-            on_progress("outreach", 1, 2, "drafting campaign")
-
-        stage = "campaign"
-        created = _call_with_compatible_kwargs(
-            client.create_campaign,
-            name=_campaign_name(run_id, stats, imported_count),
-            research_run_id=run_id, tiers=handoff_tiers,
-            campaign_id=_handoff_campaign_id(run_id),
-            domains=stats.advanced_domains,
-        )
-        if ensure_owned:
-            ensure_owned()
-        campaign = created.get("campaign") or {}
-        # Merge import-time and campaign-time exclusions (the latter would
-        # only differ if a prospect lost its contact between the two calls,
-        # which can't happen inside one synchronous hand-off, but merging
-        # keeps this correct if that ever changes) so stats.outreach always
-        # names every A/B company left out of this run's hand-off, not just
-        # half of them.
-        campaign_excluded = created.get("excluded_no_contact", [])
-        seen = {e["domain"] for e in excluded}
-        excluded = excluded + [e for e in campaign_excluded if e["domain"] not in seen]
-        stats.outreach = {
-            "imported": imported_count,
-            "campaign_id": campaign.get("campaign_id"),
-            "item_count": created.get("item_count", 0),
-            "excluded_no_contact": excluded,
-        }
-        # Tier A/B companies prepared without a contact email yet: held in
-        # needs_review on the Outreach side, picked up once a contact exists.
-        if created.get("awaiting_contact"):
-            stats.outreach["awaiting_contact"] = created["awaiting_contact"]
-        if checkpoint_save and not checkpoint_save(
-            handoff_key, "done", {"run_id": run_id, "result": stats.outreach},
-        ):
-            raise asyncio.CancelledError()
-        if on_progress:
-            on_progress("outreach", 2, 2, "done")
+            if on_progress:
+                on_progress("outreach", 2, 2, "done")
+        elif on_progress:
+            on_progress("outreach", 2, 2, f"incomplete: {len(result.get('missing') or [])} prospect(s) still missing")
     except OutreachClientError as exc:
         stats.outreach = _handoff_failure(
-            exc, retryable=exc.retryable, stage=stage, run_id=run_id, imported=imported_count,
-            excluded=excluded,
+            exc, retryable=exc.retryable, stage=getattr(exc, "stage", "import"), run_id=run_id,
+            imported=None, excluded=[],
         )
         # A retryable failure keeps its "started" checkpoint, so a resumed job asks again; a
         # permanent one is final.
@@ -1976,3 +1969,112 @@ async def _handoff_to_outreach(
             raise asyncio.CancelledError()
     finally:
         client.close()
+
+
+def run_handoff_import(
+    client: Any, *, run_id: str, selected: list[str], tiers: list[str], campaign_name: str,
+    on_progress: Optional[ProgressFn] = None, ensure_owned: Optional[Callable[[], None]] = None,
+) -> dict[str, Any]:
+    """Import this run's selected companies into their one deterministic hand-off
+    campaign and reconcile it, with bounded retries. Returns the ``stats.outreach``
+    report dict (``status`` is "complete" or "incomplete", plus ``selected`` /
+    ``carded`` / ``missing`` / ``fetch_failed`` / ``imported`` / ``item_count`` /
+    ``campaign_id``). This is the single place the import+card+reconcile loop
+    lives, shared by the automatic hand-off and ``csg complete-handoff``: it never
+    sends and never approves, every call is idempotent, and it is never reported
+    complete while an eligible company is still missing from the campaign.
+
+    Raises ``OutreachClientError`` only on an unrecoverable transport error; a
+    partial result (some companies in, some missing) is returned, not raised, with
+    ``status: "incomplete"``.
+    """
+    # Resolve the ONE campaign this run hands off to. If the run already has a
+    # campaign (the automatic hand-off's own, or a manual "New campaign" made for
+    # the run -- which uses a different, name-based id), reconcile THAT one, so
+    # recovery never mints a second campaign under the deterministic id and splits
+    # the run's cards across two. Only a run with no campaign yet (the ordinary
+    # first hand-off) falls back to the deterministic id. The lookup is
+    # best-effort: an older Outreach (no route) or a run with no campaign both
+    # answer "none", and only then is the deterministic id used.
+    campaign_id = _handoff_campaign_id(run_id)
+    run_campaign_id = getattr(client, "run_campaign_id", None)
+    if callable(run_campaign_id):
+        try:
+            existing_campaign = run_campaign_id(run_id)
+        except Exception as exc:  # a transport failure must not silently split the run's cards
+            setattr(exc, "stage", "campaign")
+            raise
+        if existing_campaign:
+            campaign_id = existing_campaign
+    if on_progress:
+        on_progress("outreach", 0, 1, "importing prospects")
+
+    # 1. Create (or reuse) THIS run's one campaign first, so the import below can
+    #    card companies straight into it. Idempotent: a second call for the same
+    #    (run, id) returns the same campaign and adds no cards here (the import
+    #    does that). A zero-item campaign is fine at this point.
+    try:
+        created = _call_with_compatible_kwargs(
+            client.create_campaign, name=campaign_name, research_run_id=run_id, tiers=tiers,
+            campaign_id=campaign_id, domains=selected,
+        )
+    except Exception as exc:  # tag the stage so the hand-off reports where it stopped
+        setattr(exc, "stage", "campaign")
+        raise
+    if ensure_owned:
+        ensure_owned()
+    excluded = list(created.get("excluded_no_contact", []) or [])
+
+    # 2. Import every selected company AND card it into this campaign, in one
+    #    idempotent Outreach job, in a BOUNDED RETRY LOOP: each pass re-asks for
+    #    what is still missing until the campaign holds every selected company or
+    #    the attempts run out. A company whose detail fetch fails is surfaced,
+    #    never silently dropped; a company already cached/carded is left alone.
+    recon: dict[str, Any] = {}
+    imported: dict[str, Any] = {}
+    imported_count = 0
+    for attempt in range(HANDOFF_IMPORT_ATTEMPTS):
+        if on_progress:
+            on_progress("outreach", 1, 2, "importing prospects" if attempt == 0 else "retrying missing prospects")
+        try:
+            imported = _call_with_compatible_kwargs(
+                client.import_prospects, run_id, tiers=tiers,
+                idempotency_key=f"research-handoff-import:{run_id}:{attempt}",
+                domains=selected, campaign_id=campaign_id,
+            )
+        except Exception as exc:
+            setattr(exc, "stage", "import")
+            raise
+        if ensure_owned:
+            ensure_owned()
+        imported_count = max(imported_count, imported.get("imported", 0) or 0)
+        recon = imported.get("reconciliation") or {}
+        for e in imported.get("excluded_no_contact", []) or []:
+            if e["domain"] not in {x["domain"] for x in excluded}:
+                excluded.append(e)
+        if recon.get("complete") or not _handoff_retryable_missing(imported):
+            break
+
+    if on_progress:
+        on_progress("outreach", 2, 2, "reconciling campaign")
+
+    carded = recon.get("carded") or []
+    missing = recon.get("missing") or []
+    result = {
+        "imported": imported_count,
+        "campaign_id": campaign_id,
+        "item_count": len(carded),
+        "excluded_no_contact": excluded,
+        "selected": recon.get("selected") or list(selected),
+        "carded": carded,
+        "missing": missing,
+        "fetch_failed": imported.get("fetch_failed", []) or [],
+        "status": "complete" if recon.get("complete") else "incomplete",
+    }
+    # Carded companies with no recipient yet (held in Manual Review as "Contact
+    # needed"): read from the reconciliation (the items themselves), so it reflects
+    # every carded company, not only the ones a single pass's add-step reported.
+    awaiting = recon.get("awaiting_contact")
+    if awaiting:
+        result["awaiting_contact"] = [{"domain": d} for d in awaiting]
+    return result
