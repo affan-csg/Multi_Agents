@@ -15,7 +15,7 @@ The Dashboard keeps the same names in ``Dashboard/src/jobDiscovery.ts``;
 from __future__ import annotations
 
 from typing import Any, Optional
-from urllib.parse import urlparse
+from .urls import safe_urlparse as urlparse
 
 from .job_links import Anchor, is_job_link
 from .models import JobPosting

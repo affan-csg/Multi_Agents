@@ -17,7 +17,7 @@ never is, whatever its tier, because it republishes rather than reports.
 from __future__ import annotations
 
 from typing import Optional
-from urllib.parse import urlparse
+from .urls import safe_urlparse as urlparse
 
 TIER_OFFICIAL = 1
 TIER_FIRST_PARTY = 2

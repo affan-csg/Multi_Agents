@@ -20,7 +20,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Iterable, Optional
-from urllib.parse import urlparse
+from .urls import safe_urlparse as urlparse
 
 from . import claim_matching as cm
 from . import evidence_strength, freshness, job_intelligence, research_fields

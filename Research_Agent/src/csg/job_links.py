@@ -14,7 +14,8 @@ import unicodedata
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from typing import Optional
-from urllib.parse import parse_qs, urljoin
+from urllib.parse import parse_qs
+from .urls import safe_urljoin as urljoin
 
 from .http import safe_urlparse
 

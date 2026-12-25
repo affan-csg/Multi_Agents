@@ -41,7 +41,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Iterator, Optional
-from urllib.parse import urlparse
+from ..urls import safe_urlparse as urlparse
 
 from . import adp, gem, jazzhr, trinet
 

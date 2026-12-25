@@ -19,7 +19,7 @@ from __future__ import annotations
 import html
 import re
 from typing import Optional
-from urllib.parse import urljoin, urlparse
+from ..urls import safe_urljoin as urljoin, safe_urlparse as urlparse
 
 from ..http import Fetcher
 from ..models import JobPosting

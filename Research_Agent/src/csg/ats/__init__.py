@@ -65,7 +65,7 @@ import re
 from html import unescape as html_unescape
 from contextvars import ContextVar
 from typing import Iterable, Optional
-from urllib.parse import urlparse
+from ..urls import safe_urlparse as urlparse
 
 from .. import js_render
 from ..aliases import official_aliases, stored_aliases

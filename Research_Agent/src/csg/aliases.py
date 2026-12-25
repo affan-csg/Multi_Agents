@@ -14,7 +14,7 @@ from __future__ import annotations
 import re
 from html import unescape
 from typing import Any, Optional
-from urllib.parse import urlparse
+from .urls import safe_urlparse as urlparse
 
 _SECOND_LEVEL = {"co", "com", "org", "net", "ac"}
 _MIN_LABEL = 4

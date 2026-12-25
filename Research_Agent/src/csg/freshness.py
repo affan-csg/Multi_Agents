@@ -15,7 +15,7 @@ import re
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Iterable, Optional
-from urllib.parse import urlparse
+from .urls import safe_urlparse as urlparse
 
 CURRENT = "current"
 HISTORICAL = "historical"

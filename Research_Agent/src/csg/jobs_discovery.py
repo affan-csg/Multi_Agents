@@ -58,7 +58,7 @@ from dataclasses import dataclass, field
 from itertools import combinations
 from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Optional
-from urllib.parse import urlparse
+from .urls import safe_urlparse as urlparse
 
 from . import ats, job_search, js_render, parent_board, recency, research_jobs
 from .aliases import official_aliases, stored_aliases

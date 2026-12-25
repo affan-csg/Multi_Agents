@@ -11,7 +11,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from typing import Any, Optional
-from urllib.parse import urlparse
+from .urls import safe_urlparse as urlparse
 
 from . import ats
 from .job_links import anchors, is_listing_link

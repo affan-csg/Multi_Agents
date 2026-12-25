@@ -29,7 +29,7 @@ Dossier shape (versioned by ``DOSSIER_VERSION``)::
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from urllib.parse import urlparse
+from .urls import safe_urlparse as urlparse
 from typing import Any, Iterable, Optional
 
 from . import consistency, found_values, hiring_signals, recency, references, research_fields, source_links, titles

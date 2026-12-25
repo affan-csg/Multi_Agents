@@ -34,7 +34,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Iterable, Iterator, Optional
-from urllib.parse import urlparse
+from .urls import safe_urlparse as urlparse
 
 from . import db
 from .config import Config

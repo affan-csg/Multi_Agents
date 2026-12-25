@@ -39,7 +39,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from html import unescape
 from typing import Any, Optional
-from urllib.parse import urljoin, urlparse, urlunparse
+from urllib.parse import urlunparse
+from ..urls import safe_urljoin as urljoin, safe_urlparse as urlparse
 
 import httpx
 
@@ -854,7 +855,7 @@ class SafeSiteFetcher:
                                                truncated=truncated, redirects=tuple(hops))
                         finally:
                             await response.aclose()
-                    except (httpx.HTTPError, ValueError) as exc:
+                    except (httpx.HTTPError, httpx.InvalidURL, ValueError) as exc:
                         return FetchedPage(url=current, error=f"transport_error: {type(exc).__name__}")
                     finally:
                         self._host_last[host] = time.monotonic()

@@ -39,7 +39,7 @@ from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Optional
-from urllib.parse import urlparse
+from .urls import safe_urlparse as urlparse
 
 from .egress import REFUSED_HEADER, EgressProxy, host_key
 

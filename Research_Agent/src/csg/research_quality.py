@@ -37,7 +37,7 @@ import statistics
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Iterable, Optional
-from urllib.parse import urlparse
+from .urls import safe_urlparse as urlparse
 
 from .config import Config
 from . import evidence_strength as evidence_strength_mod

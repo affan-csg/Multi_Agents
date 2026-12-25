@@ -14,7 +14,7 @@ import re
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from typing import Any, Iterable, Optional
-from urllib.parse import urlparse
+from .urls import safe_urlparse as urlparse
 
 CONFIRMED = "confirmed"
 # The page states it, but only for a time too long ago to settle a present claim,

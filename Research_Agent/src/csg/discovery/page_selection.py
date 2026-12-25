@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import re
 from typing import Iterable, Optional
-from urllib.parse import urlparse
+from ..urls import safe_urlparse as urlparse
 
 # Most useful first: who runs the company, what it is, whether it is hiring,
 # where it is, what changed recently, then what it sells.

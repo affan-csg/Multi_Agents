@@ -2087,9 +2087,11 @@ def _apply_firmographics(
 
     official_website = data.get("official_website")
     if isinstance(official_website, str) and official_website.startswith(("http://", "https://")):
-        parsed = httpx.URL(official_website)
+        try:
+            host = (httpx.URL(official_website).host or "").lower().removeprefix("www.")
+        except httpx.InvalidURL:
+            host = ""   # a malformed address matches no domain, so it is rejected below
         domain = company.domain.lower().removeprefix("www.")
-        host = (parsed.host or "").lower().removeprefix("www.")
         if _host_within_domain(host, domain) or any(
             _host_within_domain(host, alias) for alias in official_aliases
         ):

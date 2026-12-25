@@ -11,7 +11,7 @@ import hashlib
 import re
 from datetime import date, datetime, timezone
 from typing import Any, Iterable, Optional
-from urllib.parse import urlparse
+from .urls import safe_urlparse as urlparse
 
 from . import claim_quality, freshness, headcount, source_authority
 from .aliases import stored_aliases

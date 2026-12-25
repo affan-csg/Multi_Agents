@@ -14,7 +14,7 @@ import asyncio
 import time
 from datetime import datetime, timezone
 from typing import List, Optional, Sequence
-from urllib.parse import urlparse
+from ..urls import safe_urlparse as urlparse
 
 from .base import DiscoveryProvider, CompanyCandidate
 from .gemini_keys import GeminiKeyPool, is_connection_error

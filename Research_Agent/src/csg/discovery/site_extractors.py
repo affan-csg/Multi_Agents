@@ -17,7 +17,7 @@ import re
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from typing import Any, Optional
-from urllib.parse import urljoin, urlparse
+from ..urls import safe_urljoin as urljoin, safe_urlparse as urlparse
 
 from ..nav_labels import is_navigation_label
 

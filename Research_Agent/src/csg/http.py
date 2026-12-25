@@ -16,31 +16,17 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Iterator, Optional
-from urllib.parse import urlparse
 
 import httpx
 
 from .config import RUNTIME_ROOT, ensure_runtime_dir
+from .urls import safe_urlparse
 
 logger = logging.getLogger(__name__)
 CACHE_DIR = RUNTIME_ROOT / "cache"
 
 # (url -> when its response really came off the network, oldest cache age accepted)
 _OBSERVED: ContextVar[Optional[tuple[dict[str, float], float]]] = ContextVar("csg_observed", default=None)
-
-
-def safe_urlparse(url: str):
-    """``urlparse`` that never raises on a malformed URL.
-
-    ``urlparse`` raises ``ValueError: Invalid IPv6 URL`` on an unbalanced ``[``
-    in the authority -- which a scraped href can carry -- and that exception is
-    not an ``httpx.HTTPError``, so an unguarded call crashed a whole company's
-    research. On a URL we cannot parse this returns an empty parse result, so
-    callers read empty netloc/path and move on."""
-    try:
-        return urlparse(url)
-    except ValueError:
-        return urlparse("")
 
 
 def safe_host(url: str) -> str:
@@ -200,7 +186,7 @@ class Fetcher:
                         await asyncio.sleep(wait)             # the host's own stated wait, inside its politeness lock
                         r = await self._client.get(url)
                     status, body, final_url = r.status_code, r.text, str(r.url)
-                except (httpx.HTTPError, UnicodeDecodeError):
+                except (httpx.HTTPError, httpx.InvalidURL, UnicodeDecodeError):
                     self.stats["errors"] += 1
                     status, body = 0, ""
                 finally:
@@ -251,7 +237,7 @@ class Fetcher:
                             await asyncio.sleep(wait)
                             r = await self._client.post(url, json=json_body)
                         status, text = r.status_code, r.text
-                    except (httpx.HTTPError, UnicodeDecodeError):
+                    except (httpx.HTTPError, httpx.InvalidURL, UnicodeDecodeError):
                         self.stats["errors"] += 1
                         status, text = 0, ""
                     finally:

@@ -7,7 +7,7 @@ import re
 import uuid
 from datetime import datetime
 from typing import Any
-from urllib.parse import urlparse
+from .urls import safe_urlparse as urlparse
 
 from . import claim_quality, db, evidence_strength, job_display
 from .db import SupabaseConn
