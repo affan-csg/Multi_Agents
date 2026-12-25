@@ -22,6 +22,11 @@ type VisibilityTarget = ListenerTarget & { visibilityState?: string };
 
 type JobMonitorOptions = {
   pollIntervalMs?: number;
+  /** How often to poll while the socket is delivering messages. */
+  relaxedPollMs?: number;
+  /** A socket silent for this long is no longer trusted. The server repeats
+   *  an unchanged snapshot every 15 s, so silence means it stopped. */
+  socketQuietMs?: number;
   reconnectBaseMs?: number;
   reconnectMaxMs?: number;
   setTimeoutFn?: typeof window.setTimeout;
@@ -47,6 +52,8 @@ export class JobMonitor {
   private lastSnapshot: string | null = null;
   private lastUpdatedAt: string | null = null;
   private stateVersion = 0;
+  private lastSocketMessageAt: number | null = null;
+  private lastStatusRequestAt = 0;
   private statusRequests = 0;
   private pendingEventRefresh = false;
   private eventRefreshQueued = false;
@@ -65,6 +72,8 @@ export class JobMonitor {
   private readonly setIntervalFn: typeof setInterval;
   private readonly clearIntervalFn: typeof clearInterval;
   private readonly pollIntervalMs: number;
+  private readonly relaxedPollMs: number;
+  private readonly socketQuietMs: number;
   private readonly reconnectBaseMs: number;
   private readonly reconnectMaxMs: number;
   private readonly jobId: string;
@@ -84,6 +93,8 @@ export class JobMonitor {
     this.onSnapshot = onSnapshot;
     this.storage = storage;
     this.pollIntervalMs = options.pollIntervalMs ?? 3000;
+    this.relaxedPollMs = options.relaxedPollMs ?? 15000;
+    this.socketQuietMs = options.socketQuietMs ?? 20000;
     this.reconnectBaseMs = options.reconnectBaseMs ?? 1000;
     this.reconnectMaxMs = options.reconnectMaxMs ?? 30000;
     // Native browser timers throw "Illegal invocation" when called with a
@@ -157,6 +168,7 @@ export class JobMonitor {
   private async syncStatus(): Promise<JobSnapshot | null> {
     const versionAtStart = this.stateVersion;
     this.statusRequests += 1;
+    this.lastStatusRequestAt = Date.now();
     try {
       const snapshot = await this.api.jobStatus(this.jobId);
       console.info("research:monitor:status", { jobId: this.jobId, status: snapshot.status, done: snapshot.done, total: snapshot.total, currentDomain: snapshot.current_domain, runId: snapshot.run_id });
@@ -193,13 +205,17 @@ export class JobMonitor {
     if (this.stopped || (snapshot && isTerminal(snapshot.status))) return;
 
     try {
-      const socket = this.api.jobSocket(this.jobId, (message) => this.receive(message));
+      const socket = this.api.jobSocket(this.jobId, (message) => {
+        this.lastSocketMessageAt = Date.now();
+        this.receive(message);
+      });
       this.socket = socket;
       // Polling stays on while the socket is open. A sleeping laptop or a
       // network change can kill a WebSocket without ever firing onclose, and
       // a monitor that trusted the socket would then show "running" forever
       // even though GET /jobs/{id} already reports a terminal state. The
       // socket is only a latency optimization; the poll is the safety net.
+      // It only runs less often while messages keep arriving (see pollDue).
       this.startPolling();
       socket.onopen = () => {
         if (this.stopped || this.socket !== socket) return;
@@ -239,6 +255,7 @@ export class JobMonitor {
   private handleDisconnect(socket: WebSocket | null): void {
     if (this.stopped || (socket && this.socket !== socket)) return;
     this.socket = null;
+    this.lastSocketMessageAt = null;
     void this.syncStatus();
     this.startPolling();
     this.scheduleReconnect();
@@ -247,8 +264,18 @@ export class JobMonitor {
   private startPolling(): void {
     if (this.pollTimer !== undefined || this.stopped) return;
     this.pollTimer = this.setIntervalFn(() => {
-      void this.syncStatus();
+      if (this.pollDue()) void this.syncStatus();
     }, this.pollIntervalMs);
+  }
+
+  /** Every tick polls unless the socket has delivered within the last
+   *  socketQuietMs; then one poll per relaxedPollMs is enough. Each poll is a
+   *  database read, and a delivering socket already carries the same state. */
+  private pollDue(): boolean {
+    const now = Date.now();
+    const delivering = this.lastSocketMessageAt !== null
+      && now - this.lastSocketMessageAt < this.socketQuietMs;
+    return !delivering || now - this.lastStatusRequestAt >= this.relaxedPollMs;
   }
 
   private scheduleReconnect(): void {

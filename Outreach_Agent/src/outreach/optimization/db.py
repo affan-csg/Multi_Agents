@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
-from ..db import SupabaseConn, utcnow
+from ..db import PROSPECT_FACTS, SupabaseConn, utcnow
 from .models import CampaignOptimizationInsight, RecommendationAdoption, StrategyProfile
 from .strategy import compute_strategy
 
@@ -54,7 +54,7 @@ def list_sent_items_with_context(
         return []
 
     campaign_rows = {c["campaign_id"]: c for c in conn.select("campaigns")}
-    prospect_rows = {p["research_domain"]: p for p in conn.select("prospects")}
+    prospect_rows = {p["research_domain"]: p for p in conn.select("prospects", select=PROSPECT_FACTS)}
 
     out = []
     for item in items:

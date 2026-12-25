@@ -20,6 +20,7 @@ from typing import Any, Optional
 import httpx
 from dotenv import load_dotenv
 
+from . import db_usage
 from .config import PROJECT_ROOT
 from .models import (
     AutomationState,
@@ -63,6 +64,14 @@ def _supabase_headers(api_key: str) -> dict[str, str]:
     return headers
 
 
+# The most rows the server puts in one answer: an answer this long may have been cut.
+_ROW_CAP = 1000
+
+# What `update_returning` reports a matched row by (see its docstring).
+_KEY_COLUMN = {"agent_jobs": "job_id", "outreach_items": "item_id", "automation_state": "job",
+               "followup_attempts": "attempt_id"}
+
+
 class SupabaseConn:
     def __init__(self, url: str, service_key: str) -> None:
         self.base = url.rstrip("/") + "/rest/v1"
@@ -79,6 +88,7 @@ class SupabaseConn:
         self._client.close()
 
     def _check(self, r: httpx.Response) -> httpx.Response:
+        db_usage.observe(r)
         if r.status_code >= 400:
             raise SupabaseError(f"{r.request.method} {r.request.url} -> {r.status_code}: {r.text}")
         return r
@@ -87,27 +97,30 @@ class SupabaseConn:
         r = self._check(self._client.get(f"/{table}", params=params))
         return r.json()
 
-    def upsert(self, table: str, rows: list[dict[str, Any]], on_conflict: str) -> list[dict[str, Any]]:
+    def upsert(self, table: str, rows: list[dict[str, Any]], on_conflict: str,
+               returning: bool = False) -> list[dict[str, Any]]:
+        """Insert or merge. The stored rows come back only when asked for: a cached prospect is hundreds of KB."""
         if not rows:
             return []
         r = self._check(self._client.post(
             f"/{table}",
             params={"on_conflict": on_conflict},
-            headers={"Prefer": "resolution=merge-duplicates,return=representation"},
+            headers={"Prefer": f"resolution=merge-duplicates,return={'representation' if returning else 'minimal'}"},
             json=rows,
         ))
-        return r.json()
+        return r.json() if returning and r.content else []
 
-    def insert(self, table: str, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def insert(self, table: str, rows: list[dict[str, Any]], returning: bool = False) -> list[dict[str, Any]]:
         if not rows:
             return []
         r = self._check(self._client.post(
-            f"/{table}", headers={"Prefer": "return=representation"}, json=rows,
+            f"/{table}", headers={"Prefer": f"return={'representation' if returning else 'minimal'}"}, json=rows,
         ))
-        return r.json()
+        return r.json() if returning and r.content else []
 
     def update(self, table: str, data: dict[str, Any], **filters: Any) -> None:
-        self._check(self._client.patch(f"/{table}", params=filters, json=data))
+        self._check(self._client.patch(
+            f"/{table}", params=filters, headers={"Prefer": "return=minimal"}, json=data))
 
     def update_returning(self, table: str, data: dict[str, Any], **filters: Any) -> list[dict[str, Any]]:
         """PATCH that reports which rows it actually matched.
@@ -117,9 +130,11 @@ class SupabaseConn:
         works by PATCHing a row only while `conversation_locked_at=is.null`,
         and needs to know whether it won that race or another tick got there
         first. An empty list means the filter matched nothing -- i.e. the
-        lock was already held."""
+        lock was already held. For the tables in `_KEY_COLUMN` each row comes
+        back as its key only: no caller needs more than which rows matched."""
+        key = _KEY_COLUMN.get(table)
         r = self._check(self._client.patch(
-            f"/{table}", params=filters,
+            f"/{table}", params={**filters, "select": key} if key else filters,
             headers={"Prefer": "return=representation"}, json=data,
         ))
         return r.json() if r.content else []
@@ -203,6 +218,72 @@ def list_prospects(conn: SupabaseConn, run_id: Optional[str] = None) -> list[Imp
         params["research_run_ids"] = f'cs.["{run_id}"]'
     rows = conn.select("prospects", **params)
     return [ImportedProspect(**r) for r in rows]
+
+
+# Every column of a cached prospect except the two heavy ones: `raw_prospect`, the full research record (hundreds of KB
+# per company), and `open_reqs`, ten postings with their whole job descriptions (about 70 KB).
+_PROSPECT_COLUMNS = ("research_domain,research_run_id,research_run_ids,name,tier,score,industry,region,description,"
+                     "pain_summary,recommended_angle,hiring_signal,qualification_failed,contact_email,"
+                     "contact_name,contact_position,contact_linkedin_url,imported_at")
+# What a card shows of `open_reqs`: the first few roles by name (`external_id` tells a nameless role from no role).
+_CARD_ROLES = 5
+_CARD_ROLE_KEYS = ("title", "external_id")
+_CARD_ROLE_COLUMNS = ",".join(f"role__{i}__{k}:open_reqs->{i}->{k}" for i in range(_CARD_ROLES) for k in _CARD_ROLE_KEYS)
+# The few short columns the learning and strategy statistics group by.
+PROSPECT_FACTS = "research_domain,name,tier,score,industry,region,contact_name,contact_email,contact_position"
+
+
+def prospect_cards(conn: SupabaseConn, *, domains: Optional[list[str]] = None, run_id: Optional[str] = None,
+                   raw_keys: tuple[str, ...] = ()) -> list[ImportedProspect]:
+    """Prospects for DISPLAY and counting, best score first: every ordinary column, the names of the first
+    ``_CARD_ROLES`` open roles (``open_reqs`` then holds just those, without the job descriptions), and of the research
+    record only the top-level ``raw_keys`` asked for (``raw_prospect`` then holds just those).
+
+    Never for deciding who is written to, drafting, or saving a prospect back: anything that needs a contact list, a
+    recipient override or the research behind an email reads the whole record (`get_prospect`, `prospects_by_domain`)."""
+    if domains is not None and not domains:
+        return []
+    columns = [_PROSPECT_COLUMNS, _CARD_ROLE_COLUMNS, *(f"raw__{k}:raw_prospect->{k}" for k in raw_keys)]
+    params: dict[str, Any] = {"select": ",".join(columns), "order": "score.desc.nullslast"}
+    if domains is not None:
+        params["research_domain"] = f"in.({','.join(domains)})"
+    if run_id:
+        params["research_run_ids"] = f'cs.["{run_id}"]'
+    cards = []
+    for row in conn.select("prospects", **params):
+        kept = {k: row.pop(f"raw__{k}", None) for k in raw_keys}
+        roles = [{k: row.pop(f"role__{i}__{k}", None) for k in _CARD_ROLE_KEYS} for i in range(_CARD_ROLES)]
+        row["open_reqs"] = [r for r in roles if any(v is not None for v in r.values())]
+        cards.append(ImportedProspect(**{**row, "raw_prospect": {k: v for k, v in kept.items() if v is not None}}))
+    return cards
+
+
+def _every_row(conn: SupabaseConn, table: str, *, order: str, **params: Any) -> list[dict[str, Any]]:
+    """All matching rows, in pages: one answer never holds more than the server's row cap, and says nothing when it
+    was cut. ``order`` must be a unique column, so that no row falls between two pages."""
+    rows: list[dict[str, Any]] = []
+    while True:
+        page = conn.select(table, order=f"{order}.asc", limit=_ROW_CAP, offset=len(rows), **params)
+        rows += page
+        if len(page) < _ROW_CAP:
+            return rows
+
+
+def count_prospects(conn: SupabaseConn, run_id: Optional[str] = None) -> int:
+    """How many prospects are cached (or were ever imported from `run_id`), without reading any of them."""
+    params: dict[str, Any] = {"select": "research_domain"}
+    if run_id:
+        params["research_run_ids"] = f'cs.["{run_id}"]'
+    return len(_every_row(conn, "prospects", order="research_domain", **params))
+
+
+def prospect_names(conn: SupabaseConn, domains: list[str]) -> dict[str, str]:
+    """``{domain: company name}`` (the domain itself when the company has no name). Reads two short columns, never the
+    cached research record (hundreds of KB per company): for a caller that only needs something to call a company."""
+    if not domains:
+        return {}
+    rows = conn.select("prospects", research_domain=f"in.({','.join(domains)})", select="research_domain,name")
+    return {r["research_domain"]: (r.get("name") or r["research_domain"]) for r in rows}
 
 
 def prospects_by_domain(conn: SupabaseConn, domains: list[str]) -> dict[str, ImportedProspect]:
@@ -382,6 +463,13 @@ def list_items(conn: SupabaseConn, campaign_id: Optional[str] = None, stage: Opt
     return [OutreachItem(**r) for r in rows]
 
 
+def campaigns_with_unsent_items(conn: SupabaseConn) -> set[str]:
+    """The campaigns that have at least one card not sent yet (needs_review / pending). One short read whatever the
+    number of campaigns: the scheduled upkeep of unsent drafts has nothing to do in any other campaign."""
+    rows = _every_row(conn, "outreach_items", order="item_id", stage="in.(needs_review,pending)", select="campaign_id")
+    return {r["campaign_id"] for r in rows}
+
+
 def unsent_items_for_domain(conn: SupabaseConn, domain: str) -> list[OutreachItem]:
     """This company's items that have not been sent and still can be: their recipient may change."""
     rows = conn.select("outreach_items", research_domain=f"eq.{domain}")
@@ -554,6 +642,41 @@ def add_conversation_message(conn: SupabaseConn, m: ConversationMessage) -> bool
 def list_conversation_messages(conn: SupabaseConn, item_id: str) -> list[ConversationMessage]:
     rows = conn.select("conversation_messages", item_id=f"eq.{item_id}", order="created_at.asc")
     return [ConversationMessage(**r) for r in rows]
+
+
+# Items asked about in one request.
+_THREAD_CHUNK = 50
+
+
+def _rows_by_item(conn: SupabaseConn, table: str, item_ids: list[str], **params: Any) -> dict[str, list[dict[str, Any]]]:
+    """``{item_id: its rows}`` for many items in a few requests, every id present, in the order asked for. An answer
+    as long as the server's row cap may be incomplete, so that chunk is read again item by item."""
+    out: dict[str, list[dict[str, Any]]] = {i: [] for i in item_ids}
+    for start in range(0, len(item_ids), _THREAD_CHUNK):
+        chunk = item_ids[start:start + _THREAD_CHUNK]
+        rows = conn.select(table, item_id=f"in.({','.join(chunk)})", **params)
+        if len(rows) >= _ROW_CAP and len(chunk) > 1:
+            rows = [r for i in chunk for r in conn.select(table, item_id=f"eq.{i}", **params)]
+        for row in rows:
+            out[row["item_id"]].append(row)
+    return out
+
+
+def conversation_threads(conn: SupabaseConn, item_ids: list[str], *, bodies: bool = True) -> dict[str, list[ConversationMessage]]:
+    """`list_conversation_messages` for many items at once. ``bodies=False`` leaves the text of the messages out, for
+    a caller that only needs who wrote when."""
+    params: dict[str, Any] = {"order": "created_at.asc"}
+    if not bodies:
+        params["select"] = ("message_id,item_id,direction,provider_message_id,intent,draft_pending,sent_at,"
+                            "received_at,created_at")
+    return {i: [ConversationMessage(**r) for r in rows]
+            for i, rows in _rows_by_item(conn, "conversation_messages", item_ids, **params).items()}
+
+
+def followup_attempts_by_item(conn: SupabaseConn, item_ids: list[str]) -> dict[str, list[FollowupAttempt]]:
+    """`list_followup_attempts` for many items at once."""
+    return {i: [FollowupAttempt(**r) for r in rows]
+            for i, rows in _rows_by_item(conn, "followup_attempts", item_ids, order="followup_number.asc").items()}
 
 
 def get_conversation_message(conn: SupabaseConn, message_id: str) -> Optional[ConversationMessage]:

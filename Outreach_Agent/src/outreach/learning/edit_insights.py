@@ -21,7 +21,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Optional
 
-from ..db import SupabaseConn, utcnow
+from ..db import PROSPECT_FACTS, SupabaseConn, utcnow
 from . import outcomes, snapshots, style
 from .engine import (
     HIGH_CONFIDENCE_MIN,
@@ -48,7 +48,7 @@ def _tier(n: int) -> Confidence:
 
 def edit_pairs(conn: SupabaseConn, by_item: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
     """Every item with a real (original AI draft, person's version) pair, with the style features of both."""
-    prospects = {p["research_domain"]: p for p in conn.select("prospects")}
+    prospects = {p["research_domain"]: p for p in conn.select("prospects", select=PROSPECT_FACTS)}
     out = []
     for item_id, snaps in by_item.items():
         pair = snapshots.edit_pair(snaps)

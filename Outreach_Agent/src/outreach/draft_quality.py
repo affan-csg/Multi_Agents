@@ -718,15 +718,16 @@ def _repetition(report: QualityReport, cfg: Optional[Config], prospect: Optional
 
 # --- keeping the result beside the item ---------------------------------------------------------------
 
-def siblings_for(conn: Any, campaign_id: str, *, exclude_item_id: Optional[str] = None) -> list[Sibling]:
+def siblings_for(conn: Any, campaign_id: str, *, exclude_item_id: Optional[str] = None,
+                 items: Optional[list[Any]] = None) -> list[Sibling]:
     """The campaign's other drafts that are real wording (not the generic template, not empty), oldest first, each
-    labelled with its company's name for a repetition message. Read-only."""
-    items = [it for it in db.list_items(conn, campaign_id=campaign_id)
+    labelled with its company's name for a repetition message. Read-only. ``items`` are the campaign's cards when the
+    caller has just read them, so they are not read twice."""
+    items = [it for it in (db.list_items(conn, campaign_id=campaign_id) if items is None else items)
              if it.item_id != exclude_item_id and it.subject and it.body and it.personalized_from != "template_only"]
     items.sort(key=lambda it: (it.created_at is None, it.created_at))
     try:
-        names = {d: (p.name or d) for d, p in db.prospects_by_domain(
-            conn, sorted({it.research_domain for it in items})).items()}
+        names = db.prospect_names(conn, sorted({it.research_domain for it in items}))
     except Exception:  # pragma: no cover - a label is a nicety
         names = {}
     return [Sibling(label=names.get(it.research_domain) or it.research_domain, subject=it.subject, body=it.body,
@@ -770,15 +771,17 @@ def refresh_stale(conn: Any, cfg: Config, campaign_id: str, *, apply: bool = Fal
     unsent = [i for i in items if i.stage in ("needs_review", "pending") and (i.subject or "").strip()
               and (i.body or "").strip() and (wanted is None or i.item_id in wanted)]
     recorded = quality_by_item(conn, [i.item_id for i in unsent])
-    prospects = db.prospects_by_domain(conn, sorted({i.research_domain for i in unsent}))
-    everyone = siblings_for(conn, campaign_id)
+    # Which drafts need checking is decided from the recorded results alone, BEFORE any company is loaded: a cached
+    # company is a large record, and on an ordinary pass nothing is stale.
+    todo = [i for i in unsent if recorded.get(i.item_id) is not None
+            and (also_changed or recorded[i.item_id].get("rules_current") is not True)]
     rows: list[dict[str, Any]] = []
     written = 0
-    for item in unsent:
-        old = recorded.get(item.item_id)
-        stale = old is not None and old.get("rules_current") is not True
-        if old is None or not (stale or also_changed):
-            continue
+    prospects = db.prospects_by_domain(conn, sorted({i.research_domain for i in todo})) if todo else {}
+    everyone = siblings_for(conn, campaign_id, items=items) if todo else []
+    for item in todo:
+        old = recorded[item.item_id]
+        stale = old.get("rules_current") is not True
         report = check_stored(cfg, item, prospects.get(item.research_domain), everyone)
         if report is None:
             rows.append({"item_id": item.item_id, "domain": item.research_domain, "stage": item.stage,
@@ -808,8 +811,10 @@ def check_unchecked(conn: Any, cfg: Config, campaign_id: str) -> dict[str, Any]:
               and (i.body or "").strip()]
     recorded = quality_by_item(conn, [i.item_id for i in unsent])
     todo = [i for i in unsent if not recorded.get(i.item_id)]
+    if not todo:                                       # the ordinary case: every unsent draft already has a result
+        return {"checked": 0, "already_checked": len(unsent), "skipped": 0}
     prospects = db.prospects_by_domain(conn, sorted({i.research_domain for i in todo}))
-    everyone = siblings_for(conn, campaign_id)
+    everyone = siblings_for(conn, campaign_id, items=items)
     checked = skipped = 0
     for item in todo:
         report = check_stored(cfg, item, prospects.get(item.research_domain), everyone)

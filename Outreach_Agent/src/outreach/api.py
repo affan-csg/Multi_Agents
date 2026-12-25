@@ -24,7 +24,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 from .automation.routes import router as automation_router
-from . import (db, draft_quality, draft_review, export_excel, ingest, llm, manual_contact, personalize, pipeline, positioning, prospect_delete,
+from . import (db, db_usage, draft_quality, draft_review, export_excel, ingest, llm, manual_contact, personalize, pipeline, positioning, prospect_delete,
                recipient_change, recipients)
 from .calendly import db as calendly_db
 from .calendly.routes import router as calendly_router
@@ -39,7 +39,9 @@ from .optimization.routes import router as optimization_router
 from .research_client import ResearchClient, ResearchClientError
 
 _MAIN_LOOP: Optional[asyncio.AbstractEventLoop] = None
-_RECOVERY_INTERVAL_SECONDS = 15
+# A new job starts at once in the process that took the request; this scan is only the backstop for one whose
+# process died, and a dead job becomes recoverable only when its 10-minute lease lapses.
+_RECOVERY_INTERVAL_SECONDS = 60
 logger = logging.getLogger(__name__)
 
 
@@ -488,11 +490,34 @@ def start_import(req: ImportRequest, idempotency_key: Optional[str] = Header(def
     return {"job_id": job.job_id}
 
 
+@app.get("/db-usage")
+def database_usage() -> dict[str, Any]:
+    """What this server process has asked of the Outreach database since it started (requests and bytes per table),
+    and what a month at that rate would be against the Free Plan's limits. In memory only: reading it costs nothing."""
+    return db_usage.snapshot()
+
+
 @app.get("/prospects")
-def list_prospects(run_id: Optional[str] = None) -> list[dict[str, Any]]:
+def list_prospects(run_id: Optional[str] = None, assessment: bool = True) -> list[dict[str, Any]]:
+    """Every cached prospect (or those imported from ``run_id``), best score first, for the Prospects table.
+
+    ``open_reqs`` names the first five open roles only. ``raw_prospect`` carries only Research's hand-off decision and ``research_assessment`` (the Targeting column and
+    its filters), never the whole research record; ``assessment=false`` leaves the assessment out, which is all the
+    campaign board needs."""
     conn = db.connect()
     try:
-        return [p.model_dump(mode="json") for p in db.list_prospects(conn, run_id=run_id)]
+        keys = ("handoff", "research_assessment") if assessment else ("handoff",)
+        return [p.model_dump(mode="json") for p in db.prospect_cards(conn, run_id=run_id, raw_keys=keys)]
+    finally:
+        conn.close()
+
+
+@app.get("/prospects/count")
+def count_prospects(run_id: Optional[str] = None) -> dict[str, int]:
+    """How many prospects are cached (or were imported from ``run_id``): for a badge or a tile, without the list."""
+    conn = db.connect()
+    try:
+        return {"count": db.count_prospects(conn, run_id=run_id)}
     finally:
         conn.close()
 
@@ -614,7 +639,8 @@ def addable_prospects(campaign_id: str, run_id: Optional[str] = None) -> dict[st
     conn = db.connect()
     try:
         try:
-            plan = ingest.plan_add_to_campaign(conn, load_config(), campaign_id, run_id=run_id, all_cached=not run_id)
+            plan = ingest.plan_add_to_campaign(conn, load_config(), campaign_id, run_id=run_id, all_cached=not run_id,
+                                               preview=True)
         except ingest.AddProspectsError as exc:
             raise HTTPException(exc.status, str(exc))
         return _plan_view(plan)
@@ -845,8 +871,8 @@ def analytics(campaign_id: str = "all") -> dict[str, Any]:
             campaigns = [campaign]
             items = db.list_items(conn, campaign_id=campaign_id)
 
-        domains = list({i.research_domain for i in items})
-        prospects_by_domain = db.prospects_by_domain(conn, domains)
+        domains = sorted({i.research_domain for i in items})
+        prospects_by_domain = {p.research_domain: p for p in db.prospect_cards(conn, domains=domains)}
         return _aggregate_analytics(campaigns, items, prospects_by_domain)
     finally:
         conn.close()
@@ -924,8 +950,8 @@ def list_bookings(
         entries: list[dict[str, Any]] = []
         if items:
             campaigns_by_id = {c.campaign_id: c for c in db.list_campaigns(conn)}
-            domains = list({i.research_domain for i in items})
-            prospects_by_domain = db.prospects_by_domain(conn, domains)
+            domains = sorted({i.research_domain for i in items})
+            prospects_by_domain = {p.research_domain: p for p in db.prospect_cards(conn, domains=domains)}
 
             for item in items:
                 campaign = campaigns_by_id.get(item.campaign_id)
@@ -1004,7 +1030,7 @@ def list_bookings(
                 reverted_item = db.get_item(conn, cal_event.item_id)
                 reverted_campaign = db.list_campaigns(conn) if reverted_item else []
                 campaign = next((c for c in reverted_campaign if c.campaign_id == reverted_item.campaign_id), None) if reverted_item else None
-                prospect = db.prospects_by_domain(conn, [reverted_item.research_domain]).get(reverted_item.research_domain) if reverted_item else None
+                prospect = next(iter(db.prospect_cards(conn, domains=[reverted_item.research_domain])), None) if reverted_item else None
                 entries.append({
                     "item_id": reverted_item.item_id if reverted_item else None,
                     "campaign_id": reverted_item.campaign_id if reverted_item else None,
@@ -1164,7 +1190,10 @@ def campaign_items(campaign_id: str) -> list[dict[str, Any]]:
     conn = db.connect()
     try:
         items = db.list_items(conn, campaign_id=campaign_id)
-        prospects = db.prospects_by_domain(conn, sorted({i.research_domain for i in items}))
+        # Only an unsent card is judged against its company (`_recipient_view` answers {} for every other stage), so
+        # the full research records of cards already sent are not read.
+        prospects = db.prospects_by_domain(
+            conn, sorted({i.research_domain for i in items if i.stage in ("needs_review", "pending")}))
         moves = db.pending_moves_by_item(conn, [i.item_id for i in items if i.stage == "pending"])
         # Only a held draft someone has edited needs its history to say whether personalization is
         # still what holds it; every other item is read without it.
@@ -2067,11 +2096,11 @@ async def job_progress_ws(websocket: WebSocket, job_id: str) -> None:
             await websocket.close(code=4404)
             return
         while True:
-            snap = job_status(job_id)
+            snap = await asyncio.to_thread(job_status, job_id)
             await websocket.send_text(json.dumps(snap))
             if snap["status"] in ("done", "error"):
                 return
-            await asyncio.sleep(1)
+            await asyncio.sleep(3)
 
     queue: asyncio.Queue = asyncio.Queue()
     job.subscribers.append(queue)

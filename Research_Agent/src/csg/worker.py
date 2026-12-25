@@ -6,19 +6,29 @@ import asyncio
 import logging
 import os
 import threading
+import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import FastAPI, HTTPException
 
-from . import db, jobs
+from . import db, db_usage, jobs
 from . import api as research_api
 from . import gemini_queue
 from .diagnostics import DEFAULT_WORKER_VERSION, log_event, worker_version
 
 logger = logging.getLogger("csg.worker")
+# How often the queue is asked for work. Every scan is a database request, so an idle worker asks less often: at the
+# short interval while there is (or has just been) work, at the idle one after IDLE_AFTER_SECONDS without any.
 POLL_INTERVAL_SECONDS = float(os.environ.get("RESEARCH_WORKER_POLL_SECONDS", "5"))
+IDLE_POLL_INTERVAL_SECONDS = float(os.environ.get("RESEARCH_WORKER_IDLE_POLL_SECONDS", "30"))
+IDLE_AFTER_SECONDS = float(os.environ.get("RESEARCH_WORKER_IDLE_AFTER_SECONDS", "120"))
+# /readyz is probed every few seconds. A database answer this recent is still an answer; an older one is asked again.
+READY_EVIDENCE_SECONDS = 90.0
+# A queue scan proves the database answers but not that the Gemini scheduler's own row is there, so that is still
+# checked now and then even while scans succeed.
+SCHEDULER_RECHECK_SECONDS = 900.0
 WORKER_ENABLED = os.environ.get("RESEARCH_WORKER_ENABLED", "true").lower() not in {"0", "false", "no"}
 WORKER_IMPLEMENTATION = DEFAULT_WORKER_VERSION
 _WORKER_ID = jobs.worker_id()
@@ -26,14 +36,44 @@ _STOP = threading.Event()
 _STARTED = False
 _ACTIVE_JOB_ID: str | None = None
 _LAST_SCAN_AT: str | None = None
+_SCAN_CONN: Any = None                       # one client for every scan, dropped after a failure
+_LAST_SCAN_OK: float | None = None           # time.monotonic() of the last scan that got an answer
+_LAST_SCHEDULER_OK: float | None = None      # ... and of the last successful scheduler check
+
+
+def _close_scan_conn() -> None:
+    global _SCAN_CONN
+    conn, _SCAN_CONN = _SCAN_CONN, None
+    if conn is not None:
+        conn.close()
 
 
 def _recoverable_rows() -> list[dict[str, Any]]:
-    conn = db.connect()
+    global _SCAN_CONN
+    if _SCAN_CONN is None:
+        _SCAN_CONN = db.connect()
     try:
-        return jobs.recoverable(conn)
-    finally:
-        conn.close()
+        return jobs.recoverable(_SCAN_CONN)
+    except Exception:
+        _close_scan_conn()
+        raise
+
+
+def _poll_delay(last_activity: float, now: float) -> float:
+    """Seconds until the next scan. Never shorter than the working interval, even if the idle one is set below it."""
+    if now - last_activity < IDLE_AFTER_SECONDS:
+        return POLL_INTERVAL_SECONDS
+    return max(POLL_INTERVAL_SECONDS, IDLE_POLL_INTERVAL_SECONDS)
+
+
+async def _wait(seconds: float) -> None:
+    """Sleep, but notice a shutdown within a second: a long idle wait must not hold up the container's stop."""
+    deadline = time.monotonic() + seconds
+    while not _STOP.is_set():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        await asyncio.sleep(min(1.0, remaining))
 
 
 def _dispatch(row: dict[str, Any]) -> None:
@@ -97,30 +137,39 @@ def _dispatch(row: dict[str, Any]) -> None:
 
 
 async def _worker_loop() -> None:
-    global _LAST_SCAN_AT
+    global _LAST_SCAN_AT, _LAST_SCAN_OK, _LAST_SCHEDULER_OK
     if not WORKER_ENABLED:
         log_event("worker_disabled", worker_id=_WORKER_ID)
         return
-    log_event("worker_started", worker_id=_WORKER_ID, poll_interval_seconds=POLL_INTERVAL_SECONDS)
+    log_event("worker_started", worker_id=_WORKER_ID, poll_interval_seconds=POLL_INTERVAL_SECONDS,
+              idle_poll_interval_seconds=IDLE_POLL_INTERVAL_SECONDS)
+    last_activity = time.monotonic()
     while not _STOP.is_set():
         try:
             rows = await asyncio.to_thread(_recoverable_rows)
             _LAST_SCAN_AT = datetime.now(timezone.utc).isoformat()
+            _LAST_SCAN_OK = time.monotonic()
             for row in rows:
                 if _STOP.is_set():
                     break
-                await asyncio.to_thread(_dispatch, row)
+                try:
+                    await asyncio.to_thread(_dispatch, row)
+                finally:
+                    last_activity = time.monotonic()
         except Exception:
+            _LAST_SCAN_OK = _LAST_SCHEDULER_OK = None   # readiness must ask for itself, not lean on an earlier answer
             logger.exception("Research worker scan failed")
             log_event("worker_scan_error", worker_id=_WORKER_ID)
-        await asyncio.sleep(POLL_INTERVAL_SECONDS)
+        await _wait(_poll_delay(last_activity, time.monotonic()))
+    _close_scan_conn()
     log_event("worker_stopping", worker_id=_WORKER_ID, active_job_id=_ACTIVE_JOB_ID)
 
 
 @asynccontextmanager
 async def _lifespan(_: FastAPI):
-    global _STARTED
+    global _STARTED, _LAST_SCAN_OK, _LAST_SCHEDULER_OK
     _STOP.clear()
+    _LAST_SCAN_OK = _LAST_SCHEDULER_OK = None
     _STARTED = True
     task = asyncio.create_task(_worker_loop())
     try:
@@ -153,18 +202,31 @@ def healthz() -> dict[str, Any]:
         ),
         "active_job_id": _ACTIVE_JOB_ID,
         "last_scan_at": _LAST_SCAN_AT,
+        "database_usage": {k: v for k, v in db_usage.snapshot().items() if k != "tables"},
     }
+
+
+def _recently_confirmed(now: float) -> bool:
+    """The database answered within READY_EVIDENCE_SECONDS (a scan or a check), and the scheduler itself was seen
+    within SCHEDULER_RECHECK_SECONDS. Nothing is assumed before the first real check."""
+    if _LAST_SCHEDULER_OK is None or now - _LAST_SCHEDULER_OK > SCHEDULER_RECHECK_SECONDS:
+        return False
+    return now - max(_LAST_SCHEDULER_OK, _LAST_SCAN_OK or 0.0) <= READY_EVIDENCE_SECONDS
 
 
 @app.get("/readyz")
 def readyz() -> dict[str, str]:
+    global _LAST_SCHEDULER_OK
     if not _STARTED or _STOP.is_set():
         raise HTTPException(status_code=503, detail="worker is not ready")
     if WORKER_ENABLED:
         if not gemini_queue.uses_shared_scheduler():
             raise HTTPException(status_code=503, detail="shared Gemini scheduler is not configured")
+        if _recently_confirmed(time.monotonic()):
+            return {"status": "ready"}
         try:
             gemini_queue.scheduler_status()
+            _LAST_SCHEDULER_OK = time.monotonic()
         except gemini_queue.GeminiQueueUnavailable as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
     return {"status": "ready" if WORKER_ENABLED else "paused"}

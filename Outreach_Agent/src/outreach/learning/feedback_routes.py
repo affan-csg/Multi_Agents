@@ -82,7 +82,7 @@ def feedback_items(limit: int = 100) -> list[dict[str, Any]]:
     try:
         by_item = snapshots.by_item(snapshots.list_snapshots(conn)) if snapshots.table_available(conn) else {}
         items = {i["item_id"]: i for i in conn.select("outreach_items")}
-        prospects = {p["research_domain"]: p for p in conn.select("prospects")}
+        prospects = {p["research_domain"]: p for p in conn.select("prospects", select=db.PROSPECT_FACTS)}
         rows = []
         for item_id, snaps in by_item.items():
             item = items.get(item_id)
@@ -143,7 +143,7 @@ def feedback_patterns() -> dict[str, Any]:
         by_item = snapshots.by_item(snapshots.list_snapshots(conn)) if available else {}
         pairs = edit_insights.edit_pairs(conn, by_item) if available else []
         table = edit_insights.pattern_table(pairs)
-        prospects = {p["research_domain"]: p for p in conn.select("prospects")}
+        prospects = {p["research_domain"]: p for p in conn.select("prospects", select=db.PROSPECT_FACTS)}
         human_rows, ai_rows = [], []
         for item_id, snaps in by_item.items():
             if snapshots.is_synthetic(snaps[-1]["research_domain"]):

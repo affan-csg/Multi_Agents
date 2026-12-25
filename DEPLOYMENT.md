@@ -304,6 +304,26 @@ Each agent uses its own Supabase project. For each project:
 
 Every route except `/auth/login`, `/healthz`, the Cloud Scheduler trigger, and the Calendly webhooks needs the dashboard token.
 
+## Supabase usage
+
+The Free Plan allows, per organisation and month, 5 GB of egress (what the databases answer), 1 GB of log ingestion (roughly one line per request) and 0.5 GB per database. Work costs little of it; repeated reads do. What keeps usage low, and what may be tuned:
+
+| What repeats | Cost when idle | Setting |
+|---|---|---|
+| Research worker looking for jobs | 1 request every 30 s; every 5 s for 2 minutes after any work | `RESEARCH_WORKER_POLL_SECONDS` (5), `RESEARCH_WORKER_IDLE_POLL_SECONDS` (30), `RESEARCH_WORKER_IDLE_AFTER_SECONDS` (120) |
+| Worker `/readyz` probe | None while the scan succeeds, plus one scheduler check every 15 minutes | none; a database that stops answering is reported within 90 s |
+| API looking for Outreach jobs to recover | 1 request a minute while an instance is up | none; a new job starts at once and does not wait for it |
+| Automation cycle | About 16 requests, no company record when nothing is unsent | the sync interval on the Campaigns page |
+| An open page watching a run | 1 small request every 3 s, shared by all viewers of one server, and a status read every 15 s | none |
+
+A run started while the worker is idle begins up to 30 seconds later than before.
+
+**Watching it.** Each process prints one JSON line an hour (`message: "supabase_usage"`) with its requests, bytes, costliest tables and, after an hour, a projected month; the severity is `WARNING` from 60% of a limit. In Cloud Logging: `jsonPayload.message="supabase_usage"`. The Research Usage page shows the API server's own numbers, and the worker's `/healthz` carries its totals. These are counts of one process since it started, not the bill: the authority is Supabase → Organization → Usage. No warning ever pauses research, sending or replies.
+
+**After a deploy that touches database code**, compare one full day in Supabase's usage charts with the day before. An idle day should stay under about 50 MB of egress and 10,000 requests.
+
+`research_diagnostic_events` holds old `job_status_read` rows written by earlier versions. Nothing writes them any more and nothing reads them; they are kept until a person decides otherwise.
+
 ## Scaling considerations
 
 - **Research discovery** (`csg discover`) can be long-running and memory-intensive; consider async job processing if runs grow large.

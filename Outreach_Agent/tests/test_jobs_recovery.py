@@ -75,9 +75,7 @@ def test_recovery_scan_fails_closed_for_stale_send_job(monkeypatch):
 
     class ScanConn:
         def select(self, table, **params):
-            if params.get("status") == "eq.running":
-                return [job_row]
-            return []
+            return [job_row] if "status.eq.running" in params.get("or", "") else []
 
         def update(self, table, data, **filters):
             updates.append((data, filters))

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useCachedFetch, invalidate, patchPrefix } from "./hooks/useCachedFetch";
 import {
   researchApi,
@@ -58,7 +58,9 @@ function App() {
   const [apiStatus, setApiStatus] = useState<Record<string, boolean | null>>({ research: null, outreach: null });
 
   const [regions, setRegions] = useState<RegionOptions | null>(null);
-  const [runs, setRuns] = useState<RunSummary[]>([]);
+  // The one run list every page shares (same key): refetched after a job, a rename or a delete invalidates it.
+  const { data: runsData, error: runsError } = useCachedFetch<RunSummary[]>("research-runs", () => researchApi.listRuns());
+  const runs = useMemo(() => runsData ?? [], [runsData]);
 
   const { data: campaignsData } = useCachedFetch<Campaign[]>("campaigns", () => outreachApi.listCampaigns());
   const campaigns = campaignsData ?? [];
@@ -123,13 +125,6 @@ function App() {
 
   useEffect(() => {
     researchApi.regions().then(setRegions).catch(() => {});
-    researchApi
-      .listRuns()
-      .then((list) => {
-        setRuns(list);
-        setApiStatus((s) => ({ ...s, research: true }));
-      })
-      .catch(() => setApiStatus((s) => ({ ...s, research: false })));
     // Outreach has no lightweight "am I up" route of its own yet -- listing
     // campaigns doubles as the health check, same as Research's listRuns().
     outreachApi
@@ -139,6 +134,12 @@ function App() {
     refreshSaved("all");
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Reading the run list doubles as Research's health check.
+  useEffect(() => {
+    if (runsError) setApiStatus((s) => ({ ...s, research: false }));
+    else if (runsData) setApiStatus((s) => ({ ...s, research: true }));
+  }, [runsData, runsError]);
 
   async function toggleSave(domain: string) {
     const isSaved = savedDomains.has(domain);
@@ -183,7 +184,6 @@ function App() {
       if (snap.status === "done" || snap.status === "error" || snap.status === "cancelled" || snap.status === "quota_blocked") {
         setCancellingJobId((current) => current === jobId ? null : current);
         if (snap.run_id && snap.kind === "discover") setScopeRun(snap.run_id);
-        researchApi.listRuns().then(setRuns).catch(() => {});
         // discover/qualify/contacts all change data the cache is holding
         // stale copies of (new/rescored companies, qualification status,
         // new contacts) -- invalidate broadly rather than tracking exactly

@@ -1,7 +1,8 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { Icon, type IconName } from "./ui";
 import type { Route } from "../router";
 import { outreachApi } from "../agents/outreach";
+import { useCachedFetch } from "../hooks/useCachedFetch";
 
 interface NavItem {
   route: Route;
@@ -17,11 +18,7 @@ interface NavSection {
 }
 
 function useSections(): NavSection[] {
-  const [prospectCount, setProspectCount] = useState<number | null>(null);
-
-  useEffect(() => {
-    outreachApi.listProspects().then((list) => setProspectCount(list.length)).catch(() => {});
-  }, []);
+  const { data: prospectCount } = useCachedFetch<number>("prospects:count", () => outreachApi.countProspects());
 
   return [
     {

@@ -263,7 +263,7 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
   } = useCachedFetch<OutreachItem[]>(`campaign-items:${campaignId}`, () => outreachApi.campaignItems(campaignId));
   const items = itemsData ?? [];
 
-  const { data: prospectsData } = useCachedFetch<ImportedProspect[]>("prospects", () => outreachApi.listProspects());
+  const { data: prospectsData } = useCachedFetch<ImportedProspect[]>("prospects:cards", () => outreachApi.listProspectCards());
   const prospectByDomain = new Map((prospectsData ?? []).map((p) => [p.research_domain, p]));
 
   useEffect(() => {

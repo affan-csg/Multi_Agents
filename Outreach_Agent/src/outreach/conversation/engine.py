@@ -31,6 +31,7 @@ other forty-nine from being processed.
 from __future__ import annotations
 
 import hashlib
+import logging
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -45,6 +46,7 @@ from ..models import (
     HUMAN_REPLY_INTENTS,
     ConversationMessage,
     ConversationSettings,
+    FollowupAttempt,
     OutreachEvent,
     OutreachItem,
     ReplyIntent,
@@ -53,6 +55,8 @@ from ..models import (
 from . import classifier, followup, inbox, matcher, responder
 from .inbox import InboundEmail, InboxError
 from .settings import get_settings, is_enabled
+
+logger = logging.getLogger("outreach.conversation")
 
 # Who the audit trail credits for this agent's moves. Distinct from "system"
 # (the Outreach Agent) and "user", so outreach_events can always answer which
@@ -166,7 +170,7 @@ def _advance(
 
 
 def _load_threads(conn: SupabaseConn, items: list[OutreachItem]) -> dict[str, list[ConversationMessage]]:
-    return {item.item_id: db.list_conversation_messages(conn, item.item_id) for item in items}
+    return db.conversation_threads(conn, [item.item_id for item in items])
 
 
 def _store_inbound(
@@ -330,7 +334,12 @@ def _has_booking(conn: SupabaseConn, item: OutreachItem) -> bool:
 def _build_context(
     conn: SupabaseConn, item: OutreachItem, thread: list[ConversationMessage],
 ) -> followup.FollowupContext:
-    attempts = db.list_followup_attempts(conn, item.item_id)
+    return _context(item, thread, db.list_followup_attempts(conn, item.item_id), _has_booking(conn, item))
+
+
+def _context(
+    item: OutreachItem, thread: list[ConversationMessage], attempts: list[FollowupAttempt], has_booking: bool,
+) -> followup.FollowupContext:
     sent = [a for a in attempts if a.status == "sent"]
     intents = {
         (m.intent or "unclassified") for m in thread if m.direction == "inbound"
@@ -341,12 +350,68 @@ def _build_context(
     )
     return followup.FollowupContext(
         inbound_intents=intents,
-        has_booking=_has_booking(conn, item),
+        has_booking=has_booking,
         last_followup_sent_at=last_outbound,
         followups_sent=max(len(sent), item.followup_count),
         attempt_status={a.followup_number: a.status for a in attempts},
         attempt_failures={a.followup_number: a.attempts for a in attempts if a.status == "failed"},
     )
+
+
+@dataclass
+class _Overview:
+    """Every item's thread (without the texts), follow-up ledger and bookings, read once for the whole campaign.
+
+    It answers ONE question: is there anything to do for this item at all? It never authorizes anything. An item with
+    something due is then locked and read again exactly as before (`_process_followup`, `_presend_check`)."""
+
+    threads: dict[str, list[ConversationMessage]]
+    attempts: dict[str, list[FollowupAttempt]]
+    booked_items: set[str]
+    booked_emails: set[str]
+
+    def nothing_due(self, item: OutreachItem, settings: ConversationSettings, now: datetime) -> bool:
+        """True only when `_process_followup` would leave this item untouched. In doubt, False."""
+        try:
+            return self._nothing_due(item, settings, now)
+        except Exception:        # the full check meets the same problem and reports it on this item alone
+            return False
+
+    def _nothing_due(self, item: OutreachItem, settings: ConversationSettings, now: datetime) -> bool:
+        thread, attempts = self.threads.get(item.item_id), self.attempts.get(item.item_id)
+        if thread is None or attempts is None:
+            return False
+        if any(a.status == "drafted" and a.message_id and self._draft_may_have_gone(a.message_id, thread) for a in attempts):
+            return False
+        # The same two spellings `_has_booking` looks for.
+        emails = {item.to_email, (item.to_email or "").strip().lower()} - {None, ""}
+        ctx = _context(item, thread, attempts, item.item_id in self.booked_items or bool(emails & self.booked_emails))
+        if ctx.followups_sent > item.followup_count:
+            return False
+        return followup.next_action(item, settings, ctx, now=now).kind == "none"
+
+    @staticmethod
+    def _draft_may_have_gone(message_id: str, thread: list[ConversationMessage]) -> bool:
+        message = next((m for m in thread if m.message_id == message_id), None)
+        return message is None or bool(not message.draft_pending and message.sent_at)
+
+
+def _overview(conn: SupabaseConn, items: list[OutreachItem]) -> Optional[_Overview]:
+    """None when it cannot be read: every item is then checked one by one, as if there were no overview."""
+    ids = [i.item_id for i in items]
+    try:
+        # A list of bookings cut short by the server's row cap can only miss one, which makes an item look due and
+        # sends it to the full check; it can never hide an item.
+        bookings = conn.select("calendly_events", select="item_id,invitee_email")
+        return _Overview(
+            threads=db.conversation_threads(conn, ids, bodies=False),
+            attempts=db.followup_attempts_by_item(conn, ids),
+            booked_items={b["item_id"] for b in bookings if b.get("item_id")},
+            booked_emails={b["invitee_email"] for b in bookings if b.get("invitee_email")},
+        )
+    except Exception:
+        logger.exception("conversation: could not read the campaign overview; checking every item on its own")
+        return None
 
 
 def _presend_check(
@@ -668,6 +733,13 @@ def tick(
             continue
 
         result.matched += 1
+        # Every cycle re-reads the last days of mail, so most messages are already on file: those need no lock and
+        # no lookup. A received message is never removed from a thread, so "on file" cannot become untrue.
+        if email_in.message_id and any(
+            m.provider_message_id == email_in.message_id for m in threads.get(item.item_id, [])
+        ):
+            result.duplicates += 1
+            continue
         stale_before = now - _LOCK_STALE_AFTER
         if not db.claim_conversation_lock(conn, item.item_id, stale_before=stale_before):
             result.skipped_locked += 1
@@ -701,7 +773,11 @@ def tick(
 
     # Re-read items: the inbound pass above may have moved several of them,
     # and a card that just received a reply must not then be followed up.
-    for item in db.list_conversation_items(conn, campaign_id, CONVERSATION_STAGES):
+    items = db.list_conversation_items(conn, campaign_id, CONVERSATION_STAGES)
+    overview = _overview(conn, items)
+    for item in items:
+        if overview is not None and overview.nothing_due(item, settings, now):
+            continue
         stale_before = now - _LOCK_STALE_AFTER
         if not db.claim_conversation_lock(conn, item.item_id, stale_before=stale_before):
             result.skipped_locked += 1

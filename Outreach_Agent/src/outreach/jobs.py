@@ -42,10 +42,7 @@ def create(
                 return rows[0]
     insert = getattr(conn, "insert", None)
     if callable(insert):
-        result = conn.insert(TABLE, [row])
-        if result:
-            result[0]["_created"] = True
-            return result[0]
+        conn.insert(TABLE, [row])
     row["_created"] = True
     return row
 
@@ -56,13 +53,13 @@ def get(conn: SupabaseConn, job_id: str) -> Optional[dict[str, Any]]:
 
 
 def recoverable(conn: SupabaseConn, limit: int = 50) -> list[dict[str, Any]]:
-    now = utcnow()
-    pending = conn.select(TABLE, status="eq.pending", order="created_at.asc", limit=limit)
-    stale = conn.select(
-        TABLE, status="eq.running", lease_until=f"lt.{_iso(now)}",
-        order="lease_until.asc", limit=limit,
-    )
-    return [*pending, *stale]
+    """Pending jobs, then running ones whose lease has lapsed, oldest first. One request: the scan repeats all day.
+    It only finds candidates; `claim` re-checks the condition atomically before any work starts."""
+    now = _iso(utcnow())
+    rows = conn.select(TABLE, **{"or": f'(status.eq.pending,and(status.eq.running,lease_until.lt."{now}"))'},
+                       order="created_at.asc", limit=2 * limit)
+    return ([r for r in rows if r.get("status") == "pending"]
+            + sorted((r for r in rows if r.get("status") == "running"), key=lambda r: str(r.get("lease_until") or "")))
 
 
 def claim(conn: SupabaseConn, job_id: str, worker_id: str) -> bool:

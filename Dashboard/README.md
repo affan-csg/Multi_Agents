@@ -191,6 +191,10 @@ form disables re-selecting a run that already has one (checked against the
 already-loaded campaign list, not a new API constraint), with the Test
 Campaign option exempted since it's never tied to a run.
 
+## Requests
+
+Every request here is at least one database read. `useCachedFetch` keeps one answer per key and joins requests for the same key that are under way (`fetchShared`), so use the **same key** for the same data (`research-runs`, `prospects:count`); `invalidate` after a change also discards answers asked for before it, and takes the whole family (`invalidate("prospects")` covers the list, the board's cards and the counts). For a number, ask for the count (`outreachApi.countProspects`), not the list. `JobMonitor` polls every 15 seconds while its socket delivers and every 3 seconds as soon as it goes quiet for 20.
+
 ## Tests
 
 ```

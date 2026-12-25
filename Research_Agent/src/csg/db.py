@@ -25,7 +25,7 @@ from typing import Any, Iterable, Optional
 import httpx
 from dotenv import load_dotenv
 
-from . import recipients
+from . import db_usage, recipients
 from .config import PROJECT_ROOT
 from .dedupe import normalize_domain
 from .diagnostics import log_event
@@ -77,6 +77,10 @@ def _supabase_headers(api_key: str) -> dict[str, str]:
     return headers
 
 
+# What `update_returning` reports a matched row by. A job row can carry a run's whole result.
+_KEY_COLUMN = {"agent_jobs": "job_id"}
+
+
 class SupabaseConn:
     """Thin PostgREST client. One instance per `connect()` call; safe to
     reuse across the lifetime of a CLI command the way the old
@@ -98,6 +102,7 @@ class SupabaseConn:
 
     # -- low-level helpers --------------------------------------------------
     def _check(self, r: httpx.Response) -> httpx.Response:
+        db_usage.observe(r)
         if r.status_code >= 400:
             raise SupabaseError(f"{r.request.method} {r.request.url} -> {r.status_code}: {r.text}")
         return r
@@ -106,16 +111,16 @@ class SupabaseConn:
         r = self._check(self._client.get(f"/{table}", params=params))
         return r.json()
 
-    def upsert(self, table: str, rows: list[dict[str, Any]], on_conflict: str) -> list[dict[str, Any]]:
+    def upsert(self, table: str, rows: list[dict[str, Any]], on_conflict: str) -> None:
+        """Insert or merge. The stored rows are not sent back: a company is tens of KB and no caller reads them."""
         if not rows:
-            return []
-        r = self._check(self._client.post(
+            return
+        self._check(self._client.post(
             f"/{table}",
             params={"on_conflict": on_conflict},
-            headers={"Prefer": "resolution=merge-duplicates,return=representation"},
+            headers={"Prefer": "resolution=merge-duplicates,return=minimal"},
             json=rows,
         ))
-        return r.json()
 
     def insert_if_absent(self, table: str, rows: list[dict[str, Any]], on_conflict: str) -> list[dict[str, Any]]:
         """Atomic insert-or-skip (ON CONFLICT DO NOTHING). Returns ONLY the
@@ -132,11 +137,15 @@ class SupabaseConn:
         return r.json()
 
     def update(self, table: str, data: dict[str, Any], **filters: Any) -> None:
-        self._check(self._client.patch(f"/{table}", params=filters, json=data))
+        self._check(self._client.patch(
+            f"/{table}", params=filters, headers={"Prefer": "return=minimal"}, json=data))
 
     def update_returning(self, table: str, data: dict[str, Any], **filters: Any) -> list[dict[str, Any]]:
+        """A conditional PATCH that reports WHICH rows it matched (none = the condition did not hold). For the tables
+        in `_KEY_COLUMN` each row comes back as its key only, which is all a claim or a lease needs to know."""
+        key = _KEY_COLUMN.get(table)
         r = self._check(self._client.patch(
-            f"/{table}", params=filters,
+            f"/{table}", params={**filters, "select": key} if key else filters,
             headers={"Prefer": "return=representation"}, json=data,
         ))
         return r.json() if r.content else []
@@ -1355,6 +1364,112 @@ def latest_research_run(conn: SupabaseConn, domain: str, derived_prefix: str) ->
                  if r.get("run_id") and not r["run_id"].startswith(derived_prefix)), None)
 
 
+# What decides whether a saved research attempt is stalled, asked for by name. A checkpoint's payload is the whole
+# company as researched (tens to hundreds of KB) and a run also holds one per official-site read and per model reply;
+# only these few fields of the ``enrich:`` ones are ever looked at.
+_STAGE_METRICS = "payload->company->research_outcomes->_metrics->stage_metrics"
+# The stages of one attempt are read by position, only their name and reason (each also carries its replies' details).
+# An attempt has four stages, two follow-ups and at most a few more; one with more than this is read again in full.
+_STAGE_SLOTS = 12
+_STALL_COLUMNS = ",".join([
+    "job_id,checkpoint_key,status,updated_at,reason:payload->reason,completeness_status:payload->completeness->status",
+    *(f"{count}:payload->completeness->counts->{count}" for count in ("verified", "model_reported")),
+    *(f"stage{i}:{_STAGE_METRICS}->{i}->stage,reason{i}:{_STAGE_METRICS}->{i}->reason" for i in range(_STAGE_SLOTS)),
+    f"more:{_STAGE_METRICS}->{_STAGE_SLOTS}->stage",
+])
+_STALL_COLUMNS_FULL = "job_id,checkpoint_key,status,payload,updated_at"
+_STALL_PAGE = 1000
+
+
+def _enrich_checkpoints(conn: SupabaseConn, job_filter: str) -> list[dict[str, Any]]:
+    """The ``enrich:`` checkpoints of the jobs matching ``job_filter`` (a PostgREST condition on ``job_id``), without
+    the research they carry. Where the database cannot project inside the payload, the whole payload is read."""
+    for columns in (_STALL_COLUMNS, _STALL_COLUMNS_FULL):
+        rows: list[dict[str, Any]] = []
+        try:
+            while True:
+                page = conn.select(
+                    "agent_job_checkpoints", job_id=job_filter, checkpoint_key=f"like.{_ENRICH_CHECKPOINT_PREFIX}*",
+                    select=columns, order="job_id.asc,checkpoint_key.asc", limit=_STALL_PAGE, offset=len(rows),
+                )
+                rows.extend(page)
+                if len(page) < _STALL_PAGE:
+                    return rows if columns == _STALL_COLUMNS_FULL else [_with_stages(conn, r) for r in rows]
+        except SupabaseError:
+            if columns == _STALL_COLUMNS_FULL:
+                raise
+    return []  # pragma: no cover - the loop returns or raises
+
+
+def _with_stages(conn: SupabaseConn, row: dict[str, Any]) -> dict[str, Any]:
+    """A light checkpoint row with its values put back where `_checkpoint_is_stalled` looks for them."""
+    counts = {k: v for k in ("verified", "model_reported") if (v := row.pop(k, None)) is not None}
+    row["completeness"] = {"status": row.pop("completeness_status", None) or "", "counts": counts}
+    stages = [{"stage": row.pop(f"stage{i}", None), "reason": row.pop(f"reason{i}", None)} for i in range(_STAGE_SLOTS)]
+    if row.pop("more", None) is not None:
+        found = conn.select("agent_job_checkpoints", job_id=f"eq.{row['job_id']}",
+                            checkpoint_key=f"eq.{row['checkpoint_key']}", select=f"stage_metrics:{_STAGE_METRICS}")
+        stages = (found[0].get("stage_metrics") if found else None) or stages
+    row["stage_metrics"] = [s for s in stages if s.get("stage")]
+    return row
+
+
+def _checkpoint_is_stalled(checkpoint: dict[str, Any], job_status: str) -> bool:
+    """Whether a company's newest research attempt left work that a resume should do again."""
+    from .discovery.research import is_field_level_enrichment_reason, operational_stage_failures
+
+    if "payload" in checkpoint:
+        payload = checkpoint.get("payload") or {}
+        outcomes = (payload.get("company") or {}).get("research_outcomes")
+    else:
+        payload = checkpoint
+        outcomes = {"_metrics": {"stage_metrics": checkpoint.get("stage_metrics")}}
+    status = checkpoint.get("status")
+    reason = payload.get("reason")
+    operational = (bool(reason) and not is_field_level_enrichment_reason(reason)) or bool(
+        operational_stage_failures(outcomes))
+    completeness = payload.get("completeness") or {}
+    completeness_status = completeness.get("status", "")
+    counts = completeness.get("counts") or {}
+    verified = counts.get("verified", -1)
+    if verified == 0:
+        verified = counts.get("model_reported", 0)
+    # A done checkpoint with zero verified evidence and an incomplete
+    # summary is research that finished but produced nothing useful.
+    # It must be resumable so a later attempt can try again.
+    zero_evidence_incomplete = (
+        status == "done"
+        and not reason
+        and verified == 0
+        and completeness_status in {
+            "needs_review", "research_incomplete", "partial",
+        }
+    )
+    return bool(
+        status == "queued"
+        or (status == "failed" and (operational or not reason))
+        or (status == "done" and operational)
+        or (status == "started" and job_status in {"done", "error", "cancelled"})
+        or zero_evidence_incomplete
+    )
+
+
+def _stalled_from_checkpoints(jobs: list[dict[str, Any]],
+                              checkpoints: dict[str, list[dict[str, Any]]]) -> Optional[list[str]]:
+    """The stalled domains of one run, from its jobs (newest first) and their checkpoints. None when the run has no
+    research checkpoint at all (an older run)."""
+    latest: dict[str, tuple[dict[str, Any], str]] = {}
+    for job in jobs:
+        for checkpoint in checkpoints.get(job.get("job_id") or "", []):
+            key = checkpoint.get("checkpoint_key") or ""
+            if key.startswith(_ENRICH_CHECKPOINT_PREFIX):
+                latest.setdefault(key.removeprefix(_ENRICH_CHECKPOINT_PREFIX), (checkpoint, job.get("status", "")))
+    if not latest:
+        return None
+    return sorted(domain for domain, (checkpoint, status) in latest.items()
+                  if _checkpoint_is_stalled(checkpoint, status))
+
+
 def stalled_companies(conn: SupabaseConn, run_id: str) -> list[str]:
     """Return domains whose latest enrichment checkpoint records a failure.
 
@@ -1367,62 +1482,36 @@ def stalled_companies(conn: SupabaseConn, run_id: str) -> list[str]:
         "agent_jobs", run_id=f"eq.{run_id}",
         select="job_id,status,created_at", order="created_at.desc", limit=1000,
     )
-    latest: dict[str, tuple[dict[str, Any], str]] = {}
-    found_checkpoints = False
-    for job in jobs:
-        job_id = job.get("job_id")
-        if not job_id:
-            continue
-        checkpoints = conn.select(
-            "agent_job_checkpoints", job_id=f"eq.{job_id}",
-            select="checkpoint_key,status,payload,updated_at",
-            order="updated_at.desc", limit=10000,
-        )
-        for checkpoint in checkpoints:
-            key = checkpoint.get("checkpoint_key") or ""
-            if not key.startswith("enrich:"):
-                continue
-            found_checkpoints = True
-            domain = key.removeprefix("enrich:")
-            latest.setdefault(domain, (checkpoint, job.get("status", "")))
+    checkpoints = {job["job_id"]: _enrich_checkpoints(conn, f"eq.{job['job_id']}")
+                   for job in jobs if job.get("job_id")}
+    stalled = _stalled_from_checkpoints(jobs, checkpoints)
+    return _stalled_without_checkpoints(conn, run_id) if stalled is None else stalled
 
-    if found_checkpoints:
-        failed = []
-        from .discovery.research import is_field_level_enrichment_reason, operational_stage_failures
 
-        for domain, (checkpoint, job_status) in latest.items():
-            status = checkpoint.get("status")
-            payload = checkpoint.get("payload") or {}
-            reason = payload.get("reason")
-            operational = (bool(reason) and not is_field_level_enrichment_reason(reason)) or bool(
-                operational_stage_failures((payload.get("company") or {}).get("research_outcomes")))
-            completeness = payload.get("completeness") or {}
-            completeness_status = completeness.get("status", "")
-            counts = completeness.get("counts") or {}
-            verified = counts.get("verified", -1)
-            if verified == 0:
-                verified = counts.get("model_reported", 0)
-            # A done checkpoint with zero verified evidence and an incomplete
-            # summary is research that finished but produced nothing useful.
-            # It must be resumable so a later attempt can try again.
-            zero_evidence_incomplete = (
-                status == "done"
-                and not reason
-                and verified == 0
-                and completeness_status in {
-                    "needs_review", "research_incomplete", "partial",
-                }
-            )
-            if (
-                status == "queued"
-                or (status == "failed" and (operational or not reason))
-                or (status == "done" and operational)
-                or (status == "started" and job_status in {"done", "error", "cancelled"})
-                or zero_evidence_incomplete
-            ):
-                failed.append(domain)
-        return sorted(failed)
+def stalled_by_run(conn: SupabaseConn, run_ids: list[str]) -> dict[str, list[str]]:
+    """``stalled_companies`` for several runs at once (the run list), in a few batched reads instead of one per run
+    and one per job."""
+    wanted = list(dict.fromkeys(r for r in run_ids if r))
+    jobs_of: dict[str, list[dict[str, Any]]] = {r: [] for r in wanted}
+    for start in range(0, len(wanted), _LOOKUP_CHUNK):
+        for job in select_all(conn, "agent_jobs", key="job_id", select="job_id,run_id,status,created_at",
+                              run_id=f"in.({','.join(wanted[start:start + _LOOKUP_CHUNK])})"):
+            jobs_of.setdefault(job.get("run_id"), []).append(job)
+    ids = [j["job_id"] for jobs in jobs_of.values() for j in jobs]
+    checkpoints: dict[str, list[dict[str, Any]]] = {}
+    for start in range(0, len(ids), _LOOKUP_CHUNK):
+        for row in _enrich_checkpoints(conn, f"in.({','.join(ids[start:start + _LOOKUP_CHUNK])})"):
+            checkpoints.setdefault(row["job_id"], []).append(row)
+    out: dict[str, list[str]] = {}
+    for run_id in wanted:
+        newest_first = sorted(jobs_of[run_id], key=lambda j: str(j.get("created_at") or ""), reverse=True)
+        stalled = _stalled_from_checkpoints(newest_first, checkpoints)
+        out[run_id] = _stalled_without_checkpoints(conn, run_id) if stalled is None else stalled
+    return out
 
+
+def _stalled_without_checkpoints(conn: SupabaseConn, run_id: str) -> list[str]:
+    """The conservative rule for a run that kept no research checkpoints: scored zero and nothing is known."""
     scored = conn.select("scores", run_id=f"eq.{run_id}", select="domain,score")
     if not scored:
         return []
@@ -1441,8 +1530,6 @@ def stalled_companies(conn: SupabaseConn, run_id: str) -> list[str]:
             if not r.get("ats_provider") and not r.get("employee_count") and not r.get("revenue"):
                 stalled.append(r["domain"])
     return sorted(stalled)
-
-
 
 
 # --- qualifications (step 4, LLM) -----------------------------------------
@@ -1523,6 +1610,24 @@ def get_failed_qualifications(conn: SupabaseConn, run_id: str) -> list[dict[str,
     (save_qualification_attempt('succeeded') overwrites the failed row)."""
     rows = conn.select("qualification_attempts", run_id=f"eq.{run_id}", status="eq.failed")
     return rows
+
+
+def failed_qualification_reasons(conn: SupabaseConn, run_ids: list[str]) -> dict[str, list[str]]:
+    """``{run_id: [error reason, ...]}`` of the failed qualifications of several runs, in one short read per batch."""
+    out: dict[str, list[str]] = {r: [] for r in run_ids}
+    for start in range(0, len(run_ids), _LOOKUP_CHUNK):
+        part = run_ids[start:start + _LOOKUP_CHUNK]
+        offset = 0
+        while True:
+            page = conn.select("qualification_attempts", run_id=f"in.({','.join(part)})", status="eq.failed",
+                               select="run_id,domain,error_reason", order="run_id.asc,domain.asc",
+                               limit=SELECT_PAGE_SIZE, offset=offset)
+            for row in page:
+                out.setdefault(row["run_id"], []).append(row.get("error_reason") or "other")
+            offset += len(page)
+            if len(page) < SELECT_PAGE_SIZE:
+                break
+    return out
 
 
 # --- contacts (Hunter.io) --------------------------------------------------
@@ -1744,8 +1849,15 @@ def insert_diagnostic_event(conn: SupabaseConn, row: dict[str, Any]) -> None:
     conn._check(conn._client.post("/research_diagnostic_events", json=row))
 
 
+# What the Usage tab adds up. error_details, the one large column, is not among them.
+_API_USAGE_COLUMNS = ("id,created_at,provider,success,error_kind,retry_count,prompt_tokens,completion_tokens,"
+                      "total_tokens,latency_ms")
+
+
 def api_usage_since(conn: SupabaseConn, since_iso: str) -> list[dict[str, Any]]:
-    return conn.select("api_usage", created_at=f"gte.{since_iso}", order="created_at.asc", limit=10000)
+    """Every call recorded since `since_iso`, oldest first. Read in pages: one request is cut at the server's row
+    cap (1000), which used to make the totals stop at the first thousand calls."""
+    return select_all(conn, "api_usage", key="id", select=_API_USAGE_COLUMNS, created_at=f"gte.{since_iso}")
 
 
 def hunter_searches_since(conn: SupabaseConn, domain: str, since_iso: str) -> list[str]:
@@ -1802,4 +1914,4 @@ def api_usage_all(conn: SupabaseConn) -> list[dict[str, Any]]:
     "All Time" filter. Kept as its own function (rather than an Optional
     since_iso on api_usage_since) so every existing call site's signature is
     untouched."""
-    return conn.select("api_usage", order="created_at.asc", limit=10000)
+    return select_all(conn, "api_usage", key="id", select=_API_USAGE_COLUMNS)

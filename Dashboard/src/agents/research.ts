@@ -939,6 +939,21 @@ export interface ProviderUsage {
   daily: UsageDailyBucket[];
 }
 
+/** What one server process asked of its database since it started (GET
+ *  /db-usage, the same shape from both agents). In memory on the server:
+ *  reading it makes no database request. */
+export interface DatabaseUsage {
+  since_seconds: number;
+  requests: number;
+  bytes: number;
+  /** Costliest first. */
+  tables: Array<{ table: string; requests: number; bytes: number }>;
+  /** null until the process has been up for an hour. */
+  projected_month: { egress_bytes: number; log_bytes: number } | null;
+  limits: { egress_bytes: number; log_bytes: number };
+  level: "ok" | "warn" | "alert" | "unknown";
+}
+
 export interface UsageSummary {
   /** Set only when the window was requested as an hours-back count (e.g.
    *  "Last 7 Days"); null for "All Time" and for an explicit `since`
@@ -1126,6 +1141,8 @@ export const researchApi = {
     const qs = params.toString();
     return req<UsageSummary>(`/settings/usage${qs ? `?${qs}` : ""}`);
   },
+
+  databaseUsage: () => req<DatabaseUsage>("/db-usage"),
 
   updateIcpBasics: (fields: IcpBasicsUpdate) =>
     req<{ status: string; icp_basics: IcpBasics }>("/settings/icp", {

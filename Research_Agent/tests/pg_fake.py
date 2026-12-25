@@ -27,8 +27,35 @@ KEYS: dict[str, tuple[str, ...]] = {
 }
 
 
+def _split_top(text: str) -> list[str]:
+    """Split on the commas that are not inside parentheses or quotes."""
+    parts, depth, quoted, current = [], 0, False, ""
+    for ch in text:
+        quoted ^= ch == '"'
+        depth += 0 if quoted else (ch == "(") - (ch == ")")
+        if ch == "," and depth == 0 and not quoted:
+            parts.append(current)
+            current = ""
+        else:
+            current += ch
+    return [*parts, current]
+
+
+def _holds(row: dict[str, Any], condition: str) -> bool:
+    """One PostgREST logic-tree term: `and(...)`, `or(...)` or `column.operator.value` (eq / lt / gt)."""
+    for word, combine in (("and(", all), ("or(", any)):
+        if condition.startswith(word):
+            return combine(_holds(row, c) for c in _split_top(condition[len(word):-1]))
+    column, op, value = condition.split(".", 2)
+    have, value = row.get(column), value.strip('"')
+    if have is None:
+        return False
+    return {"eq": str(have) == value, "lt": str(have) < value, "gt": str(have) > value}[op]
+
+
 class FakeConn:
-    def __init__(self, row_cap: Optional[int] = None) -> None:
+    def __init__(self, row_cap: Optional[int] = None, strict_columns: bool = False) -> None:
+        self.strict_columns = strict_columns   # answer with exactly the columns asked for, as the real server does
         self.tables: dict[str, list[dict[str, Any]]] = {}
         self.lock = threading.Lock()
         self.row_cap = row_cap          # None = unlimited, like a project with a huge db-max-rows
@@ -66,7 +93,15 @@ class FakeConn:
     def _filter(self, table, filters):
         rows = self.tables.get(table, [])
         for field, expr in filters.items():
-            if expr.startswith("eq."):
+            if field == "or":
+                rows = [r for r in rows if _holds(r, f"or{expr}")]
+            elif expr.startswith("like."):
+                if not expr.endswith("*") or "*" in expr[5:-1]:
+                    raise AssertionError(f"pg_fake: only prefix patterns are supported: {expr}")
+                rows = [r for r in rows if str(r.get(field) or "").startswith(expr[5:-1])]
+            elif expr.startswith("gte."):
+                rows = [r for r in rows if r.get(field) is not None and str(r.get(field)) >= expr[4:]]
+            elif expr.startswith("eq."):
                 rows = [r for r in rows if str(r.get(field)) == expr[3:]]
             elif expr.startswith("neq."):
                 rows = [r for r in rows if str(r.get(field)) != expr[4:]]
@@ -93,7 +128,11 @@ class FakeConn:
             rows = rows[:limit]
         if self.row_cap:
             rows = rows[:self.row_cap]
-        return [self._project(r, select) for r in rows]
+        projected = [self._project(r, select) for r in rows]
+        if self.strict_columns and select != "*":
+            wanted = [c.strip().partition(":")[0] for c in select.split(",")]
+            projected = [{c: r.get(c) for c in wanted} for r in projected]
+        return projected
 
     @staticmethod
     def _project(row, select):
@@ -107,7 +146,10 @@ class FakeConn:
             column, *keys = path.split("->")
             value = row.get(column)
             for key in keys:
-                value = value.get(key) if isinstance(value, dict) else None
+                if isinstance(value, list) and key.isdigit():
+                    value = value[int(key)] if int(key) < len(value) else None
+                else:
+                    value = value.get(key) if isinstance(value, dict) else None
             out[alias.strip()] = value
         return out
 

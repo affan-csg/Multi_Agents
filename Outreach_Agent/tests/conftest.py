@@ -47,6 +47,49 @@ def _as_text(value: Any) -> str:
     return str(value)
 
 
+def _split_top(text: str) -> list[str]:
+    """Split on the commas that are not inside parentheses or quotes."""
+    parts, depth, quoted, current = [], 0, False, ""
+    for ch in text:
+        quoted ^= ch == '"'
+        depth += 0 if quoted else (ch == "(") - (ch == ")")
+        if ch == "," and depth == 0 and not quoted:
+            parts.append(current)
+            current = ""
+        else:
+            current += ch
+    return [*parts, current]
+
+
+def _holds(row: dict[str, Any], condition: str) -> bool:
+    """One PostgREST logic-tree term: `and(...)`, `or(...)` or `column.operator.value` (eq / lt / gt)."""
+    for word, combine in (("and(", all), ("or(", any)):
+        if condition.startswith(word):
+            return combine(_holds(row, c) for c in _split_top(condition[len(word):-1]))
+    column, op, value = condition.split(".", 2)
+    have, value = row.get(column), value.strip('"')
+    if have is None:
+        return False
+    return {"eq": _as_text(have) == value, "lt": str(have) < value, "gt": str(have) > value}[op]
+
+
+def _project(row: dict[str, Any], select: str) -> dict[str, Any]:
+    """The columns PostgREST would return for `select`, including `alias:column->key`. A caller that reads a column
+    it did not ask for fails here, as it would against the real database."""
+    out: dict[str, Any] = {}
+    for column in select.split(","):
+        alias, _, path = column.strip().rpartition(":")
+        head, *keys = path.split("->")
+        value = row.get(head)
+        for key in keys:
+            if isinstance(value, list) and key.isdigit():
+                value = value[int(key)] if int(key) < len(value) else None
+            else:
+                value = value.get(key) if isinstance(value, dict) else None
+        out[alias or path] = value
+    return out
+
+
 class FakeConn:
     def __init__(self) -> None:
         self.tables: dict[str, list[dict[str, Any]]] = {}
@@ -59,7 +102,8 @@ class FakeConn:
         keys = _UNIQUE.get(table)
         return tuple(row.get(k) for k in keys) if keys else None
 
-    def upsert(self, table: str, rows: list[dict[str, Any]], on_conflict: str = "") -> list[dict[str, Any]]:
+    def upsert(self, table: str, rows: list[dict[str, Any]], on_conflict: str = "",
+               returning: bool = False) -> list[dict[str, Any]]:
         store = self.tables.setdefault(table, [])
         out = []
         for row in rows:
@@ -73,9 +117,9 @@ class FakeConn:
             else:
                 store.append(dict(row))
                 out.append(row)
-        return out
+        return out if returning else []
 
-    def insert(self, table: str, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def insert(self, table: str, rows: list[dict[str, Any]], returning: bool = False) -> list[dict[str, Any]]:
         store = self.tables.setdefault(table, [])
         if table in _STRICT_INSERT:
             for r in rows:
@@ -83,14 +127,16 @@ class FakeConn:
                     from outreach.db import SupabaseError
                     raise SupabaseError(f"POST {table} -> 409: duplicate key value (23505)")
         store.extend(dict(r) for r in rows)
-        return rows
+        return rows if returning else []
 
     def select(self, table: str, select: str = "*", limit: int | None = None,
                order: str | None = None, offset: int | None = None,
                **filters: str) -> list[dict[str, Any]]:
         rows = self.tables.get(table, [])
         for field, expr in filters.items():
-            if expr.startswith("eq."):
+            if field == "or":
+                rows = [r for r in rows if _holds(r, f"or{expr}")]
+            elif expr.startswith("eq."):
                 want = expr[3:]
                 # PostgREST compares booleans as 'true'/'false' text; Python
                 # stringifies them as 'True'/'False'. Normalize so the
@@ -125,7 +171,8 @@ class FakeConn:
             desc = "desc" in order
             rows = sorted(rows, key=lambda r: (r.get(field) is None, r.get(field)), reverse=desc)
         rows = list(rows)[offset:] if offset else list(rows)
-        return rows[:limit] if limit else rows
+        rows = rows[:limit] if limit else rows
+        return rows if select == "*" else [_project(r, select) for r in rows]
 
     def update(self, table: str, values: dict[str, Any], **filters: str) -> None:
         for row in self.select(table, **filters):

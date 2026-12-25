@@ -721,6 +721,17 @@ If you add a column or constraint to `schema.sql` going forward, write the
 matching `ALTER TABLE` migration alongside it and note here once it's been
 run against the live project.
 
+## Database usage
+
+Supabase's Free Plan is limited by bytes answered and by requests, so repeated reads name their columns and ask once:
+
+- The run list reads the few values that decide "stalled" (`db.stalled_by_run`), not the saved research behind them. Resume uses the same rule through `db.stalled_companies`.
+- The worker finds pending, lapsed and unblocked jobs with one query and slows down when idle (`RESEARCH_WORKER_IDLE_POLL_SECONDS`). Claiming, leases and heartbeats do not depend on it.
+- A progress socket checks a job's status and update time, and reads the row only when they moved. It repeats an unchanged snapshot every 15 seconds so the browser knows it is alive.
+- `GET /db-usage` and the Usage page show requests and bytes per table since the server started.
+
+`tests/test_supabase_usage.py` holds the budgets. Settings and monitoring: [DEPLOYMENT.md](../DEPLOYMENT.md#supabase-usage).
+
 ## Known limitations
 
 - **Gemini quota and queue** — Discovery, enrichment, and qualification use

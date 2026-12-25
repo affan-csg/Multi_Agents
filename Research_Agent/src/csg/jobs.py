@@ -70,8 +70,17 @@ def get(conn: SupabaseConn, job_id: str) -> Optional[dict[str, Any]]:
     return rows[0] if rows else None
 
 
+def peek(conn: SupabaseConn, job_id: str) -> Optional[tuple[Any, Any]]:
+    """``(status, updated_at)`` of a job, or None when it does not exist. Every write to a job row stamps
+    ``updated_at``, so an unchanged pair means an unchanged job: a watcher reads the whole row only when it moves."""
+    rows = conn.select(TABLE, job_id=f"eq.{job_id}", select="status,updated_at", limit=1)
+    return (rows[0].get("status"), rows[0].get("updated_at")) if rows else None
+
+
 def owns(conn: SupabaseConn, job_id: str, worker_id: str) -> bool:
-    row = get(conn, job_id)
+    # Asked many times during a run, so only the three columns that decide it are read (never the job's result).
+    rows = conn.select(TABLE, job_id=f"eq.{job_id}", select="status,worker_id,lease_until", limit=1)
+    row = rows[0] if rows else None
     if not row or row.get("status") != "running" or row.get("worker_id") != worker_id:
         return False
     lease_until = row.get("lease_until")
@@ -84,21 +93,24 @@ def owns(conn: SupabaseConn, job_id: str, worker_id: str) -> bool:
     return lease_until > utcnow()
 
 
+# A job a worker may take, by status: the column that must lie in the past. Listed in the order they are offered.
+_DUE_COLUMN = {"pending": "updated_at", "running": "lease_until", "quota_blocked": "quota_blocked_until"}
+
+
+def _due_at(row: dict[str, Any]) -> str:
+    return str(row.get("created_at" if row.get("status") == "pending" else _DUE_COLUMN[row["status"]]) or "")
+
+
 def recoverable(conn: SupabaseConn, limit: int = 50) -> list[dict[str, Any]]:
-    now = utcnow()
-    pending = conn.select(
-        TABLE, status="eq.pending", updated_at=f"lt.{_iso(now)}",
-        order="created_at.asc", limit=limit,
-    )
-    stale = conn.select(
-        TABLE, status="eq.running", lease_until=f"lt.{_iso(now)}",
-        order="lease_until.asc", limit=limit,
-    )
-    unblocked = conn.select(
-        TABLE, status="eq.quota_blocked", quota_blocked_until=f"lt.{_iso(now)}",
-        order="quota_blocked_until.asc", limit=limit,
-    )
-    return [*pending, *stale, *unblocked]
+    """Jobs a worker may claim now: pending ones whose delay has passed, running ones whose lease has lapsed and
+    quota-blocked ones whose wait is over -- in that order, oldest first. ONE request, because an idle worker asks
+    this all day. It only finds candidates: `claim` re-checks every condition atomically before any work starts."""
+    now = _iso(utcnow())
+    due = ",".join(f'and(status.eq.{status},{column}.lt."{now}")' for status, column in _DUE_COLUMN.items())
+    rows = conn.select(TABLE, **{"or": f"({due})"}, order="created_at.asc", limit=limit * len(_DUE_COLUMN))
+    order = list(_DUE_COLUMN)
+    return sorted((r for r in rows if r.get("status") in _DUE_COLUMN),
+                  key=lambda r: (order.index(r["status"]), _due_at(r)))
 
 
 def claim(conn: SupabaseConn, job_id: str, worker_id: str) -> bool:
@@ -278,6 +290,7 @@ def get_checkpoint_for_resume(
         run_id=f"eq.{run_id}",
         kind="eq.discover",
         order="created_at.desc",
+        select="job_id",
         limit=100,
     )
     for row in rows:
@@ -301,7 +314,7 @@ def get_run_checkpoint(conn: SupabaseConn, run_id: str, checkpoint_key: str) -> 
     """The newest checkpoint with this key written by any discovery job of the
     run (or a run-level record), or None. Read-only; used to find a run's
     recorded Top-N selection."""
-    rows = conn.select(TABLE, run_id=f"eq.{run_id}", kind=_RUN_KINDS, order="created_at.desc", limit=100)
+    rows = conn.select(TABLE, run_id=f"eq.{run_id}", kind=_RUN_KINDS, order="created_at.desc", select="job_id", limit=100)
     for row in rows:
         job_id = row.get("job_id")
         checkpoint = get_checkpoint(conn, job_id, checkpoint_key) if job_id else None
@@ -313,7 +326,7 @@ def get_run_checkpoint(conn: SupabaseConn, run_id: str, checkpoint_key: str) -> 
 def list_run_checkpoints(conn: SupabaseConn, run_id: str, checkpoint_key: str) -> list[dict[str, Any]]:
     """Every checkpoint with this key written under the run's jobs and run records, oldest first. Read-only.
     Unlike ``get_run_checkpoint`` (the newest one), this is for records that accumulate: each one stays."""
-    rows = conn.select(TABLE, run_id=f"eq.{run_id}", kind=_RUN_KINDS, order="created_at.desc", limit=100)
+    rows = conn.select(TABLE, run_id=f"eq.{run_id}", kind=_RUN_KINDS, order="created_at.desc", select="job_id", limit=100)
     ids = [r["job_id"] for r in rows if r.get("job_id")]
     if not ids:
         return []

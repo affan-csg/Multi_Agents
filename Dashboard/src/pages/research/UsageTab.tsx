@@ -10,6 +10,7 @@ import {
   YAxis,
 } from "recharts";
 import { researchApi, type ProviderUsage, type RunSummary, type UsageSummary } from "../../agents/research";
+import { DatabaseUsageCard } from "../../components/DatabaseUsageCard";
 import { useCachedFetch } from "../../hooks/useCachedFetch";
 import { ChartCardSkeleton, EmptyState, Icon, StatCard, formatDate } from "../../components/ui";
 
@@ -124,6 +125,7 @@ export function UsageTab() {
   if (loading && !data) {
     return (
       <>
+        <DatabaseUsageCard />
         {filterBar}
         <div className="chart-grid">
           <ChartCardSkeleton />
@@ -143,6 +145,7 @@ export function UsageTab() {
   if (!providers || totalRequests === 0) {
     return (
       <>
+        <DatabaseUsageCard />
         {filterBar}
         <div className="card">
           <EmptyState
@@ -184,6 +187,7 @@ export function UsageTab() {
 
   return (
     <>
+      <DatabaseUsageCard />
       {filterBar}
       <p className="card-sub" style={{ marginTop: -8, marginBottom: 20 }}>
         Requests, tokens, retries, and 429s for every Gemini and Hunter.io call made

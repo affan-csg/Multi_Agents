@@ -1,6 +1,6 @@
 import { CartesianGrid, Cell, Legend, Line, LineChart, Pie, PieChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { researchApi, type Analytics as ResearchAnalytics, type RunSummary, type ScoredCompany } from "../agents/research";
-import { outreachApi, type Campaign, type ImportedProspect, type OutreachAnalytics } from "../agents/outreach";
+import { outreachApi, type Campaign, type OutreachAnalytics } from "../agents/outreach";
 import { EmptyState, Icon, StatCard } from "../components/ui";
 import type { Route } from "../router";
 import { useCachedFetch } from "../hooks/useCachedFetch";
@@ -36,7 +36,7 @@ function last7Days(): { key: string; label: string }[] {
 }
 
 export function Home({ onNavigate }: Props) {
-  const { data: runs } = useCachedFetch<RunSummary[]>("runs", () => researchApi.listRuns());
+  const { data: runs } = useCachedFetch<RunSummary[]>("research-runs", () => researchApi.listRuns());
   const { data: campaigns } = useCachedFetch<Campaign[]>("campaigns", () => outreachApi.listCampaigns());
   // Aggregate endpoints -- cheap, server-computed totals -- instead of
   // pulling every company/item row just to count them client-side.
@@ -44,7 +44,7 @@ export function Home({ onNavigate }: Props) {
     "research-analytics:all",
     () => researchApi.analytics("all"),
   );
-  const { data: prospects } = useCachedFetch<ImportedProspect[]>("prospects:all", () => outreachApi.listProspects());
+  const { data: prospectCount } = useCachedFetch<number>("prospects:count", () => outreachApi.countProspects());
   // Only the 7-day trend chart actually needs per-row scored_at timestamps --
   // scoped separately so it never blocks the stat tiles/flow steps above.
   const { data: allCompanies } = useCachedFetch<ScoredCompany[]>("companies:all", () => researchApi.runCompanies("all"));
@@ -73,7 +73,7 @@ export function Home({ onNavigate }: Props) {
   const researchedTotal = researchAnalytics?.total ?? companies.length;
   const tierACount = researchAnalytics?.tiers.find((t) => t.tier === "A")?.count ?? 0;
 
-  const qualifiedCount = (prospects ?? []).length;
+  const qualifiedCount = prospectCount ?? 0;
   const personalizedCount = latestCampaignAnalytics?.personalized_from
     .filter((s) => s.source !== "not_drafted")
     .reduce((sum, s) => sum + s.count, 0) ?? 0;

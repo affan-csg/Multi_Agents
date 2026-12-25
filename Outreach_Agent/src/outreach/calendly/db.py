@@ -24,7 +24,7 @@ def upsert_event(conn: SupabaseConn, e: CalendlyEvent) -> CalendlyEvent:
     row = e.model_dump(mode="json")
     row["created_at"] = _iso(e.created_at or utcnow())
     row["updated_at"] = _iso(utcnow())
-    out = conn.upsert("calendly_events", [row], on_conflict="event_uri")
+    out = conn.upsert("calendly_events", [row], on_conflict="event_uri", returning=True)
     return CalendlyEvent(**out[0]) if out else e
 
 

@@ -726,6 +726,16 @@ cron, or `POST /automation/run`. `outreach automation status` /
 
 Automation tables and endpoints live in [src/outreach/automation/](src/outreach/automation/) — fully optional, and does not affect Conversation Agent behavior if disabled.
 
+### What a cycle costs the database
+
+A cycle with nothing to do is about 16 small requests, whatever the number of sent emails:
+
+- Quality upkeep opens only campaigns that still have unsent cards, and loads only the companies whose draft needs checking.
+- For each campaign with the Conversation Agent on, one overview (threads without their text, the follow-up ledger, bookings) tells which items have nothing due; those are skipped. **It decides nothing else.** An item with something due is locked, read again in full and claimed in `followup_attempts` exactly as before, so a reply, a booking or a second worker arriving mid-cycle still stops the email. If the overview cannot be read, every item is checked one by one.
+- Mail already on file is recognised from the thread that was just read.
+
+`GET /prospects` returns the table's columns, the names of the first five open roles, the hand-off decision and the assessment (`assessment=false` leaves that out), never the research record; `GET /prospects/count` is the badge. `GET /db-usage` shows requests and bytes per table. Budgets and equivalence tests: `tests/test_supabase_usage.py`. Limits and monitoring: [DEPLOYMENT.md](../DEPLOYMENT.md#supabase-usage).
+
 ## Tests
 
 ```

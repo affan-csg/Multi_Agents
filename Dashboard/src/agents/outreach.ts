@@ -4,7 +4,7 @@
 
 import { agentBaseUrl } from "./registry";
 import { withToken } from "../auth";
-import type { CompanyResearchAssessment } from "./research";
+import type { CompanyResearchAssessment, DatabaseUsage } from "./research";
 
 const BASE = agentBaseUrl("outreach");
 
@@ -741,8 +741,21 @@ export const outreachApi = {
   startImport: (body: ImportRequest) =>
     req<{ job_id: string }>("/import", { method: "POST", body: JSON.stringify(body) }),
 
+  /** The Prospects table's rows. `raw_prospect` holds only the hand-off
+   *  decision and `research_assessment`, never the whole research record. */
   listProspects: (runId?: string) =>
     req<ImportedProspect[]>(`/prospects${runId ? `?run_id=${encodeURIComponent(runId)}` : ""}`),
+
+  /** The same rows without the research assessment: all a campaign board
+   *  shows, and a fraction of the size. */
+  listProspectCards: () => req<ImportedProspect[]>("/prospects?assessment=false"),
+
+  /** How many prospects there are, for a badge or a tile. */
+  countProspects: (runId?: string) =>
+    req<{ count: number }>(`/prospects/count${runId ? `?run_id=${encodeURIComponent(runId)}` : ""}`)
+      .then((r) => r.count),
+
+  databaseUsage: () => req<DatabaseUsage>("/db-usage"),
 
   // Same cascade the Research Agent triggers on its own when a run is
   // deleted (see Research_Agent's api.delete_run / WORKFLOW.md "Deleting a

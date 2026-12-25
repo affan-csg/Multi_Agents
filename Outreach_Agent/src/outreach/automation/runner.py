@@ -196,7 +196,9 @@ def _refresh_quality(conn: SupabaseConn, cfg: Config, result: CycleResult, owner
     ``result.errors``, so a quality problem never marks Calendly or the inbox as failed or changes the retry time."""
     summary: dict[str, Any] = {"campaigns": 0, "checked": 0, "refreshed": 0, "errors": 0}
     try:
-        campaigns = db.list_campaigns(conn)[:MAX_QUALITY_CAMPAIGNS]
+        # Only unsent drafts are ever checked, so a campaign whose every card has been sent is not opened at all.
+        waiting = db.campaigns_with_unsent_items(conn)
+        campaigns = [c for c in db.list_campaigns(conn) if c.campaign_id in waiting][:MAX_QUALITY_CAMPAIGNS] if waiting else []
     except Exception as exc:
         logger.exception("quality upkeep could not list campaigns")
         result.quality = {**summary, "errors": 1, "error": f"{type(exc).__name__}: {exc}"}

@@ -1,6 +1,6 @@
 import { useState, type MouseEvent } from "react";
 import { researchApi, type RunSummary } from "../../agents/research";
-import { outreachApi, type Campaign, type ExcludedProspect, type ImportedProspect } from "../../agents/outreach";
+import { outreachApi, type Campaign, type ExcludedProspect } from "../../agents/outreach";
 import { EmptyState, Icon, StatCard } from "../../components/ui";
 import { useCachedFetch, invalidate, patch } from "../../hooks/useCachedFetch";
 import { ConfirmModal } from "../../components/ConfirmModal";
@@ -46,12 +46,12 @@ export function Campaigns({ onOpenCampaign }: Props) {
   // or one nobody has imported yet, would otherwise silently create a
   // campaign with zero items.
   const selectedRun = runs.find((r) => r.run_id === runId);
-  const { data: selectedRunProspects, loading: prospectsLoading } = useCachedFetch<ImportedProspect[]>(
-    !isTestMode && runId ? `prospects:${runId}` : null,
-    () => outreachApi.listProspects(runId),
+  const { data: selectedRunProspects, loading: prospectsLoading } = useCachedFetch<number>(
+    !isTestMode && runId ? `prospects:count:${runId}` : null,
+    () => outreachApi.countProspects(runId),
   );
   const researchDone = isTestMode || !!selectedRun?.finished_at;
-  const prospectsReady = isTestMode || (researchDone && !prospectsLoading && (selectedRunProspects?.length ?? 0) > 0);
+  const prospectsReady = isTestMode || (researchDone && !prospectsLoading && (selectedRunProspects ?? 0) > 0);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<Campaign | null>(null);
   const [menuOpenId, setMenuOpenId] = useState<string | null>(null);
@@ -181,7 +181,7 @@ export function Campaigns({ onOpenCampaign }: Props) {
       setName("");
       invalidate("campaigns");
       invalidate("outreach-analytics");
-      invalidate("prospects:all");
+      invalidate("prospects");
       if (excluded_no_contact.length) {
         // Hold navigation so the exclusion message is actually seen instead
         // of flashing past on the way to Campaign Detail -- the person opens

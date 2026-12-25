@@ -77,7 +77,7 @@ def _chunks(values: list[str], size: int = 100):
 def _prospects(conn: Any, domains: list[str]) -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
     for chunk in _chunks(sorted(set(d for d in domains if d))):
-        for p in db.prospects_by_domain(conn, chunk).values():
+        for p in db.prospect_cards(conn, domains=chunk):
             out[p.research_domain] = {
                 "name": p.name, "contact_name": p.contact_name, "contact_email": p.contact_email,
             }

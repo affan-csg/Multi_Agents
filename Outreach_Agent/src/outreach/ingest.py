@@ -470,7 +470,7 @@ def _campaign_for_adding(conn: SupabaseConn, campaign_id: str) -> Campaign:
 
 def plan_add_to_campaign(
     conn: SupabaseConn, cfg: Config, campaign_id: str, *, domains: Optional[list[str]] = None,
-    run_id: Optional[str] = None, all_cached: bool = False, tiers: Optional[list[str]] = None,
+    run_id: Optional[str] = None, all_cached: bool = False, tiers: Optional[list[str]] = None, preview: bool = False,
 ) -> AddPlan:
     """Sort cached prospects into: ``addable`` (would get a new Manual Review item), ``already_in_campaign``
     (this campaign already has a card for the company, in any stage -- never touched), ``not_eligible``
@@ -479,7 +479,14 @@ def plan_add_to_campaign(
     ``plan.engaged_elsewhere`` says whether one of them already reached the company).
 
     Scope: the named ``domains``, else every cached prospect of ``run_id``, else (``all_cached``) the whole
-    cache -- one of them is required, so nothing is added by default. Reads only."""
+    cache -- one of them is required, so nothing is added by default. Reads only.
+
+    ``preview`` is for a caller that only SHOWS the plan: a run's or the whole cache's prospects are then read without
+    their research records (only Research's hand-off decision, which eligibility needs). Cards are never created from
+    a preview."""
+    def cached_prospects(**scope: Any) -> list[ImportedProspect]:
+        return (db.prospect_cards(conn, raw_keys=("handoff",), **scope) if preview else db.list_prospects(conn, **scope))
+
     campaign = _campaign_for_adding(conn, campaign_id)
     tiers = eligible_tiers(tiers or cfg.qualified_tiers)
     plan = AddPlan(campaign=campaign)
@@ -489,9 +496,9 @@ def plan_add_to_campaign(
         prospects = [cached[d] for d in wanted if d in cached]
         plan.not_imported = [{"domain": d, "name": d} for d in wanted if d not in cached]
     elif run_id:
-        prospects = db.list_prospects(conn, run_id=run_id)
+        prospects = cached_prospects(run_id=run_id)
     elif all_cached:
-        prospects = db.list_prospects(conn)
+        prospects = cached_prospects()
     else:
         raise AddProspectsError("name the companies to add (domains) or the research run to take them from (run_id)")
 

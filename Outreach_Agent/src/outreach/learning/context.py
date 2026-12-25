@@ -115,6 +115,7 @@ class ContextBuilder:
         self._optimization: Optional[str] = None
         self._optimization_keys: tuple[str, ...] = ()
         self._pool: Optional[list[examples_mod.Example]] = None
+        self._screening: dict[str, Any] = {}                 # the example companies' records, read once per batch
         self._load_insights()
 
     def _load_insights(self) -> None:
@@ -143,7 +144,8 @@ class ContextBuilder:
         if not enabled or prospect is None:
             return []
         try:
-            return examples_mod.select(self.conn, prospect, cfg=self.cfg, k=k, eligible=self._eligible())
+            return examples_mod.select(self.conn, prospect, cfg=self.cfg, k=k, eligible=self._eligible(),
+                                       loaded=self._screening)
         except Exception:                                    # noqa: BLE001
             log.exception("learning: could not choose example emails; drafting continues without them")
             return []

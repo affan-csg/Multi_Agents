@@ -84,10 +84,7 @@ def _persist_event(row: dict[str, Any]) -> None:
 _write_event = _persist_event
 
 
-def log_event(event: str, **fields: Any) -> None:
-    clean_fields = _sanitize(fields)
-    created_at = datetime.now(timezone.utc).isoformat()
-    version = worker_version()
+def _log_line(event: str, clean_fields: dict[str, Any], created_at: str, version: str) -> None:
     payload = {
         "ts": created_at,
         "event": event,
@@ -95,6 +92,19 @@ def log_event(event: str, **fields: Any) -> None:
         **clean_fields,
     }
     logger.info(json.dumps(payload, default=str, separators=(",", ":")))
+
+
+def log_only(event: str, **fields: Any) -> None:
+    """The server log line of `log_event`, with no database row. For events that happen every few seconds while
+    somebody watches a page: stored, they cost one request each and were most of the diagnostics table."""
+    _log_line(event, _sanitize(fields), datetime.now(timezone.utc).isoformat(), worker_version())
+
+
+def log_event(event: str, **fields: Any) -> None:
+    clean_fields = _sanitize(fields)
+    created_at = datetime.now(timezone.utc).isoformat()
+    version = worker_version()
+    _log_line(event, clean_fields, created_at, version)
     row = {
         "event": event,
         "run_id": clean_fields.get("run_id"),

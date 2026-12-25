@@ -9,6 +9,28 @@ import { useEffect, useRef, useState } from "react";
 const cache = new Map<string, { data: unknown; fetchedAt: number }>();
 const DEFAULT_TTL_MS = 30_000;
 
+// The request under way for a key, if any. Several components often want the
+// same key at once (the app shell and the page both show the run list), and
+// one request answers them all. invalidate()/refresh() drop the entry first:
+// an answer that was asked for BEFORE a change must not be taken for the
+// state after it, neither by joining it nor by letting it land in the cache.
+const inflight = new Map<string, Promise<unknown>>();
+
+export function fetchShared<T>(key: string, fetcher: () => Promise<T>): Promise<T> {
+  const current = inflight.get(key) as Promise<T> | undefined;
+  if (current) return current;
+  const request: Promise<T> = fetcher()
+    .then((result) => {
+      if (inflight.get(key) === request) cache.set(key, { data: result, fetchedAt: Date.now() });
+      return result;
+    })
+    .finally(() => {
+      if (inflight.get(key) === request) inflight.delete(key);
+    });
+  inflight.set(key, request);
+  return request;
+}
+
 type Listener = (opts: { force: boolean }) => void;
 const listeners = new Map<string, Set<Listener>>();
 
@@ -27,6 +49,9 @@ function matches(key: string, keyOrPrefix: string): boolean {
 export function invalidate(keyOrPrefix: string): void {
   for (const key of cache.keys()) {
     if (matches(key, keyOrPrefix)) cache.delete(key);
+  }
+  for (const key of inflight.keys()) {
+    if (matches(key, keyOrPrefix)) inflight.delete(key);
   }
   for (const key of listeners.keys()) {
     if (matches(key, keyOrPrefix)) notify(key, { force: true });
@@ -97,6 +122,8 @@ export function useCachedFetch<T>(
   // land after the fact and clobber the current key's state with stale data --
   // the exact "filters sometimes don't work" symptom this was causing.
   const activeKeyRef = useRef<string | null>(null);
+  // Same idea for one key asked twice: only the newest request may answer.
+  const requestRef = useRef<Promise<T> | null>(null);
 
   function load(key: string, force: boolean) {
     activeKeyRef.current = key;
@@ -115,16 +142,18 @@ export function useCachedFetch<T>(
     if (isFresh) return;
     if (!entry) setLoading(true);
 
-    fetcherRef.current()
+    const request = fetchShared(key, () => fetcherRef.current());
+    requestRef.current = request;
+    const current = () => activeKeyRef.current === key && requestRef.current === request;
+    request
       .then((result) => {
-        cache.set(key, { data: result, fetchedAt: Date.now() });
-        if (activeKeyRef.current === key) setData(result);
+        if (current()) setData(result);
       })
       .catch((e) => {
-        if (activeKeyRef.current === key) setError(e instanceof Error ? e : new Error(String(e)));
+        if (current()) setError(e instanceof Error ? e : new Error(String(e)));
       })
       .finally(() => {
-        if (activeKeyRef.current === key) setLoading(false);
+        if (current()) setLoading(false);
       });
   }
 
@@ -145,7 +174,10 @@ export function useCachedFetch<T>(
   }, [key, enabled, ttlMs]);
 
   function refresh() {
-    if (key) load(key, true);
+    if (key) {
+      inflight.delete(key);
+      load(key, true);
+    }
   }
 
   return { data, loading, error, refresh };

@@ -26,7 +26,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, model_validator
 
 from . import contact_relevance, contacts as contacts_mod, db, dedupe as dedupe_mod, discover as discover_mod, qualify as qualify_mod, handoff
-from . import job_display, recipients, source_access
+from . import db_usage, job_display, recipients, source_access
 from . import refill as refill_mod
 from . import rescore as rescore_mod
 from . import snapshots
@@ -37,7 +37,7 @@ from .discovery import DiscoveryError
 from .discovery.research import present_discover_result, present_stored_enrichment_summary
 from .dossier import build_dossier, dossier_summary
 from . import jobs
-from .diagnostics import log_event
+from .diagnostics import log_event, log_only
 from .gemini_queue import GeminiQuotaBlocked, GeminiRetryLater, resume_global_quota, scheduler_status
 from .models import Prospect
 from .research_assessment import ResearchAssessmentInput, build_assessment
@@ -644,14 +644,14 @@ def list_runs() -> list[dict[str, Any]]:
     conn = db.connect()
     try:
         runs = conn.select("runs", order="started_at.desc", limit=50)
+        ids = [r["run_id"] for r in runs]
+        stalled = db.stalled_by_run(conn, ids)
+        failed = db.failed_qualification_reasons(conn, ids)
         for r in runs:
-            r["stalled_count"] = len(db.stalled_companies(conn, r["run_id"]))
-            failed = db.get_failed_qualifications(conn, r["run_id"])
-            r["qualification_failure_count"] = len(failed)
-            r["qualification_failure_reasons"] = {
-                reason: sum(1 for row in failed if row.get("error_reason") == reason)
-                for reason in sorted({row.get("error_reason") or "other" for row in failed})
-            }
+            reasons = failed.get(r["run_id"], [])
+            r["stalled_count"] = len(stalled.get(r["run_id"], []))
+            r["qualification_failure_count"] = len(reasons)
+            r["qualification_failure_reasons"] = {reason: reasons.count(reason) for reason in sorted(set(reasons))}
         return runs
     finally:
         conn.close()
@@ -1953,6 +1953,14 @@ def _empty_provider_summary() -> dict[str, Any]:
     }
 
 
+@app.get("/db-usage")
+def database_usage() -> dict[str, Any]:
+    """What this server process has asked of the Research database since it started (requests and bytes per table),
+    and what a month at that rate would be against the Free Plan's limits. In memory only: reading it costs nothing.
+    The Research worker is another process and reports its own on /healthz and in its log."""
+    return db_usage.snapshot()
+
+
 @app.get("/settings/usage")
 def get_usage(hours: Optional[int] = None, since: Optional[str] = None) -> dict[str, Any]:
     """Usage/quota rollup for Gemini and Hunter.io, for the
@@ -2269,7 +2277,9 @@ def job_status(job_id: str) -> dict[str, Any]:
         log_event("job_status_missing", job_id=job_id, status="not_found")
         raise HTTPException(404, "job not found")
     snap = _job_snapshot(row)
-    log_event("job_status_read", **snap, worker_id=row.get("worker_id"), lease_until=row.get("lease_until"))
+    # Server log only: written to the database, this was one row per poll of every open page.
+    log_only("job_status_read", job_id=job_id, status=snap["status"], done=snap["done"], total=snap["total"],
+             worker_id=row.get("worker_id"), lease_until=row.get("lease_until"))
     return snap
 
 
@@ -2327,11 +2337,79 @@ def resume_gemini_queue() -> dict[str, Any]:
     return resumed
 
 
+# How often an open progress socket looks at the job, and how long it may stay silent: an unchanged snapshot is sent
+# again after _WS_HEARTBEAT_SECONDS, which is how the browser knows the socket still delivers (Dashboard jobMonitor.ts).
+_WS_CHECK_SECONDS = 3.0
+_WS_HEARTBEAT_SECONDS = 15.0
+
+
+class _JobView:
+    """One job as its watchers on this server see it: however many sockets are open, the job is looked at once per
+    interval, and its row is read in full only when its status or update time moved."""
+
+    def __init__(self, job_id: str) -> None:
+        self.job_id = job_id
+        self.watchers = 0
+        self._lock = threading.Lock()
+        self._snapshot: Optional[dict[str, Any]] = None
+        self._checked_at = 0.0
+
+    def read(self) -> dict[str, Any]:
+        """The current snapshot. Raises like `job_status` when the job is gone or cannot be read."""
+        with self._lock:
+            now = time.monotonic()
+            # A little under the interval, so a watcher waking slightly early still looks for itself.
+            if self._snapshot is not None and now - self._checked_at < _WS_CHECK_SECONDS * 0.8:
+                return self._snapshot
+            if self._snapshot is None or self._moved():
+                self._snapshot = job_status(self.job_id)
+            self._checked_at = now
+            return self._snapshot
+
+    def _moved(self) -> bool:
+        """False only when the light check positively shows the same row; any doubt reads the whole row."""
+        assert self._snapshot is not None
+        if not self._snapshot.get("updated_at"):
+            return True
+        try:
+            conn = db.connect()
+            try:
+                seen = jobs.peek(conn, self.job_id)
+            finally:
+                conn.close()
+        except Exception:
+            return True
+        return seen != (self._snapshot["status"], self._snapshot["updated_at"])
+
+
+_JOB_VIEWS: dict[str, _JobView] = {}
+_JOB_VIEWS_LOCK = threading.Lock()
+
+
+@contextlib.contextmanager
+def _watching(job_id: str):
+    with _JOB_VIEWS_LOCK:
+        view = _JOB_VIEWS.setdefault(job_id, _JobView(job_id))
+        view.watchers += 1
+    try:
+        yield view
+    finally:
+        with _JOB_VIEWS_LOCK:
+            view.watchers -= 1
+            if view.watchers <= 0:
+                _JOB_VIEWS.pop(job_id, None)
+
+
 @app.websocket("/jobs/{job_id}/ws")
 async def job_progress_ws(websocket: WebSocket, job_id: str) -> None:
+    with _watching(job_id) as view:
+        await _stream_job(websocket, view)
+
+
+async def _stream_job(websocket: WebSocket, view: _JobView) -> None:
     await websocket.accept()
     try:
-        last_snapshot = await asyncio.to_thread(job_status, job_id)
+        last_snapshot = await asyncio.to_thread(view.read)
     except HTTPException:
         await websocket.close(code=4404)
         return
@@ -2340,12 +2418,14 @@ async def job_progress_ws(websocket: WebSocket, job_id: str) -> None:
         await websocket.send_text(json.dumps(last_snapshot))
         if last_snapshot["status"] in ("done", "error", "cancelled", "quota_blocked"):
             return
+        sent_at = time.monotonic()
         while True:
-            await asyncio.sleep(1)
-            snap = await asyncio.to_thread(job_status, job_id)
-            if snap == last_snapshot:
+            await asyncio.sleep(_WS_CHECK_SECONDS)
+            snap = await asyncio.to_thread(view.read)
+            if snap == last_snapshot and time.monotonic() - sent_at < _WS_HEARTBEAT_SECONDS:
                 continue
             last_snapshot = snap
+            sent_at = time.monotonic()
             await websocket.send_text(json.dumps(snap))
             if snap["status"] in ("done", "error", "cancelled", "quota_blocked"):
                 break

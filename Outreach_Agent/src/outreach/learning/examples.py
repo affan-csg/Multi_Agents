@@ -31,7 +31,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Optional
 
-from ..db import SupabaseConn
+from ..db import PROSPECT_FACTS, SupabaseConn, prospects_by_domain
 from . import db as learning_db
 from . import snapshots, style
 
@@ -138,8 +138,9 @@ def collect(conn: SupabaseConn) -> tuple[list[Example], list[dict[str, Any]]]:
         if snapshots.table_available(conn):
             log.exception("learning: could not read draft_snapshots for examples")
         return [], []
-    items = {i["item_id"]: i for i in conn.select("outreach_items")}
-    prospects = {p["research_domain"]: p for p in conn.select("prospects")}
+    items = {i["item_id"]: i for i in conn.select(
+        "outreach_items", select="item_id,campaign_id,research_domain,stage,sent_at")}
+    prospects = {p["research_domain"]: p for p in conn.select("prospects", select=PROSPECT_FACTS)}
     typed = [iid for iid, snaps in by_item.items() if any(s["kind"] == snapshots.HUMAN_EDIT for s in snaps)]
     summaries = learning_db.outreach_outcome_summary(conn, [i for i in typed if items.get(i, {}).get("sent_at")])
     eligible: list[Example] = []
@@ -315,8 +316,11 @@ def _screened(cfg: Any, example: Example, prospects: dict[str, Any]) -> bool:
 
 
 def select(conn: SupabaseConn, prospect: Any, *, cfg: Any = None, k: Optional[int] = None,
-           eligible: Optional[list[Example]] = None) -> list[Example]:
-    """The few examples most relevant to ``prospect``, never from the same company. [] when none qualify."""
+           eligible: Optional[list[Example]] = None, loaded: Optional[dict[str, Any]] = None) -> list[Example]:
+    """The few examples most relevant to ``prospect``, never from the same company. [] when none qualify.
+
+    Screening an example needs its company's whole cached record, so only the best-ranked candidates' records are
+    read, ``k`` at a time until ``k`` examples pass. ``loaded`` keeps them for the rest of a batch of drafts."""
     k = DEFAULT_MAX_EXAMPLES if k is None else k
     k = max(0, min(HARD_MAX_EXAMPLES, int(k)))
     if k == 0:
@@ -325,20 +329,23 @@ def select(conn: SupabaseConn, prospect: Any, *, cfg: Any = None, k: Optional[in
     own = getattr(prospect, "research_domain", None)
     pool = [e for e in pool if e.research_domain != own]
     ranked = sorted(pool, key=lambda e: (-_score(e, prospect), e.item_id))
-    screening: dict[str, Any] = {}
-    if cfg is not None:
-        try:
-            from ..models import ImportedProspect
-            screening = {r["research_domain"]: ImportedProspect(**r) for r in conn.select("prospects")}
-        except Exception:                           # noqa: BLE001 - nothing can be screened, so nothing is shown
-            log.exception("learning: could not load prospects to screen examples")
-            return []
+    screening: dict[str, Any] = {} if loaded is None else loaded
     chosen: list[Example] = []
-    for example in ranked:
-        if len(chosen) >= k:
-            break
-        if _screened(cfg, example, screening):
-            chosen.append(example)
+    for start in range(0, len(ranked), k):
+        batch = ranked[start:start + k]
+        if cfg is not None:
+            missing = sorted({e.research_domain for e in batch} - set(screening))
+            try:
+                found = prospects_by_domain(conn, missing)
+            except Exception:                       # noqa: BLE001 - nothing can be screened, so nothing is shown
+                log.exception("learning: could not load prospects to screen examples")
+                return []
+            screening.update({d: found.get(d) for d in missing})
+        for example in batch:
+            if _screened(cfg, example, screening):
+                chosen.append(example)
+                if len(chosen) >= k:
+                    return chosen
     return chosen
 
 

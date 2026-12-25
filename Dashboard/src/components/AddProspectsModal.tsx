@@ -3,6 +3,7 @@ import { outreachApi, type AddableProspects, type AddProspectsReport } from "../
 import { AddableList } from "./AddableList";
 import { researchApi, type RunSummary } from "../agents/research";
 import { addSummary } from "../addProspects";
+import { useCachedFetch } from "../hooks/useCachedFetch";
 
 interface Props {
   campaignId: string;
@@ -16,16 +17,13 @@ interface Props {
  *  Nothing is approved, moved to Pending or sent; a company that already has a card here is never touched. */
 export function AddProspectsModal({ campaignId, campaignName, onClose, onAdded }: Props) {
   const [data, setData] = useState<AddableProspects | null>(null);
-  const [runs, setRuns] = useState<RunSummary[]>([]);
+  const { data: runsData } = useCachedFetch<RunSummary[]>("research-runs", () => researchApi.listRuns());
+  const runs = runsData ?? [];
   const [runId, setRunId] = useState("");
   const [picked, setPicked] = useState<Set<string>>(new Set());
   const [error, setError] = useState<string | null>(null);
   const [adding, setAdding] = useState(false);
   const [report, setReport] = useState<AddProspectsReport | null>(null);
-
-  useEffect(() => {
-    researchApi.listRuns().then(setRuns).catch(() => setRuns([]));
-  }, []);
 
   useEffect(() => {
     let alive = true;
