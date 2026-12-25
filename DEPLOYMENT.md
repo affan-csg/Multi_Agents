@@ -189,7 +189,7 @@ The root [cloudbuild.yaml](cloudbuild.yaml) builds, verifies and deploys both Cl
 
 One build runs these steps in order: build the shared image tagged with `$COMMIT_SHA`, push it, validate the tag → digest record in Artifact Registry, verify the OCI revision/build-id labels in the image, resolve the pushed tag to its immutable `sha256:` digest, then run `scripts/deployment_orchestrator.py` with the digest-pinned reference.
 
-The orchestrator deploys the API revision with `--no-traffic`, verifies it is running the exact digest, that its service account, port, environment-variable names and command/args match the previous revision, and that its `/livez` probe passes. It then deploys the Research Worker the same way — private (`--no-allow-unauthenticated`) with `python -m csg.worker`, verified through the private `/livez` and `/readyz` endpoints using an ID token — and only afterwards switches API and then Worker traffic to the new revisions. If anything fails it exits non-zero and the build fails; a post-switch verification failure restores the previous 100%-traffic revision on both services. `gcloud run deploy` is a partial update, so scaling, CPU, memory, concurrency, timeout, probes, ingress, secrets and other environment variables are inherited from the live service.
+The orchestrator deploys the API revision with `--no-traffic` and verifies that it runs the exact digest and that its service account, port, environment-variable names and command/args match the previous revision. It then deploys the Research Worker the same way (private, `--no-allow-unauthenticated`, `python -m csg.worker`), and only afterwards switches API and then Worker traffic to 100% on the new revisions. If any step fails it exits non-zero and the build fails; if a traffic switch had already started, it moves traffic back to the previous revisions. It does **not** probe `/livez` or `/readyz` and does not read the traffic split back after switching, so do that by hand (Release checklist, step 6). `gcloud run deploy` is a partial update, so scaling, CPU, memory, concurrency, timeout, probes, ingress, secrets and other environment variables are inherited from the live service.
 
 Concurrent pushes are built independently. Each build deploys only its own digest-pinned image, but if two builds overlap the one that finishes last moves traffic last. Set the project's **Cloud Build → Build** concurrency quota to `1` (IAM & Admin → Quotas) to guarantee strict push order; otherwise avoid pushing twice within one build's runtime. Do not cancel a build mid-deploy — if a build is interrupted after a traffic switch, use the revision rollback commands above.
 
@@ -262,7 +262,7 @@ CI's Dashboard typecheck step is `continue-on-error` and CI does not run Vitest,
 
 ### 5. Watch the deploy
 - [ ] CI: Research, Outreach and Server tests, the Dashboard typecheck and the worker-image Chromium check.
-- [ ] Cloud Build: the build for the commit finishes successfully. Do not cancel it mid-deploy. A failure before the traffic switch leaves the previous revisions serving; a failed post-switch check restores them.
+- [ ] Cloud Build: the build for the commit finishes successfully. Do not cancel it mid-deploy. A failure before the traffic switch leaves the previous revisions serving; a failed switch restores them.
 - [ ] Vercel: the Dashboard deployment for the commit is Ready.
 
 ### 6. Verify the release
