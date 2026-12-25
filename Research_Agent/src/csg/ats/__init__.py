@@ -1,7 +1,7 @@
 """ATS detection and req fetching.
 
-Sixteen providers: greenhouse, lever, ashby, workday, smartrecruiters,
-workable, bamboohr, rippling, oracle, ukg, recruitee, breezy, adp, gem, jazzhr, trinet. Adding a new one means: a provider module with
+Nineteen providers: greenhouse, lever, ashby, workday, smartrecruiters,
+workable, bamboohr, rippling, oracle, ukg, recruitee, breezy, adp, gem, jazzhr, trinet, pinpoint, applicantpro, paylocity. Adding a new one means: a provider module with
 verify()/fetch(), an entry in ADAPTERS, a BOARD_LINK_PATTERNS regex (if it
 has a stable board URL to recognize in HTML), and PROBEABLE_PROVIDERS only
 if a guessed token can be verified with a trustworthy "not found" signal
@@ -72,8 +72,8 @@ from ..aliases import official_aliases, stored_aliases
 from ..http import Fetcher
 from ..models import AtsProvider, Company, JobPosting
 from . import (
-    adp, ashby, bamboohr, breezy, diagnostics, gem, greenhouse, jazzhr, lever, oracle, ownership, recruitee,
-    rippling, smartrecruiters, trinet, ukg, workable, workday,
+    adp, applicantpro, ashby, bamboohr, breezy, diagnostics, gem, greenhouse, jazzhr, lever, oracle, ownership,
+    paylocity, pinpoint, recruitee, rippling, smartrecruiters, trinet, ukg, workable, workday,
 )
 
 ADAPTERS = {
@@ -93,6 +93,9 @@ ADAPTERS = {
     "gem": gem,
     "jazzhr": jazzhr,
     "trinet": trinet,
+    "pinpoint": pinpoint,
+    "applicantpro": applicantpro,
+    "paylocity": paylocity,
 }
 
 # Providers whose board address the vendor provisions for a paying customer (a Workday
@@ -115,6 +118,13 @@ CITED_BY = "cited_source"
 #   - oracle: its host is a code Oracle assigns. It is read from a link on the
 #     company's own site, or from a research source and then checked by name.
 PROBEABLE_PROVIDERS = ("greenhouse", "lever", "ashby", "workable", "bamboohr", "rippling")
+
+# Providers whose board token is an opaque vendor-assigned id (a Paylocity company
+# GUID) rather than a company-derived slug. Such a token can never resemble the
+# domain/name, so a link on the company's OWN page is the attribution (the adapter
+# still verifies the API). Like TENANT_ASSIGNED, never guessed (not PROBEABLE).
+OPAQUE_TOKEN_PROVIDERS = ("paylocity",)
+_OPAQUE_TOKEN = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 
 # Board links as they appear in page HTML. Single capture group = token.
 BOARD_LINK_PATTERNS: dict[str, list[re.Pattern[str]]] = {
@@ -149,6 +159,16 @@ BOARD_LINK_PATTERNS: dict[str, list[re.Pattern[str]]] = {
     ],
     "recruitee": [re.compile(r"([a-zA-Z0-9_-]+)\.recruitee\.com", re.I)],
     "breezy": [re.compile(r"([a-zA-Z0-9_-]+)\.breezy\.hr", re.I)],
+    # Pinpoint board, one sub-domain per tenant (eptura.pinpointhq.com). Read only off a link a
+    # page carries -- the token is never guessed (not in PROBEABLE_PROVIDERS), like SmartRecruiters.
+    "pinpoint": [re.compile(r"([a-zA-Z0-9_-]+)\.pinpointhq\.com", re.I)],
+    # ApplicantPro board, one sub-domain per tenant (carnow.applicantpro.com/jobs/...). Link-only.
+    "applicantpro": [re.compile(r"([a-zA-Z0-9_-]+)\.applicantpro\.com", re.I)],
+    # Paylocity Recruiting board: the token is the company GUID in the path
+    # (recruiting.paylocity.com/recruiting/jobs/All/<guid>[/<slug>]). Link-only.
+    "paylocity": [re.compile(
+        r"recruiting\.paylocity\.com/[Rr]ecruiting/[Jj]obs/All/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-"
+        r"[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})", re.I)],
     # Read only from a link a page carries: none of these three can be probed (see their modules).
     "gem": gem.LINK_PATTERNS,
     "jazzhr": jazzhr.LINK_PATTERNS,
@@ -363,6 +383,13 @@ def _board_token_related(provider: str, token: str, domain: str, name: Optional[
     # every one of them contains "oracle".
     if provider == "oracle":
         return False
+    # Some vendors key the board by an opaque id they assign (a Paylocity
+    # company GUID), which can never resemble the company name/domain -- like
+    # Workday's shard, which has its own detection path. For these the link
+    # being on the company's OWN page is the attribution (the adapter still
+    # verifies the API before the board is accepted).
+    if provider in OPAQUE_TOKEN_PROVIDERS and _OPAQUE_TOKEN.fullmatch(token or ""):
+        return True
     if _board_matches_company(provider, token, domain, name):
         return True
     owners = _owner_tokens(domain, name)
@@ -485,10 +512,17 @@ async def _scan_body_for_board(
     found within them (see _candidate_subpages) so both scan identically."""
     body = unescape_links(body)
     for provider, patterns in BOARD_LINK_PATTERNS.items():
+        # An opaque token names nobody, so a page linking two different ones does not say
+        # which is the company's: neither is taken (the rule ADP has).
+        ambiguous = provider in OPAQUE_TOKEN_PROVIDERS and len(
+            {m.group(1).lower() for pat in patterns for m in pat.finditer(body)}) > 1
         for pat in patterns:
             for m in pat.finditer(body):
                 token = m.group(1).rstrip(".")
                 if token.lower() in TOKEN_BLOCKLIST:
+                    continue
+                if ambiguous:
+                    _note_unmatched(provider, token, url)
                     continue
                 # A real embedded board link may use a legal/product token
                 # rather than the marketing-domain slug. Allow a meaningful

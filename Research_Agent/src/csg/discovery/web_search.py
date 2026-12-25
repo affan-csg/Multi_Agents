@@ -107,11 +107,15 @@ def build_discovery_prompts(cfg, region: str, target: int, *, round_index: int =
 
     return [
         (f"List {per_query} technology companies headquartered in {where}. "
-         f"Target roughly {band}. Prioritise companies working in {areas}.{money} "
+         f"Target roughly {band}. Prioritise companies that build software and "
+         f"employ an engineering team working in {areas}.{money} "
          f"Exclude staffing agencies, recruiting firms, and consultancies."
          + extra + shape),
-        (f"List {per_query} companies in {where} that are actively hiring for "
-         f"{areas} roles right now. Roughly {band}. "
+        (f"List {per_query} companies in {where} with open ENGINEERING and "
+         f"technical roles right now -- software engineers, {areas} -- on their "
+         f"careers page or job board. Roughly {band}. The company must be hiring "
+         f"for technical/engineering positions, not only sales, marketing, "
+         f"support or other non-technical roles. "
          f"Exclude staffing agencies, recruiting firms, and job boards."
          + extra + shape),
     ]

@@ -29,6 +29,27 @@ CACHE_DIR = RUNTIME_ROOT / "cache"
 _OBSERVED: ContextVar[Optional[tuple[dict[str, float], float]]] = ContextVar("csg_observed", default=None)
 
 
+def safe_urlparse(url: str):
+    """``urlparse`` that never raises on a malformed URL.
+
+    ``urlparse`` raises ``ValueError: Invalid IPv6 URL`` on an unbalanced ``[``
+    in the authority -- which a scraped href can carry -- and that exception is
+    not an ``httpx.HTTPError``, so an unguarded call crashed a whole company's
+    research. On a URL we cannot parse this returns an empty parse result, so
+    callers read empty netloc/path and move on."""
+    try:
+        return urlparse(url)
+    except ValueError:
+        return urlparse("")
+
+
+def safe_host(url: str) -> str:
+    """The netloc for host bucketing, tolerant of a malformed URL. A URL we
+    cannot parse gets an empty host bucket; the fetch then fails inside the
+    request try/except and returns the ordinary unreachable result."""
+    return safe_urlparse(url).netloc
+
+
 @contextmanager
 def observed_fetches(max_cache_age_seconds: float) -> Iterator[dict[str, float]]:
     """For readings that must be recent, such as whether a job is still listed:
@@ -163,7 +184,7 @@ class Fetcher:
             return cached["status"], cached["body"], cached["final_url"]
         final_url = url
 
-        host = urlparse(url).netloc
+        host = safe_host(url)
         lock = self._host_locks.setdefault(host, asyncio.Lock())
 
         async with self._sem:
@@ -214,7 +235,7 @@ class Fetcher:
             _observe(url, self._cache_path(key).stat().st_mtime)
             status, text = cached["status"], cached["body"]
         else:
-            host = urlparse(url).netloc
+            host = safe_host(url)
             lock = self._host_locks.setdefault(host, asyncio.Lock())
 
             async with self._sem:

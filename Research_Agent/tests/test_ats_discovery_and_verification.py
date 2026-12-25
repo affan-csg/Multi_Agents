@@ -215,7 +215,8 @@ def test_unrelated_boards_are_not_kept_once_a_board_is_recorded():
     ('<a href="https://app.trinethire.com/companies/42-acme/jobs">Jobs</a>', None),
     ('<script src="https://app.trinethire.com/embed.js"></script>', "TriNet Hire"),
     ('<a href="https://www.applytojob.com/">JazzHR</a>', "JazzHR"),
-    ('<a href="https://recruiting.paylocity.com/recruiting/jobs/All/abc/Acme">Jobs</a>', "Paylocity"),
+    # Paylocity has an adapter now, so its board link is read, not flagged as an unsupported vendor.
+    ('<a href="https://recruiting.paylocity.com/recruiting/jobs/All/abc/Acme">Jobs</a>', None),
     ('<a href="https://jobs.dayforcehcm.com/en-US/acme/CANDIDATEPORTAL">Jobs</a>', "Dayforce"),
 ])
 def test_vendor_hints_skip_only_boards_research_reads(page, vendor):
@@ -231,7 +232,8 @@ def test_vendor_hints_skip_only_boards_research_reads(page, vendor):
     ({"vendor": "TriNet Hire", "host": "app.trinethire.com", "url": "https://app.trinethire.com/embed.js"}, False),
     ({"vendor": "TriNet Hire", "host": "app.trinethire.com",
       "url": "https://app.trinethire.com/companies/42-acme/jobs"}, True),
-    ({"vendor": "Paylocity", "host": "recruiting.paylocity.com"}, False),
+    # Paylocity has an adapter now: an older hint for it is flagged for a re-detection.
+    ({"vendor": "Paylocity", "host": "recruiting.paylocity.com"}, True),
     ({"vendor": "Dayforce", "host": "jobs.dayforcehcm.com"}, False),
 ])
 def test_older_records_of_a_now_readable_vendor_are_flagged_for_a_recheck(hint, readable):
@@ -332,7 +334,8 @@ def test_the_adapter_available_scope_selects_only_companies_a_new_reader_can_rea
                 "research_outcomes": {diagnostics.KEY: {"version": 1, "board_detected": False,
                                                         "attempts": [], "pages": [page]}}}
     rows = [row("gemco.com", {"vendor": "Gem", "host": "jobs.gem.com"}),
-            row("payco.com", {"vendor": "Paylocity", "host": "recruiting.paylocity.com"})]
+            # Dayforce still has no adapter, so this company is not selected for a re-detection.
+            row("dayco.com", {"vendor": "Dayforce", "host": "jobs.dayforcehcm.com"})]
     assert redetect.ADAPTER_AVAILABLE in redetect.SCOPES
     kept = [r["domain"] for r in redetect.select(rows, scope=redetect.ADAPTER_AVAILABLE)]
     assert kept == ["gemco.com"]

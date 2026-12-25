@@ -299,9 +299,9 @@ def identity_key(posting: JobPosting) -> tuple[str, str]:
         return (f"ats:{posting.ats_provider}", posting.external_id)
     external_id = posting.external_id or ""
     if posting.url and (not external_id or external_id.startswith("link:")):
-        from urllib.parse import urlparse
+        from .http import safe_urlparse
 
-        parts = urlparse(posting.url)
+        parts = safe_urlparse(posting.url)
         ids = _JOB_ID_QUERY.findall(parts.query)
         canonical = f"{parts.netloc}{parts.path}".rstrip("/").lower() + ("?" + ids[0] if ids else "")
         if parts.fragment:

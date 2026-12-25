@@ -421,6 +421,9 @@ export const PROVIDER_NAME: Record<string, string> = {
   gem: "Gem",
   jazzhr: "JazzHR",
   trinet: "TriNet Hire",
+  pinpoint: "Pinpoint",
+  applicantpro: "ApplicantPro",
+  paylocity: "Paylocity",
 };
 export const CAREERS_PAGE_LABEL = "Careers page";
 export const GOOGLE_SEARCH_LABEL = "Google Search";

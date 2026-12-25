@@ -218,7 +218,8 @@ def test_a_recorded_ats_carries_no_vendor_hint():
 @pytest.mark.parametrize("html,vendor", [
     # A JazzHR board (``acme.applytojob.com``) is read now; JazzHR's own hosts carry no board and stay a hint.
     ('<script src="https://static.applytojob.com/widget.js"></script>', "JazzHR"),
-    ('<a href="https://recruiting.paylocity.com/recruiting/jobs/All/x/Acme">Jobs</a>', "Paylocity"),
+    # Paylocity has an adapter now (its board link is read, not flagged); see
+    # test_ats_discovery_and_verification.test_vendor_hints_skip_only_boards_research_reads.
     ('<a href="https://jobs.jobvite.com/acme/jobs">Jobs</a>', "Jobvite"),
     ('<script src="https://acme.teamtailor.com/embed.js"></script>', "Teamtailor"),
     # codoxo.com's careers page loads this script; it was "ATS unknown" with nothing said about why.

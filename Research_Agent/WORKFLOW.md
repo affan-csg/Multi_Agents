@@ -74,8 +74,8 @@ Pick a region → Agent does everything else, through a drafted campaign
 3. **Research** — each new company gets headcount/revenue/funding/industry,
    with source + confidence tracked. Already-known companies are skipped, not
    re-billed. Gemini quota pauses preserve the in-progress job.
-4. **Job discovery** — tries ATS detection first (Greenhouse, Lever, Ashby,
-   Workday, SmartRecruiters, Workable, BambooHR, Rippling); if no board is
+4. **Job discovery** — tries ATS detection first (nineteen providers, listed
+   under **ATS detection** below); if no board is
    found, scrapes the company's own careers page, then records unknown —
    never straight to "zero jobs" — before classifying
    whatever reqs were found by practice area and US/LATAM/Pakistan delivery
@@ -155,9 +155,14 @@ that genuinely found nothing must not look the same.
 ## 1. ATS detection — [src/csg/ats/](src/csg/ats/)
 
 For each discovered company, `ats.detect()` tries to identify which applicant
-tracking system the company uses. Eight providers, one module each, all
-public/unauthenticated APIs: **Greenhouse**, **Lever**, **Ashby**, **Workday**,
-**SmartRecruiters**, **Workable**, **BambooHR**, **Rippling**.
+tracking system the company uses. Nineteen providers, one module each, all
+public and unauthenticated: **Greenhouse**, **Lever**, **Ashby**, **Workday**,
+**SmartRecruiters**, **Workable**, **BambooHR**, **Rippling**, **Oracle
+Recruiting**, **UKG Pro Recruiting**, **Recruitee**, **Breezy**, **ADP
+Workforce Now**, **Gem**, **JazzHR**, **TriNet Hire**, **Pinpoint**,
+**ApplicantPro**, **Paylocity**. Only the first six that
+`PROBEABLE_PROVIDERS` names (Greenhouse, Lever, Ashby, Workable, BambooHR,
+Rippling) are ever guessed from a name; the rest need a board link.
 
 Detection is three-pronged, highest-precision first (see
 [src/csg/ats/\_\_init\_\_.py](src/csg/ats/__init__.py)'s module docstring for
@@ -191,8 +196,9 @@ add enterprise coverage but only via a real board link, never a guess. **iCIMS,
 Taleo, and Jobvite remain unsupported** — no reliable public,
 unauthenticated API was found for any of them on direct research (not
 assumed). **Phenom** (now common among large enterprises — CVS Health, United
-Airlines) renders entirely via client-side JS with no static signal, which
-this project's fetcher deliberately doesn't render (no headless browser).
+Airlines) renders entirely via client-side JS with no static signal. The
+optional headless browser (`js_render.py`) reads script-drawn careers pages,
+but there is no Phenom reader.
 
 **Rippling** (`ats.rippling.com/{token}/jobs`) was added after investigating
 why several real, actively-hiring companies (e.g. Copado) were scoring

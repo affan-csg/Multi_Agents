@@ -19,7 +19,7 @@ Tier = Literal["A", "B", "C", "D"]
 # out ``ats.ADAPTERS`` keys, and a guard test keeps the two equal).
 KnownAtsProvider = Literal["greenhouse", "lever", "ashby", "workday", "smartrecruiters", "workable", "bamboohr",
                            "rippling", "oracle", "ukg", "recruitee", "breezy", "adp", "gem", "jazzhr",
-                           "trinet"]
+                           "trinet", "pinpoint", "applicantpro", "paylocity"]
 KNOWN_ATS_PROVIDERS: frozenset[str] = frozenset(get_args(KnownAtsProvider))
 
 # Reading is wider than writing, so that a row saved by a *newer* release never stops this one loading the
@@ -242,8 +242,16 @@ class JobPosting(BaseModel):
         ref = self.posted_at or self.first_seen
         if ref is None:
             return None
+        # Normalise BOTH sides to naive UTC before subtracting. The pipeline
+        # calls this with a naive db.utcnow(), but live ATS/JSON-LD posting
+        # dates are often tz-aware, and some callers (a rescore, a future API
+        # path) pass a tz-aware now -- a naive/aware mix raises TypeError and
+        # would crash scoring for the whole company. Dropping tzinfo on each
+        # keeps the existing naive-UTC convention without changing any age.
         if ref.tzinfo is not None:
             ref = ref.replace(tzinfo=None)
+        if now.tzinfo is not None:
+            now = now.replace(tzinfo=None)
         return max(0.0, (now - ref).total_seconds() / 86400.0)
 
 

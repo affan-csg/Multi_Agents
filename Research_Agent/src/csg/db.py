@@ -1067,11 +1067,59 @@ def upsert_postings(conn: SupabaseConn, postings: Iterable[JobPosting]) -> int:
             "source": p.source,
         })
 
+    # PostgREST's bulk upsert raises 500 "ON CONFLICT DO UPDATE command cannot
+    # affect row a second time" if one request carries two rows with the same
+    # (domain, ats_provider, external_id). That happens because the DB primary
+    # key is coarser than posting_validation.identity_key: two genuinely
+    # distinct openings can share it when both lack an external_id and the same
+    # source (e.g. two grounded-search leads with external_id=""). Collapse
+    # same-key rows before writing, keeping the richer record, so the batch
+    # never presents one key twice.
+    rows = _dedupe_posting_rows(rows)
+
     # A large board is thousands of rows, too much for one request.
     for start in range(0, len(rows), POSTING_WRITE_BATCH):
         conn.upsert("job_postings", rows[start:start + POSTING_WRITE_BATCH],
                     on_conflict="domain,ats_provider,external_id")
     return len(rows)
+
+
+def _posting_row_richness(row: dict[str, Any]) -> tuple[int, int, int, int]:
+    """Prefer the fuller record when two rows share the DB conflict key:
+    a description, a posting date, a location, then a longer title. Never
+    invents data -- only chooses which of two already-built rows to keep."""
+    return (
+        1 if (row.get("description") or "").strip() else 0,
+        1 if row.get("posted_at") else 0,
+        1 if (row.get("location") or "").strip() else 0,
+        len((row.get("title") or "")),
+    )
+
+
+def _dedupe_posting_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """One row per (domain, ats_provider, external_id), the richest kept, in
+    first-seen order. Carries a poorer row's description/posted_at onto the
+    keeper when the keeper lacks them, so collapsing never drops known data."""
+    chosen: dict[tuple[str, str, str], dict[str, Any]] = {}
+    order: list[tuple[str, str, str]] = []
+    for row in rows:
+        key = (row["domain"], row["ats_provider"], row["external_id"])
+        prior = chosen.get(key)
+        if prior is None:
+            chosen[key] = row
+            order.append(key)
+            continue
+        richer, poorer = (
+            (row, prior)
+            if _posting_row_richness(row) > _posting_row_richness(prior)
+            else (prior, row)
+        )
+        if not (richer.get("description") or "").strip():
+            richer["description"] = poorer.get("description") or richer.get("description") or ""
+        if not richer.get("posted_at"):
+            richer["posted_at"] = poorer.get("posted_at")
+        chosen[key] = richer
+    return [chosen[key] for key in order]
 
 
 def _with_run_history(raw: dict[str, Any], stored: Any) -> dict[str, Any]:

@@ -563,7 +563,12 @@ def _hiring(cfg: Config, inputs: CompanyInputs, as_of: datetime) -> tuple[dict[s
         reference = posting.posted_at or posting.first_seen
         if reference is None:
             continue
-        age = (as_of - reference).total_seconds() / 86400
+        # Normalise both sides: a live ATS/JSON-LD posting date is often
+        # tz-aware while as_of may be naive -- a mix raises TypeError and would
+        # crash the quality report for the whole company.
+        ref_naive = reference.replace(tzinfo=None) if reference.tzinfo is not None else reference
+        as_of_naive = as_of.replace(tzinfo=None) if as_of.tzinfo is not None else as_of
+        age = (as_of_naive - ref_naive).total_seconds() / 86400
         stripped = posting.model_copy(update={"posted_at": None, "first_seen": None})
         if age > MAX_CURRENT_POSTING_AGE_DAYS and is_current_validated_posting(stripped, now=as_of):
             aged_out_live.append(posting)
@@ -650,7 +655,16 @@ def _hiring(cfg: Config, inputs: CompanyInputs, as_of: datetime) -> tuple[dict[s
         issues.append(_issue("live_postings_excluded_by_age", count=len(aged_out_live),
                              max_age_days=MAX_CURRENT_POSTING_AGE_DAYS))
     provider = company.get("ats_provider")
-    if provider and not any(p.ats_provider == provider for p in postings) and hiring_signal in ("none", "confirmed", None):
+    # Only a concern when the recorded board is actually the basis of the
+    # signal. A company confirmed hiring from its careers page (or a grounded
+    # search) can also carry a detected ATS provider that happened to list
+    # nothing -- that empty board is irrelevant to the signal and not a quality
+    # problem, so do not flag it when another source produced counted openings.
+    method = company.get("job_discovery_method")
+    confirmed_elsewhere = hiring_signal == "confirmed" and method not in (None, "ats")
+    if (provider and not any(p.ats_provider == provider for p in postings)
+            and hiring_signal in ("none", "confirmed", None)
+            and not confirmed_elsewhere):
         issues.append(_issue("empty_ats_board_accepted", ats_provider=provider,
                              ats_token=company.get("ats_token"), detected_by=company.get("ats_detected_by")))
     tech_drop = len(tech_full_relevant) - len(tech_title_relevant)

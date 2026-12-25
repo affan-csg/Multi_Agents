@@ -293,6 +293,11 @@ _READABLE_HOSTS: dict[str, Any] = {
     "Gem": lambda host: host == "jobs.gem.com",
     "JazzHR": lambda host: host.endswith(".applytojob.com") and host.split(".")[0] not in jazzhr.NOT_A_BOARD,
     "TriNet Hire": lambda host: host == trinet.HOST,
+    # Added in this release; an older record that kept one of these as a vendor hint
+    # (before the adapter existed) is flagged so a re-detection reads the board.
+    "Pinpoint": lambda host: host.endswith(".pinpointhq.com"),
+    "Paylocity": lambda host: host == "recruiting.paylocity.com",
+    "ApplicantPro": lambda host: host.endswith(".applicantpro.com"),
 }
 
 

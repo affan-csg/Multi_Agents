@@ -22,8 +22,8 @@ from __future__ import annotations
 import json
 import re
 from typing import Any, Iterable, Optional
-from urllib.parse import urlparse
 
+from ..http import safe_urlparse
 from ..models import JobPosting
 
 WEBSITE = "declared_website"
@@ -43,7 +43,7 @@ _BOARD_PAGES = {
 
 
 def _owned_host(url: str, owned: Iterable[str]) -> bool:
-    host = (urlparse(url).hostname or "").lower().removeprefix("www.")
+    host = (safe_urlparse(url).hostname or "").lower().removeprefix("www.")
     return any(host == d or host.endswith(f".{d}") for d in owned)
 
 

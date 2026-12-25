@@ -381,6 +381,10 @@ or "no open roles". What recovers a source, in the order it is tried and never b
   opening carries the board address and is shown as a listing. A `cid` names no company: it counts only when
   one page of the company's own links exactly one board. **Paycor Recruiting and TriNet Hire are still only
   named** ("not supported"): no real response from either could be read, so no reader was built.
+- **Pinpoint, ApplicantPro and Paylocity** are read from a board link a page carries (never guessed): Pinpoint's
+  public `postings.json`; ApplicantPro's sitemap plus each job page's structured data (at most 60 pages, more is
+  shown as incomplete); Paylocity's board page. A Paylocity address is an opaque company id, so a page linking
+  two different ones attributes neither.
 - **Script-drawn pages** (`js_render.py`, optional, `pip install "Research_Agent[render]"` +
   `playwright install chromium`, `RESEARCH_JS_RENDER`): a careers page that is nearly all script, or a careers
   page that showed no board anywhere, is opened once in a headless browser and read like any other page
@@ -727,19 +731,21 @@ run against the live project.
   and resume via `POST /gemini-queue/resume` or `POST /jobs/{job_id}/resume`.
   Tavily, Groq, and Anthropic are not automatic AI fallbacks.
 - **ATS detection has real, structural coverage gaps**, not just missed
-  edge cases: iCIMS, Taleo, and Jobvite have no reliable public,
-  unauthenticated API to detect against (confirmed by direct research, not
-  assumed); Phenom (now common among large enterprises, e.g. CVS Health,
-  United Airlines) renders career sites entirely via client-side JS with no
-  static HTML/API signal, which would need a headless-browser fetcher this
-  project deliberately doesn't run. Eight providers *are* covered —
-  Greenhouse, Lever, Ashby, Workday, SmartRecruiters, Workable, BambooHR,
-  Rippling — via a three-pronged strategy (careers-page board links, following a
-  landing page one hop to a listing subpage, a careers-subdomain fallback)
-  before falling back to token-guessing. See
+  edge cases: iCIMS, Taleo, and Jobvite have no reader (no reliable public,
+  unauthenticated API was found), and Phenom renders career sites entirely in
+  client-side JS. Nineteen providers *are* covered — Greenhouse, Lever, Ashby,
+  Workday, SmartRecruiters, Workable, BambooHR, Rippling, Oracle Recruiting,
+  UKG Pro Recruiting, Recruitee, Breezy, ADP Workforce Now, Gem, JazzHR,
+  TriNet Hire, Pinpoint, ApplicantPro and Paylocity. See
   [src/csg/ats/\_\_init\_\_.py](src/csg/ats/__init__.py)'s module docstring
-  for the full picture, including which providers are deliberately excluded
-  from token-probing because their API can't reliably say "not found."
+  for which are read only from a link and which may be token-probed.
+- **Careers sites that refuse automated reads (403) stay unread.** Nothing
+  tries to get past a refusal, and for the blocked companies studied no other
+  public source was found
+  ([report](docs/research_quality/alt_sources_and_discovery_2026-12-24.md)).
+  The grounded-search job lookup is off unless `RESEARCH_JOB_SEARCH=true`; in a
+  20-company trial it verified no openings
+  ([results](docs/research_quality/phaseF_trial_results_2026-12-24.md)).
   A company that falls into one of these gaps (or has a fully JS-rendered
   site with no static signal at all) is never scored, exported, qualified,
   or displayed as "confirmed zero openings" — every layer (scoring,

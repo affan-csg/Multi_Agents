@@ -63,14 +63,10 @@ _COMPANY_AUTHORED_HOSTS = frozenset({
 _SECOND_LEVEL = frozenset({"co", "com", "org", "net", "ac", "gov"})
 
 # Website-instrumentation tags: evidence of the marketing site's build, not of
-# the engineering stack a staffing pitch could reference.
-_WEBSITE_TAGS = frozenset({
-    "google tag manager", "google analytics", "wordpress", "segment", "hubspot", "marketo",
-    "hotjar", "drift", "intercom", "webflow", "optimizely", "cloudflare", "next js", "nextjs",
-    "gatsby", "contentful", "onetrust", "cookiebot", "6sense", "clearbit", "linkedin insight",
-    "facebook pixel", "vwo", "mixpanel", "heap", "fullstory", "zendesk", "wix", "squarespace",
-    "jquery", "bootstrap", "font awesome", "google fonts", "new relic", "datadog rum",
-})
+# the engineering stack a staffing pitch could reference. Single source of
+# truth lives in claim_quality (imported above); re-exported here under the
+# name the quality report already reads.
+_WEBSITE_TAGS = claim_quality.WEBSITE_TAGS
 
 
 def navigation_values(values: Iterable[str]) -> list[str]:

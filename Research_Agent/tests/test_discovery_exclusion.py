@@ -189,14 +189,17 @@ def test_next_round_asks_for_more_when_few_answers_were_useful():
 
 GOLDEN_GA_100 = [
     "List 55 technology companies headquartered in Georgia (Atlanta, Alpharetta, Savannah, Augusta). "
-    "Target roughly 30-3000 employees. Prioritise companies working in AI/ML, MLOps, data engineering, "
-    "platform and security engineering, cybersecurity and GRC, DevOps. Prefer companies with roughly $10M+ "
-    "in revenue or meaningful venture funding. Exclude staffing agencies, recruiting firms, and consultancies."
+    "Target roughly 30-3000 employees. Prioritise companies that build software and employ an engineering "
+    "team working in AI/ML, MLOps, data engineering, platform and security engineering, cybersecurity and "
+    "GRC, DevOps. Prefer companies with roughly $10M+ in revenue or meaningful venture funding. "
+    "Exclude staffing agencies, recruiting firms, and consultancies."
     "\n\nReturn ONLY a valid JSON array, no prose: "
     '[{"name": "CompanyName", "domain": "company.com", "industry": "..."}]',
-    "List 55 companies in Georgia (Atlanta, Alpharetta, Savannah, Augusta) that are actively hiring for "
-    "AI/ML, MLOps, data engineering, platform and security engineering, cybersecurity and GRC, DevOps roles "
-    "right now. Roughly 30-3000 employees. Exclude staffing agencies, recruiting firms, and job boards."
+    "List 55 companies in Georgia (Atlanta, Alpharetta, Savannah, Augusta) with open ENGINEERING and "
+    "technical roles right now -- software engineers, AI/ML, MLOps, data engineering, platform and security "
+    "engineering, cybersecurity and GRC, DevOps -- on their careers page or job board. Roughly 30-3000 "
+    "employees. The company must be hiring for technical/engineering positions, not only sales, marketing, "
+    "support or other non-technical roles. Exclude staffing agencies, recruiting firms, and job boards."
     "\n\nReturn ONLY a valid JSON array, no prose: "
     '[{"name": "CompanyName", "domain": "company.com", "industry": "..."}]',
 ]

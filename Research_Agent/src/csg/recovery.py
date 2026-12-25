@@ -158,10 +158,18 @@ def _candidate_for(field: str, data: dict[str, Any], redirects: dict[str, str]) 
     url = data.get(source_key) or (data.get("employee_range_source_url") if key == "employee_count" else None)
     excerpt = data.get(f"{key}_excerpt")
     source_url = _resolve(url, redirects)
-    if isinstance(value, list) and field in claim_quality.DESCRIBES_THE_BUSINESS:
+    if isinstance(value, list) and (field in claim_quality.DESCRIBES_THE_BUSINESS
+                                    or field == "technology_stack"):
         kept = claim_quality.usable_items(field, value, source_url or "")
-        value = kept or value
-        unusable = not kept
+        # technology_stack: an all-tags list is not a real stack -- keep nothing
+        # and mark it not-found, so a website-instrumentation list never stands
+        # in as the engineering stack. Other fields keep the raw value when the
+        # filter would empty it (better a flagged value than none).
+        if field == "technology_stack":
+            value, unusable = kept, not kept
+        else:
+            value = kept or value
+            unusable = not kept
     else:
         unusable = bool(claim_quality.offering_problem(field, str(value), source_url or ""))
     if field in ("funding", "total_funding"):

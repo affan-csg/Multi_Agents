@@ -232,8 +232,43 @@ def offering_problem(field: str, text: str, url: str = "") -> Optional[str]:
     return None
 
 
+# Website-instrumentation tags: evidence of the marketing site's build (tag
+# managers, CMS, analytics, CDN), not the engineering stack a staffing pitch
+# would reference. This is the single source of truth; evidence_strength
+# re-exports it as _WEBSITE_TAGS (that module imports this one, not the reverse,
+# so the set lives here to avoid an import cycle).
+WEBSITE_TAGS = frozenset({
+    "google tag manager", "google analytics", "wordpress", "segment", "hubspot", "marketo",
+    "hotjar", "drift", "intercom", "webflow", "optimizely", "cloudflare", "next js", "nextjs",
+    "gatsby", "contentful", "onetrust", "cookiebot", "6sense", "clearbit", "linkedin insight",
+    "facebook pixel", "vwo", "mixpanel", "heap", "fullstory", "zendesk", "wix", "squarespace",
+    "jquery", "bootstrap", "font awesome", "google fonts", "new relic", "datadog rum",
+})
+
+
+def _norm_tag(value: str) -> str:
+    return re.sub(r"[^a-z0-9 ]+", " ", str(value or "").lower()).strip()
+
+
+def is_website_tag(value: str) -> bool:
+    """True when a technology_stack entry names marketing-site instrumentation
+    rather than part of the engineering stack."""
+    norm = re.sub(r"\s+", " ", _norm_tag(value))
+    return norm in WEBSITE_TAGS
+
+
+def technology_stack_items(items: list) -> list:
+    """The engineering-stack entries, with marketing-site instrumentation (tag
+    managers, CMS, analytics, CDN) removed. Returns [] when every entry is such
+    a tag -- an all-tags result is not a real technology stack, so recovery
+    records it as not-found rather than a false positive."""
+    return [item for item in items if not is_website_tag(str(item))]
+
+
 def usable_items(field: str, items: list, url: str = "") -> list:
     """A list with the entries that are contract wording or marketing copy taken out."""
+    if field == "technology_stack":
+        return technology_stack_items(items)
     return [item for item in items if offering_problem(field, str(item), url) is None]
 
 

@@ -26,6 +26,7 @@ PROVIDER_NAMES: dict[str, str] = {
     "rippling": "Rippling", "oracle": "Oracle Recruiting", "ukg": "UKG Pro Recruiting",
     "recruitee": "Recruitee", "breezy": "Breezy", "adp": "ADP Workforce Now",
     "gem": "Gem", "jazzhr": "JazzHR", "trinet": "TriNet Hire",
+    "pinpoint": "Pinpoint", "applicantpro": "ApplicantPro", "paylocity": "Paylocity",
 }
 # Boards whose openings are all read from one board address: nothing confirms an opening has a page of its own,
 # so that address is shown as the listing it is (ADP's career center is a script application whose deep link

@@ -244,7 +244,13 @@ class Config:
             "cybersecurity_grc": ("security", "cyber", "grc", "compliance"),
             "product_pm_ba_qa": ("product manager", "product owner", "business analyst", "qa ", "quality assurance", "scrum master"),
             "non_tech_ops": ("marketing", "finance", "operations", "customer success", "account executive", "business development", "demand generation", "channel sales", "content", "communications", "analyst", "manager, design"),
-            "software_dev": ("engineer", "developer", "programmer", "swe"),
+            # "engineering" (not just the whole word "engineer") so leadership
+            # and team titles CSG does recruit for -- "Engineering Manager",
+            # "VP/Director/Head of Engineering" -- are not silently left
+            # unclassified and the company wrongly read as hiring nothing
+            # technical. Whole-word match keeps "reverse-engineering" prose and
+            # the like from false-positiving (there is no such standalone word).
+            "software_dev": ("engineer", "engineering", "developer", "programmer", "swe"),
         }
         for key, keywords in _FALLBACK_KEYWORDS.items():
             if key not in enabled:

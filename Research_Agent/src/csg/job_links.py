@@ -14,7 +14,9 @@ import unicodedata
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from typing import Optional
-from urllib.parse import parse_qs, urljoin, urlparse
+from urllib.parse import parse_qs, urljoin
+
+from .http import safe_urlparse
 
 from .nav_labels import is_navigation_label, normalize_label
 
@@ -126,9 +128,16 @@ class _Anchors(HTMLParser):
 
     def _close(self):
         if self._href and not self._href.startswith(("mailto:", "tel:", "javascript:", "#")):
-            url = urljoin(self.base_url, html.unescape(self._href.strip()))
-            base, _, fragment = url.partition("#")
-            self.found.append(Anchor(base, tuple(self._texts), fragment))
+            try:
+                url = urljoin(self.base_url, html.unescape(self._href.strip()))
+            except ValueError:
+                # A malformed href (e.g. an unbalanced "[" that urljoin reads as
+                # an IPv6 authority) must not crash a whole careers-page read:
+                # it is not a usable job link, so drop it.
+                url = ""
+            if url:
+                base, _, fragment = url.partition("#")
+                self.found.append(Anchor(base, tuple(self._texts), fragment))
         self._href, self._texts = None, []
 
 
@@ -149,7 +158,7 @@ def title_from(anchor: Anchor) -> str:
     for text in anchor.texts:
         if not _GENERIC_TEXT.match(text) and not is_navigation_label(text) and len(text) <= 160:
             return text
-    path = urlparse(anchor.url).path.rstrip("/")
+    path = safe_urlparse(anchor.url).path.rstrip("/")
     slug = path.rsplit("/", 1)[-1]
     slug = _UUID.sub(" ", slug)
     words = re.sub(r"\d{4,}", " ", _slug_words(slug)).strip()
@@ -172,7 +181,7 @@ def looks_like_job_title(text: str) -> bool:
 
 def is_job_link(anchor: Anchor) -> bool:
     """True when the URL, or the link together with its text, identifies one specific job."""
-    parts = urlparse(anchor.url)
+    parts = safe_urlparse(anchor.url)
     segments = [s for s in parts.path.lower().split("/") if s]
     query = {k.lower(): v for k, v in parse_qs(parts.query).items()}
     if any(query.get(key) for key in _ID_QUERY):
@@ -211,7 +220,7 @@ def is_listing_link(anchor: Anchor) -> bool:
     """A link from a careers landing page to the page that lists the jobs."""
     if is_job_link(anchor):
         return False
-    if _LISTING_HREF.search(urlparse(anchor.url).path):
+    if _LISTING_HREF.search(safe_urlparse(anchor.url).path):
         return True
     return bool(anchor.texts and _LISTING_TEXT.match(normalize_label(anchor.text)))
 
@@ -554,7 +563,7 @@ def board_scope(url: str) -> Optional[str]:
     nothing about another's. Where the host itself is the customer
     (``acme.bamboohr.com``) the host is the scope. A vendor's own homepage or marketing
     page, which a "Powered by" footer links, names no one."""
-    parts = urlparse(url or "")
+    parts = safe_urlparse(url or "")
     host = (parts.hostname or "").lower()
     vendor = next((d for d in EXTERNAL_BOARD_HOSTS if host == d or host.endswith(f".{d}")), None)
     if vendor is None:
