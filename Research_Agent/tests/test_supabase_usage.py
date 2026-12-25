@@ -12,6 +12,7 @@ import asyncio
 import itertools
 import json
 import threading
+import time
 from datetime import timedelta
 
 import httpx
@@ -217,7 +218,8 @@ def test_an_idle_worker_stays_inside_its_daily_budget():
     assert scans <= 3_000                  # it was 51,840 requests a day
 
 
-def _run_loop(monkeypatch, scan, dispatch=lambda row: None, seconds=0.3):
+def _run_loop(monkeypatch, scan, until, dispatch=lambda row: None):
+    """Run the loop until ``until()`` holds, then stop it. A fixed run time would race a busy machine."""
     monkeypatch.setattr(worker, "WORKER_ENABLED", True)
     monkeypatch.setattr(worker, "_STOP", threading.Event())
     monkeypatch.setattr(worker, "_recoverable_rows", scan)
@@ -225,9 +227,11 @@ def _run_loop(monkeypatch, scan, dispatch=lambda row: None, seconds=0.3):
 
     async def main():
         task = asyncio.create_task(worker._worker_loop())
-        await asyncio.sleep(seconds)
+        deadline = time.monotonic() + 20
+        while not until() and time.monotonic() < deadline:
+            await asyncio.sleep(0.005)
         worker._STOP.set()
-        await asyncio.wait_for(task, timeout=3)
+        await asyncio.wait_for(task, timeout=10)
 
     asyncio.run(main())
 
@@ -239,14 +243,18 @@ def test_work_resets_an_idle_worker_to_the_short_interval(monkeypatch):
     delays, done, queue = [], [], [[], [{"job_id": "a"}], []]
     original = worker._poll_delay
     monkeypatch.setattr(worker, "_poll_delay", lambda last, now: delays.append(last) or original(last, now))
-    _run_loop(monkeypatch, lambda: queue.pop(0) if queue else [], lambda row: done.append(row["job_id"]))
+    _run_loop(monkeypatch, lambda: queue.pop(0) if queue else [],
+              until=lambda: len(delays) >= 2, dispatch=lambda row: done.append(row["job_id"]))
     assert done == ["a"]
     assert delays[0] < delays[1]           # the finished job became the latest activity
 
 
 def test_a_long_idle_wait_does_not_hold_up_shutdown(monkeypatch):
     monkeypatch.setattr(worker, "POLL_INTERVAL_SECONDS", 600.0)
-    _run_loop(monkeypatch, lambda: [], seconds=0.05)     # wait_for(3 s) above is the assertion
+    waits, original = [], worker._wait
+    monkeypatch.setattr(worker, "_wait", lambda s: waits.append(s) or original(s))
+    _run_loop(monkeypatch, lambda: [], until=lambda: waits)
+    assert waits == [600.0]                # it was inside the ten-minute wait; wait_for(10 s) above is the assertion
 
 
 def test_the_scan_reuses_one_client_and_replaces_it_after_a_failure(monkeypatch):
@@ -325,7 +333,7 @@ def test_a_failed_scan_makes_readiness_ask_for_itself_at_once(monkeypatch):
     def broken():
         raise db.SupabaseError("503")
 
-    _run_loop(monkeypatch, broken, seconds=0.05)
+    _run_loop(monkeypatch, broken, until=lambda: worker._LAST_SCAN_OK is None)
     assert worker._LAST_SCAN_OK is None and worker._LAST_SCHEDULER_OK is None
 
 
@@ -386,10 +394,15 @@ def test_every_change_reaches_every_viewer_and_viewers_share_the_reads(progress)
     async def main():
         sockets = [Socket() for _ in range(5)]
         tasks = [asyncio.create_task(api.job_progress_ws(s, "j")) for s in sockets]
-        for done in (2, 3, 4):
-            await asyncio.sleep(0.08)
+
+        async def all_have(done):       # a fixed pause would race the poll on a busy machine
+            while not all(s.sent and s.sent[-1]["done"] == done for s in sockets):
+                await asyncio.sleep(0.005)
+
+        for seen, done in ((1, 2), (2, 3), (3, 4)):
+            await asyncio.wait_for(all_have(seen), timeout=20)
             change(done=done)
-        await asyncio.sleep(0.08)
+        await asyncio.wait_for(all_have(4), timeout=20)
         change(status="done", done=9)
         await asyncio.wait_for(asyncio.gather(*tasks), timeout=5)
         return sockets

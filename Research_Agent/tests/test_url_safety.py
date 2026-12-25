@@ -6,6 +6,7 @@ import ast
 import asyncio
 from pathlib import Path
 
+import httpx
 import pytest
 
 from csg import ats
@@ -36,6 +37,32 @@ def test_the_fetcher_reports_it_as_unreachable(url):
 
     text, page, posted = asyncio.run(read())
     assert text[0] == 0 and page[0] == 0 and posted[0] == 0
+
+
+@pytest.mark.parametrize("port", ["99999", "65536", "0"])
+def test_an_impossible_port_is_refused_before_any_connection(port):
+    """Linux raises OverflowError in an ExceptionGroup for it, which no httpx handler catches."""
+    asked = []
+
+    def answer(request):
+        asked.append(str(request.url))
+        if request.url.path == "/moved":
+            return httpx.Response(302, headers={"location": f"https://acme.com:{port}/x"})
+        return httpx.Response(200, text="ok")
+
+    async def read():
+        async with Fetcher(user_agent="test", use_cache=False, per_host_delay=0) as fetcher:
+            hooks = fetcher._client.event_hooks
+            await fetcher._client.aclose()
+            fetcher._client = httpx.AsyncClient(
+                transport=httpx.MockTransport(answer), follow_redirects=True, event_hooks=hooks)
+            bad = f"https://acme.com:{port}/x"
+            return [(await fetcher.get(bad))[0], (await fetcher.post_json(bad, {}))[0],
+                    (await fetcher.get("https://acme.com/moved"))[0],
+                    (await fetcher.get("https://acme.com:8443/ok"))[0]]
+
+    assert asyncio.run(read()) == [0, 0, 0, 200]
+    assert asked == ["https://acme.com/moved", "https://acme.com:8443/ok"]
 
 
 def test_detection_skips_a_glued_address_in_a_research_source():

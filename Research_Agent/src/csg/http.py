@@ -84,6 +84,17 @@ def retry_after_seconds(value: Optional[str], now: Optional[float] = None) -> Op
     return max(seconds, 0.0)
 
 
+async def _refuse_impossible_port(request: httpx.Request) -> None:
+    """Refuse a port outside 1-65535 before connecting, on every redirect hop too.
+
+    httpx accepts ``https://a.com:99999``; on Linux the socket then raises ``OverflowError`` inside an
+    ``ExceptionGroup``, which is no httpx error, so one scraped address ended a company's research.
+    """
+    port = request.url.port
+    if port is not None and not 0 < port < 65536:
+        raise httpx.InvalidURL(f"port out of range: {port}")
+
+
 class Fetcher:
     def __init__(
         self,
@@ -104,6 +115,7 @@ class Fetcher:
             timeout=timeout,
             follow_redirects=True,
             headers={"User-Agent": user_agent, "Accept": "*/*"},
+            event_hooks={"request": [_refuse_impossible_port]},
         )
         self.cache_dir = ensure_runtime_dir(CACHE_DIR)
         self.stats = {"hits": 0, "misses": 0, "errors": 0}
