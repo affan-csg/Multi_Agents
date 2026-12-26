@@ -522,11 +522,32 @@ CREATE TABLE IF NOT EXISTS api_usage (
     prompt_tokens     INTEGER,         -- Gemini/Groq only; NULL for Tavily (search API, no token usage)
     completion_tokens INTEGER,
     total_tokens      INTEGER,
-    created_at    TIMESTAMPTZ NOT NULL
+    created_at    TIMESTAMPTZ NOT NULL,
+    -- AI usage & token monitoring (migration 020; all nullable, measured where
+    -- the provider reports them, NULL = unavailable, never fabricated 0).
+    agent              TEXT,            -- 'research' | 'outreach'
+    model              TEXT,            -- requested model id, e.g. 'gemini-3.8-flash'
+    response_model     TEXT,            -- model/version Gemini echoed back
+    stage              TEXT,            -- finer than call_kind (e.g. 'enrich_market')
+    campaign_id        TEXT,            -- Outreach campaign, when applicable
+    request_id         TEXT,            -- groups a logical call with its retries/repairs
+    attempt_no         INTEGER,         -- 1 = first try, 2+ = retry/repair/redraft
+    thinking_tokens    INTEGER,         -- thoughts_token_count (billed at output rate)
+    cached_tokens      INTEGER,         -- cached_content_token_count (subset of prompt)
+    tool_tokens        INTEGER,         -- tool_use_prompt_token_count (additive input)
+    grounding_requests INTEGER,         -- Google Search requests (web_search_queries)
+    prompt_chars       INTEGER,
+    prompt_words       INTEGER,
+    response_chars     INTEGER,
+    response_words     INTEGER,
+    est_input_tokens   INTEGER,         -- chars/4 heuristic (ESTIMATE)
+    est_cost_usd       NUMERIC(12,6),   -- from config/pricing.yaml (ESTIMATE)
+    pricing_version    TEXT             -- which price list produced est_cost_usd
 );
 
 CREATE INDEX IF NOT EXISTS idx_api_usage_provider_time ON api_usage(provider, created_at);
 CREATE INDEX IF NOT EXISTS idx_api_usage_created_at    ON api_usage(created_at);
+CREATE INDEX IF NOT EXISTS idx_api_usage_agent_stage_time ON api_usage(agent, stage, created_at);
 
 CREATE TABLE IF NOT EXISTS research_diagnostic_events (
     event_id BIGSERIAL PRIMARY KEY,

@@ -1,0 +1,167 @@
+"""AI usage monitoring tests (Outreach): the tracker records every physical
+generate() attempt with the new columns, retries/repairs share a request_id,
+tracking never changes generate()'s result, cost is computed from metadata
+without a provider call, and dropped records are counted.
+"""
+
+from __future__ import annotations
+
+import textwrap
+from types import SimpleNamespace
+
+import pytest
+
+from outreach import cost, llm, usage_tracker
+
+
+@pytest.fixture(autouse=True)
+def pricing_file(tmp_path, monkeypatch):
+    p = tmp_path / "pricing.yaml"
+    p.write_text(textwrap.dedent("""
+        pricing_version: "test-out"
+        default_model: "gemini-3.8-flash"
+        models:
+          gemini-3.8-flash: {input_per_million: 1.0, output_per_million: 10.0, cached_input_per_million: 0.1}
+    """), encoding="utf-8")
+    monkeypatch.setenv("CSG_PRICING_FILE", str(p))
+    cost.reset_pricing_cache()
+    yield
+    cost.reset_pricing_cache()
+
+
+@pytest.fixture
+def captured_rows(monkeypatch):
+    rows: list[dict] = []
+    monkeypatch.setattr(usage_tracker, "_write_row", rows.append)
+    return rows
+
+
+def _settle():
+    assert usage_tracker.flush(2.0) is True
+
+
+def _fake_response(text="Subject: Hi\n\nBody here", **meta):
+    base = dict(prompt_token_count=500, candidates_token_count=100, total_token_count=640,
+                thoughts_token_count=40, cached_content_token_count=0, tool_use_prompt_token_count=0)
+    base.update(meta)
+    return SimpleNamespace(text=text, model_version="gemini-3.8-flash-001",
+                           usage_metadata=SimpleNamespace(**base), candidates=[])
+
+
+def _install_client(monkeypatch, response_or_exc, *, key="k"):
+    """Make generate() see an API key and a fake client that returns/raises."""
+    monkeypatch.setattr(llm, "api_key", lambda: key)
+
+    class FakeModels:
+        def generate_content(self, **kw):
+            if isinstance(response_or_exc, Exception):
+                raise response_or_exc
+            return response_or_exc
+
+    monkeypatch.setattr(llm, "make_gemini_client", lambda k: SimpleNamespace(models=FakeModels()))
+    monkeypatch.setattr(llm, "_sleep", lambda s: None)
+
+
+def test_generate_records_success_row(captured_rows, monkeypatch):
+    _install_client(monkeypatch, _fake_response())
+    res = llm.generate("write an email", purpose="draft_message", domain="acme.com",
+                       stage="drafting", campaign_id="camp1")
+    assert res.ok  # tracking did not change the result
+    _settle()
+    assert len(captured_rows) == 1
+    row = captured_rows[0]
+    assert row["agent"] == "outreach"
+    assert row["provider"] == "gemini"
+    assert row["model"] == "gemini-3.8-flash"
+    assert row["stage"] == "drafting"
+    assert row["campaign_id"] == "camp1"
+    assert row["domain"] == "acme.com"
+    assert row["prompt_tokens"] == 500
+    assert row["thinking_tokens"] == 40
+    assert row["attempt_no"] == 1
+    assert row["success"] is True
+    # cost: input (500-0)=500@1/M=0.0005 + output (100+40)=140@10/M=0.0014 = 0.0019
+    assert row["est_cost_usd"] == pytest.approx(0.0019, abs=1e-9)
+
+
+def test_no_key_makes_no_attempt_row(captured_rows, monkeypatch):
+    monkeypatch.setattr(llm, "api_key", lambda: "")
+    res = llm.generate("x", purpose="draft_message")
+    assert not res.ok and res.failure.code == "no_key"
+    _settle()
+    assert captured_rows == []  # no provider call attempted -> no row
+
+
+def test_retry_shares_request_id_and_increments_attempt(captured_rows, monkeypatch):
+    # First call raises a retryable error, second (same client) succeeds.
+    calls = {"n": 0}
+
+    class Unavailable(Exception):
+        status_code = 503  # -> "unavailable", a retryable transient failure
+
+    class FlakyModels:
+        def generate_content(self, **kw):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise Unavailable("service temporarily unavailable")
+            return _fake_response()
+
+    monkeypatch.setattr(llm, "api_key", lambda: "k")
+    monkeypatch.setattr(llm, "make_gemini_client", lambda k: SimpleNamespace(models=FlakyModels()))
+    monkeypatch.setattr(llm, "_sleep", lambda s: None)
+    # classify_exception must treat this as retryable; rely on real classifier.
+
+    res = llm.generate("x", purpose="draft_message")
+    _settle()
+    # Two physical attempts -> two rows, one request_id, attempts 1 and 2.
+    assert len(captured_rows) == 2
+    assert len({r["request_id"] for r in captured_rows}) == 1
+    assert sorted(r["attempt_no"] for r in captured_rows) == [1, 2]
+    assert captured_rows[0]["success"] is False  # the first attempt failed
+    assert res.ok
+
+
+def test_empty_response_recorded_as_failure(captured_rows, monkeypatch):
+    _install_client(monkeypatch, _fake_response(text="   "))
+    res = llm.generate("x", purpose="draft_message")
+    assert not res.ok and res.failure.code == "empty_response"
+    _settle()
+    assert captured_rows[0]["error_kind"] == "empty_response"
+    assert captured_rows[0]["success"] is False
+
+
+def test_explicit_request_id_threads_through(captured_rows, monkeypatch):
+    _install_client(monkeypatch, _fake_response())
+    llm.generate("x", purpose="revision", request_id="shared-op")
+    _settle()
+    assert captured_rows[0]["request_id"] == "shared-op"
+
+
+def test_ambient_context_attributes_company_and_campaign(captured_rows, monkeypatch):
+    _install_client(monkeypatch, _fake_response())
+    with llm.context(domain="acme.com", campaign_id="camp-9"):
+        with llm.purpose("drafting"):
+            llm.generate("write")
+    _settle()
+    row = captured_rows[0]
+    assert row["domain"] == "acme.com"
+    assert row["campaign_id"] == "camp-9"
+    assert row["stage"] == "drafting"
+
+
+def test_explicit_args_override_ambient_context(captured_rows, monkeypatch):
+    _install_client(monkeypatch, _fake_response())
+    with llm.context(domain="ambient.com"):
+        llm.generate("x", purpose="drafting", domain="explicit.com")
+    _settle()
+    assert captured_rows[0]["domain"] == "explicit.com"
+
+
+def test_dropped_records_counted(monkeypatch):
+    import queue as _q
+    monkeypatch.setattr(usage_tracker, "_queue_obj", _q.Queue(maxsize=1))
+    monkeypatch.setattr(usage_tracker, "_ensure_worker", lambda: usage_tracker._queue_obj)
+    before = usage_tracker.dropped_records()
+    usage_tracker._enqueue({"provider": "gemini", "call_kind": "x"})
+    usage_tracker._enqueue({"provider": "gemini", "call_kind": "y"})
+    assert usage_tracker.dropped_records() == before + 1

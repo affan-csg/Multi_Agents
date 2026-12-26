@@ -283,7 +283,9 @@ def draft(
     def attempt(feedback: Optional[list[str]], style_pair: tuple[str, str]):
         prompt = render_prompt(cfg, prospect, sheet, guide, angle, style_pair, learning_context=learning_context,
                                siblings=sibling_list, previous=previous, feedback=feedback)
-        with llm.purpose("drafting"):
+        # Attribute every Gemini attempt to the company for the AI usage per-company
+        # breakdown. Label only; never affects drafting.
+        with llm.context(domain=prospect.research_domain), llm.purpose("drafting"):
             parsed_text, failure = personalize._attempt_text(prompt)
         if failure is not None:
             return None, None, failure

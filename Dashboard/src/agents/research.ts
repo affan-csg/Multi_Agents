@@ -920,6 +920,8 @@ export interface UsageDailyBucket {
   requests: number;
   failures: number;
   total_tokens: number;
+  /** Estimated cost for the day (see AiUsageSummary.cost_is_estimate). */
+  est_cost_usd?: number;
 }
 
 export interface ProviderUsage {
@@ -937,6 +939,70 @@ export interface ProviderUsage {
   total_tokens: number;
   avg_latency_ms: number | null;
   daily: UsageDailyBucket[];
+  /** AI usage monitoring (present once migration 020 / 019 is applied). */
+  thinking_tokens?: number;
+  cached_tokens?: number;
+  tool_tokens?: number;
+  grounding_requests?: number;
+  est_cost_usd?: number;
+  retry_attempts?: number;
+}
+
+/** One row of the grouped AI-usage breakdown (by agent/stage/model/etc). */
+export interface UsageBreakdownRow {
+  group: string;
+  requests: number;
+  failures: number;
+  retry_attempts: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  thinking_tokens: number;
+  cached_tokens: number;
+  tool_tokens: number;
+  total_tokens: number;
+  grounding_requests: number;
+  est_cost_usd: number;
+}
+
+export type UsageGroupBy =
+  | "agent" | "stage" | "model" | "company" | "run" | "campaign" | "provider" | "day";
+
+/** One individual request in the paginated usage log (no prompt/response body). */
+export interface UsageLogRow {
+  id: number;
+  created_at: string;
+  agent: string | null;
+  provider: string;
+  stage: string | null;
+  call_kind: string;
+  model: string | null;
+  response_model: string | null;
+  domain: string | null;
+  run_id: string | null;
+  campaign_id: string | null;
+  request_id: string | null;
+  attempt_no: number | null;
+  success: boolean;
+  status_code: number | null;
+  error_kind: string | null;
+  retry_count: number | null;
+  latency_ms: number | null;
+  prompt_tokens: number | null;
+  completion_tokens: number | null;
+  thinking_tokens: number | null;
+  cached_tokens: number | null;
+  tool_tokens: number | null;
+  total_tokens: number | null;
+  grounding_requests: number | null;
+  est_cost_usd: number | null;
+  pricing_version: string | null;
+}
+
+export interface UsageLogPage {
+  rows: UsageLogRow[];
+  next_before_id: number | null;
+  has_more: boolean;
+  cost_is_estimate: boolean;
 }
 
 /** What one server process asked of its database since it started (GET
@@ -954,6 +1020,29 @@ export interface DatabaseUsage {
   level: "ok" | "warn" | "alert" | "unknown";
 }
 
+/** Google Search grounding estimate. Grounding is billed per query with a free
+ *  allowance granted PER CALENDAR MONTH (5,000 for Gemini 3, shared across
+ *  models), so its dollar cost is computed month-by-month: the allowance applies
+ *  once per month, so a two-month window frees 2x and a sub-month window still
+ *  frees one month. It is the single largest Vertex line item, surfaced on its
+ *  own. Absent when pricing.yaml has no grounding block. */
+export interface GroundingMonth {
+  month: string;        // "YYYY-MM"
+  requests: number;
+  billable: number;
+}
+export interface GroundingUsage {
+  requests: number;
+  free_requests_per_month: number;   // per-month allowance
+  per_thousand_after: number;
+  months_covered: number;
+  free_allowance_total: number;      // allowance x months covered
+  billable_requests: number;
+  est_cost_usd: number | null;
+  by_month: GroundingMonth[];
+  full_month_window: boolean;
+}
+
 export interface UsageSummary {
   /** Set only when the window was requested as an hours-back count (e.g.
    *  "Last 7 Days"); null for "All Time" and for an explicit `since`
@@ -966,6 +1055,14 @@ export interface UsageSummary {
     gemini: ProviderUsage;
     hunter: ProviderUsage;
   };
+  /** AI usage monitoring additions (present once the usage columns exist). */
+  until?: string | null;
+  cost_is_estimate?: boolean;
+  pricing_version?: string | null;
+  dropped_records?: number;
+  grounding?: GroundingUsage | null;
+  group_by?: UsageGroupBy | null;
+  breakdown?: UsageBreakdownRow[] | null;
 }
 
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
@@ -1134,12 +1231,57 @@ export const researchApi = {
   /** Pass exactly one of `hours` (e.g. 24*7 for "Last 7 Days") or `since`
    *  (an ISO timestamp, e.g. a run's started_at, for "Latest Research
    *  Run") -- omit both for "All Time". */
-  getUsage: (opts: { hours?: number; since?: string } = {}) => {
+  getUsage: (
+    opts: { hours?: number; since?: string; until?: string; groupBy?: UsageGroupBy } = {},
+  ) => {
     const params = new URLSearchParams();
     if (opts.since) params.set("since", opts.since);
     else if (opts.hours !== undefined) params.set("hours", String(opts.hours));
+    if (opts.until) params.set("until", opts.until);
+    if (opts.groupBy) params.set("group_by", opts.groupBy);
     const qs = params.toString();
     return req<UsageSummary>(`/settings/usage${qs ? `?${qs}` : ""}`);
+  },
+
+  /** One keyset page of the AI-usage request log. Pass the previous page's
+   *  `next_before_id` as `beforeId` for the next page. No prompt/response text. */
+  getUsageLog: (
+    opts: {
+      hours?: number; since?: string; until?: string; beforeId?: number; limit?: number;
+      provider?: string; agent?: string; stage?: string; model?: string;
+      domain?: string; runId?: string; campaignId?: string;
+    } = {},
+  ) => {
+    const p = new URLSearchParams();
+    if (opts.since) p.set("since", opts.since);
+    if (opts.until) p.set("until", opts.until);
+    if (opts.beforeId !== undefined) p.set("before_id", String(opts.beforeId));
+    if (opts.limit !== undefined) p.set("limit", String(opts.limit));
+    for (const [k, v] of Object.entries({
+      provider: opts.provider, agent: opts.agent, stage: opts.stage, model: opts.model,
+      domain: opts.domain, run_id: opts.runId, campaign_id: opts.campaignId,
+    })) if (v) p.set(k, v);
+    const qs = p.toString();
+    return req<UsageLogPage>(`/settings/usage/log${qs ? `?${qs}` : ""}`);
+  },
+
+  /** Download link for a usage export (CSV/Excel), honouring the panel's
+   *  filters. A plain `<a href>` so the browser's file-download flow handles it. */
+  usageExportUrl: (opts: {
+    format: "csv" | "xlsx"; kind?: "log" | "summary"; hours?: number; since?: string;
+    until?: string; groupBy?: UsageGroupBy; provider?: string; agent?: string;
+    stage?: string; model?: string; domain?: string; runId?: string; campaignId?: string;
+  }) => {
+    const p = new URLSearchParams({ format: opts.format, kind: opts.kind ?? "log" });
+    if (opts.since) p.set("since", opts.since);
+    else if (opts.hours !== undefined) p.set("hours", String(opts.hours));
+    if (opts.until) p.set("until", opts.until);
+    if (opts.groupBy) p.set("group_by", opts.groupBy);
+    for (const [k, v] of Object.entries({
+      provider: opts.provider, agent: opts.agent, stage: opts.stage, model: opts.model,
+      domain: opts.domain, run_id: opts.runId, campaign_id: opts.campaignId,
+    })) if (v) p.set(k, v);
+    return withToken(`${BASE}/settings/usage/export?${p.toString()}`);
   },
 
   databaseUsage: () => req<DatabaseUsage>("/db-usage"),

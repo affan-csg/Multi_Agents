@@ -35,6 +35,7 @@ packages = ["src/csg"]
 
 [tool.hatch.build.targets.wheel.force-include]
 "config/icp.yaml" = "csg/config/icp.yaml"
+"config/pricing.yaml" = "csg/config/pricing.yaml"
 "prompts/qualify.md" = "csg/prompts/qualify.md"
 
 [tool.pytest.ini_options]

@@ -180,6 +180,7 @@ async def _generate(company: Company, prompt: str, run_id: Optional[str]) -> Any
     client = make_gemini_client(attempt.key)
 
     async def send() -> Any:
+        research.model_guard.enforce(research._GEMINI_MODEL, where="job_search")
         models = getattr(getattr(client, "aio", None), "models", None)
         if models is not None and hasattr(models, "generate_content"):
             return await models.generate_content(
@@ -189,16 +190,13 @@ async def _generate(company: Company, prompt: str, run_id: Optional[str]) -> Any
             config=research._request_config())
 
     try:
-        with track("gemini", "job_discovery", run_id=run_id, domain=company.domain) as usage:
+        with track("gemini", "job_discovery", run_id=run_id, domain=company.domain,
+                   model=research._GEMINI_MODEL, stage="job_discovery",
+                   prompt=prompt if isinstance(prompt, str) else None) as usage:
             response = await generate_content_async(
                 send, call_kind="job_discovery", run_id=run_id, domain=company.domain,
                 timeout_seconds=TIMEOUT_SECONDS)
-            meta = getattr(response, "usage_metadata", None)
-            if meta is not None:
-                usage.set_tokens(prompt=getattr(meta, "prompt_token_count", None),
-                                 completion=getattr(meta, "candidates_token_count", None),
-                                 total=getattr(meta, "total_token_count", None))
-                usage.token_details = gemini_token_details(meta)
+            usage.record_response_meta(response)
             return response
     finally:
         aio = getattr(client, "aio", None)

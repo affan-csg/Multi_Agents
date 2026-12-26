@@ -861,3 +861,80 @@ def release_automation_lease(conn: SupabaseConn, job: str, owner: str) -> None:
         "automation_state", {"locked_by": None, "locked_until": None},
         job=f"eq.{job}", locked_by=f"eq.{owner}",
     )
+
+
+# --- AI usage & token monitoring (api_usage) --------------------------------
+
+def insert_api_usage(conn: SupabaseConn, rows: list[dict[str, Any]]) -> None:
+    """Plain insert, one row per Gemini attempt. Called only by usage_tracker."""
+    if rows:
+        conn.insert("api_usage", rows)
+
+
+# Columns the AI Usage panel totals/breaks down (no prompt/response body exists).
+_API_USAGE_COLUMNS = (
+    "id,created_at,provider,call_kind,success,error_kind,retry_count,prompt_tokens,"
+    "completion_tokens,total_tokens,latency_ms,agent,model,response_model,stage,"
+    "campaign_id,request_id,attempt_no,thinking_tokens,cached_tokens,tool_tokens,"
+    "grounding_requests,est_input_tokens,est_cost_usd,pricing_version"
+)
+_API_USAGE_LOG_COLUMNS = _API_USAGE_COLUMNS + ",domain,run_id,status_code,prompt_chars,response_chars"
+
+
+def api_usage_between(conn: SupabaseConn, since_iso: Optional[str], until_iso: Optional[str]) -> list[dict[str, Any]]:
+    """Every usage row in [since, until), oldest first, keyset-paged on id so the
+    server's 1000-row cap never silently truncates the totals."""
+    rows: list[dict[str, Any]] = []
+    after_id = 0
+    while True:
+        conds = [f"id.gt.{after_id}"]
+        if since_iso:
+            conds.append(f"created_at.gte.{since_iso}")
+        if until_iso:
+            conds.append(f"created_at.lt.{until_iso}")
+        page = conn.select(
+            "api_usage", select=_API_USAGE_COLUMNS, order="id.asc", limit="1000",
+            **{"and": "(" + ",".join(conds) + ")"},
+        )
+        if not page:
+            break
+        rows.extend(page)
+        after_id = page[-1]["id"]
+        if len(page) < 1000:
+            break
+    return rows
+
+
+def api_usage_log_page(
+    conn: SupabaseConn,
+    *,
+    since_iso: Optional[str] = None,
+    until_iso: Optional[str] = None,
+    before_id: Optional[int] = None,
+    limit: int = 100,
+    provider: Optional[str] = None,
+    agent: Optional[str] = None,
+    stage: Optional[str] = None,
+    model: Optional[str] = None,
+    domain: Optional[str] = None,
+    run_id: Optional[str] = None,
+    campaign_id: Optional[str] = None,
+) -> list[dict[str, Any]]:
+    """One page of the request log, newest first, keyset-paginated on id."""
+    limit = max(1, min(int(limit), 500))
+    params: dict[str, Any] = {"order": "id.desc", "limit": str(limit), "select": _API_USAGE_LOG_COLUMNS}
+    conds: list[str] = []
+    if since_iso:
+        conds.append(f"created_at.gte.{since_iso}")
+    if until_iso:
+        conds.append(f"created_at.lt.{until_iso}")
+    if before_id is not None:
+        conds.append(f"id.lt.{int(before_id)}")
+    if conds:
+        params["and"] = "(" + ",".join(conds) + ")"
+    for field, val in (("provider", provider), ("agent", agent), ("stage", stage),
+                       ("model", model), ("domain", domain), ("run_id", run_id),
+                       ("campaign_id", campaign_id)):
+        if val:
+            params[field] = f"eq.{val}"
+    return conn.select("api_usage", **params)

@@ -215,6 +215,15 @@ def _fresh_learning_state():
 
 
 @pytest.fixture(autouse=True)
+def _block_usage_writes(monkeypatch):
+    """The AI-usage tracker writes api_usage rows on a background thread. Offline
+    tests must never reach a live DB, so swallow the write by default. A test that
+    asserts the persisted row opts back in by restoring `_persist_row`."""
+    from outreach import usage_tracker
+    monkeypatch.setattr(usage_tracker, "_write_row", lambda row: None)
+
+
+@pytest.fixture(autouse=True)
 def _hermetic_integrations(monkeypatch):
     """Tests must not depend on whatever .env the developer has: a real
     Calendly token would make the engine demand a fresh Calendly sync before

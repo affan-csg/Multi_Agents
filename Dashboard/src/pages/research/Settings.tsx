@@ -4,6 +4,7 @@ import { useCachedFetch, invalidate, patch } from "../../hooks/useCachedFetch";
 import { EmptyState, Icon, Skeleton, TableRowsSkeleton, formatDate } from "../../components/ui";
 import { ConfirmModal } from "../../components/ConfirmModal";
 import { UsageTab } from "./UsageTab";
+import { AiUsageTab } from "./AiUsageTab";
 
 const WEIGHT_LABELS: Record<string, string> = {
   hiring_need: "Hiring need",
@@ -262,7 +263,7 @@ export function Settings({
     return () => clearTimeout(timer);
   }, [error, success]);
 
-  const [activeTab, setActiveTab] = useState<"general" | "usage">("general");
+  const [activeTab, setActiveTab] = useState<"general" | "usage" | "ai_usage">("general");
 
   return (
     <>
@@ -291,9 +292,19 @@ export function Settings({
           <Icon name="database" size={14} />
           Usage &amp; Quota
         </button>
+        <button
+          type="button"
+          className={`settings-tab${activeTab === "ai_usage" ? " settings-tab--active" : ""}`}
+          onClick={() => setActiveTab("ai_usage")}
+        >
+          <Icon name="chart" size={14} />
+          AI Usage &amp; Cost
+        </button>
       </div>
 
-      {activeTab === "usage" ? (
+      {activeTab === "ai_usage" ? (
+        <AiUsageTab />
+      ) : activeTab === "usage" ? (
         <UsageTab />
       ) : (
       <div className="settings-grid">

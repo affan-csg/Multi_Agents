@@ -1850,14 +1850,85 @@ def insert_diagnostic_event(conn: SupabaseConn, row: dict[str, Any]) -> None:
 
 
 # What the Usage tab adds up. error_details, the one large column, is not among them.
+# The added cost/token columns are included so the AI Usage panel can total and
+# break them down; still no prompt/response text column exists to read.
 _API_USAGE_COLUMNS = ("id,created_at,provider,success,error_kind,retry_count,prompt_tokens,completion_tokens,"
-                      "total_tokens,latency_ms")
+                      "total_tokens,latency_ms,agent,model,response_model,stage,campaign_id,request_id,"
+                      "attempt_no,thinking_tokens,cached_tokens,tool_tokens,grounding_requests,"
+                      "est_input_tokens,est_cost_usd,pricing_version")
+
+# The detail columns the paginated request log shows (adds domain/run; still no bodies).
+_API_USAGE_LOG_COLUMNS = _API_USAGE_COLUMNS + ",domain,run_id,status_code,prompt_chars,response_chars"
 
 
 def api_usage_since(conn: SupabaseConn, since_iso: str) -> list[dict[str, Any]]:
     """Every call recorded since `since_iso`, oldest first. Read in pages: one request is cut at the server's row
     cap (1000), which used to make the totals stop at the first thousand calls."""
     return select_all(conn, "api_usage", key="id", select=_API_USAGE_COLUMNS, created_at=f"gte.{since_iso}")
+
+
+def api_usage_between(conn: SupabaseConn, since_iso: Optional[str], until_iso: Optional[str]) -> list[dict[str, Any]]:
+    """Every call in the [since, until) window, oldest first, paged. Either bound
+    may be None (open-ended). Used by the AI Usage panel's date-range filter."""
+    filters: dict[str, Any] = {}
+    if since_iso and until_iso:
+        # PostgREST AND of two bounds on one column.
+        filters["and"] = f"(created_at.gte.{since_iso},created_at.lt.{until_iso})"
+    elif since_iso:
+        filters["created_at"] = f"gte.{since_iso}"
+    elif until_iso:
+        filters["created_at"] = f"lt.{until_iso}"
+    return select_all(conn, "api_usage", key="id", select=_API_USAGE_COLUMNS, **filters)
+
+
+def api_usage_log_page(
+    conn: SupabaseConn,
+    *,
+    since_iso: Optional[str] = None,
+    until_iso: Optional[str] = None,
+    before_id: Optional[int] = None,
+    limit: int = 100,
+    provider: Optional[str] = None,
+    agent: Optional[str] = None,
+    stage: Optional[str] = None,
+    model: Optional[str] = None,
+    domain: Optional[str] = None,
+    run_id: Optional[str] = None,
+    campaign_id: Optional[str] = None,
+) -> list[dict[str, Any]]:
+    """One page of the request log, newest first, keyset-paginated on id (never
+    OFFSET on a growing table). Pass the previous page's smallest id as
+    ``before_id`` for the next page. Bounded page size keeps egress small."""
+    limit = max(1, min(int(limit), 500))
+    filters: dict[str, Any] = {
+        "order": "id.desc",
+        "limit": str(limit),
+        "select": _API_USAGE_LOG_COLUMNS,
+    }
+    conds: list[str] = []
+    if since_iso:
+        conds.append(f"created_at.gte.{since_iso}")
+    if until_iso:
+        conds.append(f"created_at.lt.{until_iso}")
+    if before_id is not None:
+        conds.append(f"id.lt.{int(before_id)}")
+    if conds:
+        filters["and"] = "(" + ",".join(conds) + ")"
+    if provider:
+        filters["provider"] = f"eq.{provider}"
+    if agent:
+        filters["agent"] = f"eq.{agent}"
+    if stage:
+        filters["stage"] = f"eq.{stage}"
+    if model:
+        filters["model"] = f"eq.{model}"
+    if domain:
+        filters["domain"] = f"eq.{domain}"
+    if run_id:
+        filters["run_id"] = f"eq.{run_id}"
+    if campaign_id:
+        filters["campaign_id"] = f"eq.{campaign_id}"
+    return conn.select("api_usage", **filters)
 
 
 def hunter_searches_since(conn: SupabaseConn, domain: str, since_iso: str) -> list[str]:

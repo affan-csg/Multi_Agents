@@ -243,7 +243,7 @@ def _stub_gemini(monkeypatch, answer):
 
     @contextmanager
     def track(*_a, **_k):
-        yield SimpleNamespace(set_tokens=lambda **_kw: None)
+        yield SimpleNamespace(set_tokens=lambda **_kw: None, record_response_meta=lambda *_a, **_kw: None, token_details=None)
 
     async def no_sleep(_seconds):
         return None
@@ -294,7 +294,7 @@ def test_the_top_up_loop_drives_the_real_provider_through_two_rounds(monkeypatch
 
     @contextmanager
     def track(*_a, **_k):
-        yield SimpleNamespace(set_tokens=lambda **_kw: None)
+        yield SimpleNamespace(set_tokens=lambda **_kw: None, record_response_meta=lambda *_a, **_kw: None, token_details=None)
 
     async def no_sleep(_seconds):
         return None

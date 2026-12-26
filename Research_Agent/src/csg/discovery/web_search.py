@@ -21,6 +21,7 @@ from .gemini_keys import GeminiKeyPool, is_connection_error
 from ..gemini_queue import GeminiQuotaBlocked, GeminiRetryLater, generate_content
 from ..http import Fetcher
 from ..usage_tracker import gemini_token_details, track
+from .. import model_guard
 
 # Domains we never want to discover (job boards, social media, etc.)
 _BLACKLIST_DOMAINS = {
@@ -43,7 +44,7 @@ _BLACKLIST_DOMAINS = {
     "deel.com", "remote.com", "revature.com",
 }
 
-_GEMINI_MODEL = "gemini-3.8-flash"
+_GEMINI_MODEL = model_guard.GEMINI_MODEL  # central guard; never drifts
 
 # Plain-English labels for the practice areas, used when describing the ICP to
 # the search model. Keyed by the practice_areas keys in icp.yaml.
@@ -203,21 +204,16 @@ class WebSearchProvider(DiscoveryProvider):
 
         def call(key: str):
             client = make_gemini_client(key)
-            with track("gemini", "discovery_search", run_id=self.run_id) as u:
+            with track("gemini", "discovery_search", run_id=self.run_id,
+                       model=_GEMINI_MODEL, stage="discovery", prompt=contents) as u:
+                model_guard.enforce(_GEMINI_MODEL, where="web_search.discovery")
                 response = generate_content(
                     lambda: client.models.generate_content(
                         model=_GEMINI_MODEL, contents=contents, config=config,
                     ),
                     call_kind="discovery_search", run_id=self.run_id,
                 )
-                meta = getattr(response, "usage_metadata", None)
-                if meta is not None:
-                    u.set_tokens(
-                        prompt=getattr(meta, "prompt_token_count", None),
-                        completion=getattr(meta, "candidates_token_count", None),
-                        total=getattr(meta, "total_token_count", None),
-                    )
-                    u.token_details = gemini_token_details(meta)
+                u.record_response_meta(response)
                 return response
 
         def call_with_network_retry(key: str):

@@ -1,0 +1,59 @@
+# Gemini / Vertex AI pricing for cost ESTIMATES on the Usage page.
+#
+# These are LIST prices used to estimate cost from measured token counts. They
+# are NOT your effective (committed-use / tier / intro) rate -- every dollar the
+# dashboard shows from this file is labelled an estimate until reconciled with
+# the actual Vertex AI SKU breakdown (see DEPLOYMENT.md "AI usage monitoring").
+#
+# Editing this file is how a price change is applied: bump `pricing_version`
+# (any short string, e.g. the date) so rows priced under the old list keep their
+# version, and the dashboard can tell which prices produced which estimate.
+#
+# Rates are US dollars per 1,000,000 tokens. Token semantics (confirmed from the
+# google-genai SDK UsageMetadata, so cost never double-counts):
+#   * prompt_token_count INCLUDES cached_content_token_count (cached is a subset)
+#   * candidates_token_count EXCLUDES thoughts_token_count (thinking is separate)
+#   * tool_use_prompt_token_count is ADDITIVE input (tool results fed back in)
+#   * total_token_count = prompt + candidates + tool_use + thoughts
+# so the billed breakdown is:
+#   input   = (prompt - cached) + tool_use   @ input_per_million
+#   cached  =  cached                        @ cached_input_per_million
+#   output  = (candidates + thoughts)        @ output_per_million
+# Grounding (Google Search) is billed per GROUNDING QUERY, with a free allowance
+# of 5,000 queries PER CALENDAR MONTH, shared across all Gemini 3 models/account,
+# NOT per token and NOT per prompt (each individual query is billed once the
+# month's allowance is spent). Confirmed against Google's published Gemini 3
+# pricing (ai.google.dev/gemini-api/docs/pricing) AND the Nov-Dec 2026 Vertex
+# bill: 85,880 queries billed $1,062.32 = (85,880 - 10,000 free) x $14 / 1,000,
+# where 10,000 = 5,000/month x the TWO months the bill spans (both fully used).
+# `free_requests_per_month` below is therefore the PER-MONTH allowance (5,000);
+# the monitor applies it once per calendar month, never once per arbitrary
+# window (so a 2-month window frees 10,000, a half-month still frees 5,000).
+#
+# Rates below are the CONFIRMED gemini-3.8-flash VERTEX AI rates from that bill
+# (input $1.50/M, output $7.50/M, cached input $0.15/M). NOTE: the Gemini
+# Developer API (AI Studio) lists a promotional half-price (input $0.75, output
+# $3.75, cached $0.075) through 2026-12-31, but that is a DIFFERENT surface --
+# this system uses Vertex AI Express Mode (`enterprise=True`), whose bill uses
+# the standard rates below. Edit these only if a future Vertex bill differs.
+pricing_version: "2026-12-28-vertex-confirmed"
+
+# Rate used when a model has no explicit entry below (prefix match is tried
+# first, e.g. "gemini-3.8-flash-preview" falls back to "gemini-3.8-flash").
+default_model: "gemini-3.8-flash"
+
+models:
+  gemini-3.8-flash:
+    input_per_million: 1.50          # confirmed: $24.395262 / 16,263,729 tokens
+    output_per_million: 7.50         # confirmed; thinking bills at the output rate
+    cached_input_per_million: 0.15   # confirmed: $0.003848 / 25,659 tokens
+  gemini-3.6-flash:                  # older rows may carry this model
+    input_per_million: 1.50
+    output_per_million: 7.50
+    cached_input_per_million: 0.15
+
+grounding:
+  # Per CALENDAR MONTH, shared across Gemini 3 models (the published allowance).
+  # Applied once per month by the monitor. $14/1,000 after it, each query billed.
+  free_requests_per_month: 5000
+  per_thousand_after: 14.00

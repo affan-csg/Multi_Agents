@@ -21,18 +21,19 @@ import inspect
 import random
 import sys
 import time
+import uuid
 from typing import Any, Optional, Protocol
 
 from pydantic import BaseModel
 
-from . import db, snapshots, handoff
+from . import db, snapshots, handoff, model_guard
 from .config import asset_path
 from .db import SupabaseConn
 from .gemini_queue import GeminiQuotaBlocked, GeminiRetryLater, generate_content
 from .usage_tracker import classify_error, gemini_token_details, track
 
 PROMPT_PATH = asset_path("prompts", "qualify.md")
-GEMINI_MODEL = "gemini-3.8-flash"
+GEMINI_MODEL = model_guard.GEMINI_MODEL  # central guard; never drifts
 # Requests are centrally paced by gemini_queue across all Research workers.
 GEMINI_MAX_CONCURRENCY = 1
 MAX_RETRIES = 4
@@ -133,10 +134,16 @@ class _GeminiBackend:
         )
 
         last_exc: Exception | None = None
+        _request_id = uuid.uuid4().hex
+        _attempt_no = 0
         for attempt in self._pool.attempts():
             client = self._make_client(attempt.key)
+            _attempt_no += 1
             try:
-                with track("gemini", "qualify", run_id=run_id, domain=domain) as u:
+                with track("gemini", "qualify", run_id=run_id, domain=domain,
+                           model=self.model, stage="qualify", prompt=prompt,
+                           request_id=_request_id, attempt_no=_attempt_no) as u:
+                    model_guard.enforce(self.model, where="qualify")
                     response = await asyncio.to_thread(
                         generate_content,
                         lambda: client.models.generate_content(
@@ -144,14 +151,7 @@ class _GeminiBackend:
                         ),
                         call_kind="qualify", run_id=run_id, domain=domain,
                     )
-                    meta = getattr(response, "usage_metadata", None)
-                    if meta is not None:
-                        u.set_tokens(
-                            prompt=getattr(meta, "prompt_token_count", None),
-                            completion=getattr(meta, "candidates_token_count", None),
-                            total=getattr(meta, "total_token_count", None),
-                        )
-                        u.token_details = gemini_token_details(meta)
+                    u.record_response_meta(response)
             except Exception as exc:
                 last_exc = exc
                 if isinstance(exc, (GeminiRetryLater, GeminiQuotaBlocked)):

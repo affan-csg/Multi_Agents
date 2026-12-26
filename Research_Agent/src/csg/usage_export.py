@@ -1,0 +1,130 @@
+"""CSV / Excel export of AI usage (api_usage) rows and summaries.
+
+Reads only the usage table (no prompt/response bodies exist to leak), pages the
+read so a large export never loads the whole table into memory, and writes an
+estimate-disclaimer header row into every file so a spreadsheet shared onward
+carries the caveat with it.
+"""
+
+from __future__ import annotations
+
+import csv
+from io import BytesIO, StringIO
+from typing import Any, Optional
+
+from . import db
+
+
+# Columns exported for the full/filtered log, in a readable order.
+LOG_FIELDS = [
+    "created_at", "agent", "provider", "stage", "call_kind", "model",
+    "response_model", "domain", "run_id", "campaign_id", "request_id",
+    "attempt_no", "success", "status_code", "error_kind", "retry_count",
+    "latency_ms", "prompt_tokens", "completion_tokens", "thinking_tokens",
+    "cached_tokens", "tool_tokens", "total_tokens", "grounding_requests",
+    "prompt_chars", "response_chars", "est_input_tokens", "est_cost_usd",
+    "pricing_version",
+]
+
+_DISCLAIMER = ("est_cost_usd is an ESTIMATE from configurable list prices, "
+               "not actual Vertex AI billing; token counts are measured.")
+
+
+def _read_rows(
+    *, since: Optional[str], until: Optional[str],
+    provider: Optional[str] = None, agent: Optional[str] = None,
+    stage: Optional[str] = None, model: Optional[str] = None,
+    domain: Optional[str] = None, run_id: Optional[str] = None,
+    campaign_id: Optional[str] = None, max_rows: int = 100_000,
+) -> list[dict[str, Any]]:
+    """Page the log (keyset, newest first) applying the given filters, capped at
+    ``max_rows`` so an export is bounded. Degrades to [] if the table is absent."""
+    out: list[dict[str, Any]] = []
+    before_id: Optional[int] = None
+    try:
+        conn = db.connect()
+        try:
+            while len(out) < max_rows:
+                page = db.api_usage_log_page(
+                    conn, since_iso=since, until_iso=until, before_id=before_id,
+                    limit=500, provider=provider, agent=agent, stage=stage,
+                    model=model, domain=domain, run_id=run_id, campaign_id=campaign_id)
+                if not page:
+                    break
+                out.extend(page)
+                before_id = page[-1].get("id")
+                if before_id is None or len(page) < 500:
+                    break
+        finally:
+            conn.close()
+    except db.SupabaseError:
+        return []
+    return out[:max_rows]
+
+
+def log_csv(**filters: Any) -> bytes:
+    rows = _read_rows(**filters)
+    buf = StringIO()
+    buf.write(f"# {_DISCLAIMER}\n")
+    writer = csv.DictWriter(buf, fieldnames=LOG_FIELDS, extrasaction="ignore")
+    writer.writeheader()
+    for r in rows:
+        writer.writerow({k: r.get(k) for k in LOG_FIELDS})
+    return buf.getvalue().encode("utf-8")
+
+
+def summary_csv(summary_rows: list[dict[str, Any]], group_by: str) -> bytes:
+    """Aggregated summary (one row per group) as CSV. ``summary_rows`` is the
+    breakdown the API already computed, so the numbers match the dashboard."""
+    buf = StringIO()
+    buf.write(f"# {_DISCLAIMER}\n")
+    fields = [group_by, "requests", "failures", "retry_attempts", "prompt_tokens",
+              "completion_tokens", "thinking_tokens", "cached_tokens", "tool_tokens",
+              "total_tokens", "grounding_requests", "est_cost_usd"]
+    writer = csv.writer(buf)
+    writer.writerow(fields)
+    for r in summary_rows:
+        writer.writerow([r.get("group")] + [r.get(f) for f in fields[1:]])
+    return buf.getvalue().encode("utf-8")
+
+
+def log_xlsx(**filters: Any) -> bytes:
+    from openpyxl import Workbook
+    from openpyxl.styles import Font
+
+    rows = _read_rows(**filters)
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "AI usage log"
+    ws.append([_DISCLAIMER])
+    ws["A1"].font = Font(italic=True, color="888888")
+    ws.append(LOG_FIELDS)
+    for c in ws[2]:
+        c.font = Font(bold=True)
+    for r in rows:
+        ws.append([r.get(k) for k in LOG_FIELDS])
+    buf = BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def summary_xlsx(summary_rows: list[dict[str, Any]], group_by: str) -> bytes:
+    from openpyxl import Workbook
+    from openpyxl.styles import Font
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = f"AI usage by {group_by}"
+    ws.append([_DISCLAIMER])
+    ws["A1"].font = Font(italic=True, color="888888")
+    fields = [group_by, "requests", "failures", "retry_attempts", "prompt_tokens",
+              "completion_tokens", "thinking_tokens", "cached_tokens", "tool_tokens",
+              "total_tokens", "grounding_requests", "est_cost_usd"]
+    ws.append(fields)
+    for c in ws[2]:
+        c.font = Font(bold=True)
+    for r in summary_rows:
+        ws.append([r.get("group")] + [r.get(f) for f in fields[1:]])
+    buf = BytesIO()
+    wb.save(buf)
+    return buf.getvalue()

@@ -28,6 +28,7 @@ packages = ["src/outreach"]
 
 [tool.hatch.build.targets.wheel.force-include]
 "config/outreach.yaml" = "outreach/config/outreach.yaml"
+"config/pricing.yaml" = "outreach/config/pricing.yaml"
 "config/csg_positioning.yaml" = "outreach/config/csg_positioning.yaml"
 "prompts" = "outreach/prompts"
 

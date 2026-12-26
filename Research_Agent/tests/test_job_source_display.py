@@ -17,7 +17,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -31,8 +31,14 @@ from csg.research_assessment_generation import (
 )
 from jobweb import Web, company
 
-NOW = datetime(2026, 12, 13, tzinfo=timezone.utc)
-RECENT = "2026-12-12T19:41:17+00:00"
+# Anchored to the real clock, not a fixed calendar date: merge_listing_entries()
+# and the stored-view helpers call activity() with the real now(), and a posting
+# counts as current only if its source was read within LIVE_BOARD_CONFIRMATION_DAYS
+# (14). A hardcoded RECENT silently ages out of that window and breaks these tests
+# a fortnight after they were written, so RECENT is "two days ago" and always
+# inside the window. NOW matches it (used where a test passes now= to activity()).
+NOW = datetime.now(timezone.utc)
+RECENT = (NOW - timedelta(days=2)).isoformat()
 
 
 def run(coro):
@@ -81,7 +87,8 @@ def test_a_real_past_expiry_still_closes_a_job(field):
 
 
 def test_a_future_or_missing_expiry_leaves_a_job_open():
-    assert activity(page("A B", 1, extra={"validThrough": "2027-03-01T00:00:00Z"}), NOW).status == "verified_active"
+    future_expiry = (NOW + timedelta(days=90)).isoformat()
+    assert activity(page("A B", 1, extra={"validThrough": future_expiry}), NOW).status == "verified_active"
     assert activity(page("A B", 2), NOW).status == "verified_active"
     assert EARLIEST_REAL_EXPIRY.year == 2000      # the line between a placeholder and a date
 

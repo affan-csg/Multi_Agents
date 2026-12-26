@@ -42,8 +42,11 @@ from . import grounding_trace, reply_journal
 from .. import claim_quality, evidence_strength, reconciliation
 from .. import research_fields
 from .. import consistency, coverage, recency, source_links, titles
+from .. import model_guard
 
-_GEMINI_MODEL = "gemini-3.8-flash"
+# The one model this system calls. Derived from the central guard so it can never
+# drift from the other agents' constant (see csg/model_guard.py).
+_GEMINI_MODEL = model_guard.GEMINI_MODEL
 
 # ``source`` of a value the model reported with a source URL that the provider's
 # grounding could not tie to it. See ``csg.recovery.accept_model_reported``.
@@ -4017,6 +4020,7 @@ async def _fetch_stage(
             return response
 
         async def _send(client: Any):
+            model_guard.enforce(_GEMINI_MODEL, where="research.enrich")
             async_models = getattr(getattr(client, "aio", None), "models", None)
             if async_models is not None and hasattr(async_models, "generate_content"):
                 return await async_models.generate_content(
@@ -4040,7 +4044,9 @@ async def _fetch_stage(
                 log_event("gemini_saved_reply_reused", domain=company.domain, run_id=run_id, stage=stage)
                 replies.append(_reply_summary(saved, replayed=True))
                 return saved
-            with track("gemini", "enrich_firmographics", run_id=run_id, domain=company.domain) as u:
+            with track("gemini", "enrich_firmographics", run_id=run_id, domain=company.domain,
+                       model=_GEMINI_MODEL, stage=f"enrich_{stage}" if stage else "enrich_firmographics",
+                       prompt=prompt if isinstance(prompt, str) else None) as u:
                 connection_retries = 0
                 while True:
                     client = None
@@ -4058,14 +4064,7 @@ async def _fetch_stage(
                                 else LATE_RESPONSE_GRACE_SECONDS
                             ),
                         )
-                        meta = getattr(response, "usage_metadata", None)
-                        if meta is not None:
-                            u.set_tokens(
-                                prompt=getattr(meta, "prompt_token_count", None),
-                                completion=getattr(meta, "candidates_token_count", None),
-                                total=getattr(meta, "total_token_count", None),
-                            )
-                            u.token_details = gemini_token_details(meta)
+                        u.record_response_meta(response)
                         replies.append(_reply_summary(response, replayed=False))
                         return response
                     except Exception as exc:

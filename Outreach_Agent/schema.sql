@@ -565,3 +565,46 @@ CREATE TABLE IF NOT EXISTS learning_prompt_uses (
 );
 CREATE INDEX IF NOT EXISTS idx_learning_prompt_uses_created ON learning_prompt_uses(created_at);
 CREATE INDEX IF NOT EXISTS idx_learning_prompt_uses_item    ON learning_prompt_uses(item_id);
+
+-- AI usage & token monitoring (migration 019). One row per Gemini attempt
+-- (drafting / revision / repair / redraft / conversation). Observational only:
+-- the app degrades to "no usage data" if this table is absent. No prompt or
+-- response text is stored -- counts, ids and a cost ESTIMATE only.
+CREATE TABLE IF NOT EXISTS api_usage (
+    id            BIGSERIAL PRIMARY KEY,
+    provider      TEXT NOT NULL,
+    call_kind     TEXT NOT NULL,
+    run_id        TEXT,
+    domain        TEXT,
+    success       BOOLEAN NOT NULL,
+    status_code   INTEGER,
+    error_kind    TEXT,
+    retry_count   INTEGER NOT NULL DEFAULT 0,
+    latency_ms    INTEGER,
+    prompt_tokens     INTEGER,
+    completion_tokens INTEGER,
+    total_tokens      INTEGER,
+    error_details JSONB,
+    created_at    TIMESTAMPTZ NOT NULL,
+    agent              TEXT,
+    model              TEXT,
+    response_model     TEXT,
+    stage              TEXT,
+    campaign_id        TEXT,
+    request_id         TEXT,
+    attempt_no         INTEGER,
+    thinking_tokens    INTEGER,
+    cached_tokens      INTEGER,
+    tool_tokens        INTEGER,
+    grounding_requests INTEGER,
+    prompt_chars       INTEGER,
+    prompt_words       INTEGER,
+    response_chars     INTEGER,
+    response_words     INTEGER,
+    est_input_tokens   INTEGER,
+    est_cost_usd       NUMERIC(12,6),
+    pricing_version    TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_api_usage_provider_time    ON api_usage(provider, created_at);
+CREATE INDEX IF NOT EXISTS idx_api_usage_created_at       ON api_usage(created_at);
+CREATE INDEX IF NOT EXISTS idx_api_usage_agent_stage_time ON api_usage(agent, stage, created_at);

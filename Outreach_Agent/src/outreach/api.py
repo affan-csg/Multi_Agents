@@ -497,6 +497,220 @@ def database_usage() -> dict[str, Any]:
     return db_usage.snapshot()
 
 
+# --- AI usage & token monitoring --------------------------------------------
+
+_USAGE_GROUP_KEYS = {
+    "agent": "agent", "stage": "stage", "model": "model",
+    "company": "domain", "run": "run_id", "campaign": "campaign_id",
+    "provider": "provider", "day": None,
+}
+_USAGE_SUM_FIELDS = (
+    "prompt_tokens", "completion_tokens", "total_tokens", "thinking_tokens",
+    "cached_tokens", "tool_tokens", "grounding_requests", "est_cost_usd",
+)
+
+
+def _usage_rows_for_window(since: Optional[str], until: Optional[str], hours: Optional[int]):
+    from datetime import datetime, timedelta, timezone
+
+    if since is None and hours is not None:
+        since = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
+    try:
+        conn = db.connect()
+        try:
+            rows = db.api_usage_between(conn, since, until)
+        finally:
+            conn.close()
+    except db.SupabaseError:
+        rows = []
+    return rows, since
+
+
+def _is_full_month_window(since: Optional[str], until: Optional[str]) -> bool:
+    """True when the window is a single calendar month, so the monthly grounding
+    free allowance applies exactly once. Conservatively False otherwise."""
+    from datetime import datetime, timezone
+
+    if not since or not until:
+        return False
+    try:
+        a = datetime.fromisoformat(since.replace("Z", "+00:00"))
+        b = datetime.fromisoformat(until.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if a.tzinfo is None:
+        a = a.replace(tzinfo=timezone.utc)
+    if b.tzinfo is None:
+        b = b.replace(tzinfo=timezone.utc)
+    return (a.year == b.year and a.month == b.month
+            and a.day == 1 and a.hour == 0 and a.minute == 0)
+
+
+def _usage_breakdown(rows: list[dict[str, Any]], group_by: Optional[str]) -> Optional[list[dict[str, Any]]]:
+    if not group_by or group_by not in _USAGE_GROUP_KEYS:
+        return None
+    key = _USAGE_GROUP_KEYS[group_by]
+    buckets: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        label = (r.get("created_at") or "")[:10] if group_by == "day" else (r.get(key) or "(none)")
+        b = buckets.setdefault(str(label), {"group": str(label), "requests": 0, "failures": 0,
+                                            "retry_attempts": 0, **{f: 0 for f in _USAGE_SUM_FIELDS}})
+        b["requests"] += 1
+        if not r.get("success"):
+            b["failures"] += 1
+        if (r.get("attempt_no") or 1) > 1:
+            b["retry_attempts"] += 1
+        for f in _USAGE_SUM_FIELDS:
+            v = r.get(f)
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                b[f] += v
+    ordered = sorted(buckets.values(),
+                     key=lambda b: (b.get("est_cost_usd") or 0.0, b.get("requests") or 0), reverse=True)
+    for b in ordered:
+        b["est_cost_usd"] = round(b.get("est_cost_usd") or 0.0, 6)
+    return ordered
+
+
+@app.get("/settings/usage")
+def get_usage(hours: Optional[int] = None, since: Optional[str] = None,
+              until: Optional[str] = None, group_by: Optional[str] = None) -> dict[str, Any]:
+    """Gemini token/cost rollup for the AI Usage panel. Observational: a missing
+    api_usage table degrades to 'no data', never a 500. Cost is an ESTIMATE."""
+    from . import cost as _cost, usage_tracker
+
+    rows, since = _usage_rows_for_window(since, until, hours)
+    s = {"requests": 0, "successes": 0, "failures": 0, "retries": 0, "retry_attempts": 0,
+         "avg_latency_ms": None, **{f: 0 for f in _USAGE_SUM_FIELDS}}
+    latencies: list[int] = []
+    daily: dict[str, dict[str, Any]] = {}
+    grounding_by_month: dict[str, int] = {}
+    for r in rows:
+        if r.get("provider") != "gemini":
+            continue
+        g = r.get("grounding_requests")
+        if isinstance(g, (int, float)) and not isinstance(g, bool):
+            month = (r.get("created_at") or "")[:7] or "unknown"
+            grounding_by_month[month] = grounding_by_month.get(month, 0) + int(g)
+        s["requests"] += 1
+        s["successes" if r.get("success") else "failures"] += 1
+        s["retries"] += r.get("retry_count") or 0
+        if (r.get("attempt_no") or 1) > 1:
+            s["retry_attempts"] += 1
+        for f in _USAGE_SUM_FIELDS:
+            v = r.get(f)
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                s[f] += v
+        if r.get("latency_ms") is not None:
+            latencies.append(r["latency_ms"])
+        day = (r.get("created_at") or "")[:10]
+        if day:
+            d = daily.setdefault(day, {"requests": 0, "failures": 0, "total_tokens": 0, "est_cost_usd": 0.0})
+            d["requests"] += 1
+            if not r.get("success"):
+                d["failures"] += 1
+            d["total_tokens"] += r.get("total_tokens") or 0
+            d["est_cost_usd"] += r.get("est_cost_usd") or 0.0
+    if latencies:
+        s["avg_latency_ms"] = round(sum(latencies) / len(latencies))
+    s["est_cost_usd"] = round(s["est_cost_usd"], 6)
+    # Grounding: per-query charge with a free allowance granted PER CALENDAR
+    # MONTH, so cost is computed month-by-month (the allowance applies once per
+    # month, not once per window).
+    g_rates = _cost.grounding_rates()
+    grounding_block = None
+    if g_rates is not None:
+        free = g_rates["free_requests_per_month"]
+        n_months = max(len(grounding_by_month), 1)
+        billable_total = sum(max(c - free, 0) for c in grounding_by_month.values())
+        grounding_block = {
+            "requests": s.get("grounding_requests", 0),
+            "free_requests_per_month": free,
+            "per_thousand_after": g_rates["per_thousand_after"],
+            "months_covered": len(grounding_by_month),
+            "free_allowance_total": free * n_months,
+            "billable_requests": billable_total,
+            "est_cost_usd": _cost.grounding_cost_by_month(grounding_by_month),
+            "by_month": [
+                {"month": m, "requests": c, "billable": max(c - free, 0)}
+                for m, c in sorted(grounding_by_month.items())
+            ],
+            "full_month_window": _is_full_month_window(since, until),
+        }
+    return {
+        "window_hours": hours, "since": since, "until": until,
+        "cost_is_estimate": True, "pricing_version": _cost.pricing_version(),
+        "dropped_records": usage_tracker.dropped_records(),
+        "grounding": grounding_block,
+        "group_by": group_by if group_by in _USAGE_GROUP_KEYS else None,
+        "breakdown": _usage_breakdown(rows, group_by),
+        "providers": {"gemini": {**s, "daily": [
+            {"date": day, **c, "est_cost_usd": round(c.get("est_cost_usd", 0.0), 6)}
+            for day, c in sorted(daily.items())]}},
+    }
+
+
+@app.get("/settings/usage/log")
+def get_usage_log(since: Optional[str] = None, until: Optional[str] = None,
+                  before_id: Optional[int] = None, limit: int = 100,
+                  provider: Optional[str] = None, agent: Optional[str] = None,
+                  stage: Optional[str] = None, model: Optional[str] = None,
+                  domain: Optional[str] = None, run_id: Optional[str] = None,
+                  campaign_id: Optional[str] = None) -> dict[str, Any]:
+    """One keyset-paginated page of usage rows, newest first. No bodies stored."""
+    try:
+        conn = db.connect()
+        try:
+            rows = db.api_usage_log_page(
+                conn, since_iso=since, until_iso=until, before_id=before_id, limit=limit,
+                provider=provider, agent=agent, stage=stage, model=model,
+                domain=domain, run_id=run_id, campaign_id=campaign_id)
+        finally:
+            conn.close()
+    except db.SupabaseError:
+        rows = []
+    next_before = rows[-1]["id"] if rows and "id" in rows[-1] else None
+    return {"rows": rows, "next_before_id": next_before,
+            "has_more": len(rows) >= max(1, min(int(limit), 500)), "cost_is_estimate": True}
+
+
+@app.get("/settings/usage/export")
+def export_usage(format: str = "csv", kind: str = "log", since: Optional[str] = None,
+                 until: Optional[str] = None, hours: Optional[int] = None,
+                 group_by: Optional[str] = None, provider: Optional[str] = None,
+                 agent: Optional[str] = None, stage: Optional[str] = None,
+                 model: Optional[str] = None, domain: Optional[str] = None,
+                 run_id: Optional[str] = None, campaign_id: Optional[str] = None) -> Response:
+    """Download usage as CSV or Excel (kind=log | summary). Cost cols are estimates."""
+    from . import usage_export
+
+    fmt = (format or "csv").lower()
+    if fmt not in ("csv", "xlsx"):
+        raise HTTPException(status_code=400, detail="format must be csv or xlsx")
+    filters = dict(provider=provider, agent=agent, stage=stage, model=model,
+                   domain=domain, run_id=run_id, campaign_id=campaign_id)
+    if kind == "summary":
+        gb = group_by if group_by in _USAGE_GROUP_KEYS else "stage"
+        rows, _ = _usage_rows_for_window(since, until, hours)
+        summary_rows = _usage_breakdown(rows, gb) or []
+        content = (usage_export.summary_xlsx(summary_rows, gb) if fmt == "xlsx"
+                   else usage_export.summary_csv(summary_rows, gb))
+        base = f"ai-usage-by-{gb}"
+    else:
+        if since is None and hours is not None:
+            from datetime import datetime, timedelta, timezone
+            since = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
+        content = (usage_export.log_xlsx(since=since, until=until, **filters) if fmt == "xlsx"
+                   else usage_export.log_csv(since=since, until=until, **filters))
+        base = "ai-usage-log"
+    if fmt == "xlsx":
+        media = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        filename = f"{base}.xlsx"
+    else:
+        media, filename = "text/csv", f"{base}.csv"
+    return Response(content=content, media_type=media,
+                    headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+
+
 @app.get("/prospects")
 def list_prospects(run_id: Optional[str] = None, assessment: bool = True) -> list[dict[str, Any]]:
     """Every cached prospect (or those imported from ``run_id``), best score first, for the Prospects table.

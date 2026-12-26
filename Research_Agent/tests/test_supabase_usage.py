@@ -549,3 +549,86 @@ def test_an_attempt_with_more_stages_than_the_light_read_covers_is_read_in_full(
         conn.add("agent_job_checkpoints", {"job_id": "j", "checkpoint_key": f"enrich:{name}", "status": "done",
                                            "updated_at": "2026-12-01T00:00:00", "payload": _payload(None, complete, stages)})
     assert db.stalled_by_run(conn, ["r"])["r"] == _reference_stalled(conn, "r") == ["last.com", "late.com"]
+
+
+# --- AI usage monitoring reads stay inside their budget -----------------------
+
+class _UsageCountingConn:
+    """A minimal conn that counts selects and understands exactly the filters the
+    usage readers use (and=(...), eq., order, limit). It never OFFSET-scans, so a
+    test can prove the log pages by keyset, not by page offset."""
+
+    def __init__(self, rows):
+        self._rows = rows
+        self.requests = 0
+        self.bytes = 0
+        self.saw_offset = False
+
+    def close(self):
+        pass
+
+    def select(self, table, **params):
+        self.requests += 1
+        if "offset" in params and params["offset"]:
+            self.saw_offset = True
+        rows = list(self._rows)
+        def _cmp(a, b):
+            try:
+                return float(a), float(b)
+            except (TypeError, ValueError):
+                return str(a), str(b)
+
+        def _apply(rows, col, op, val):
+            if op == "eq":
+                return [r for r in rows if str(r.get(col)) == val]
+            kept = []
+            for r in rows:
+                lv, rv = _cmp(r.get(col), val)
+                if (op == "gt" and lv > rv) or (op == "lt" and lv < rv) or (op == "gte" and lv >= rv):
+                    kept.append(r)
+            return kept
+
+        # Apply the and=(cond,cond) keyset/window conditions we actually emit.
+        cond = params.get("and")
+        if cond:
+            for part in cond.strip("()").split(","):
+                col, op, val = part.split(".", 2)
+                rows = _apply(rows, col, op, val)
+        for col in ("provider", "agent", "stage", "model", "domain", "run_id", "campaign_id", "id", "created_at"):
+            if col in params:
+                op, _, want = params[col].partition(".")
+                rows = _apply(rows, col, op, want)
+        order = params.get("order", "")
+        if order.startswith("id."):
+            rows.sort(key=lambda r: r["id"], reverse=order.endswith("desc"))
+        limit = int(params.get("limit", len(rows)))
+        rows = rows[:limit]
+        self.bytes += len(json.dumps(rows, default=str))
+        return rows
+
+
+def _usage_rows(n):
+    return [{"id": i, "provider": "gemini", "created_at": f"2026-12-20T00:00:{i % 60:02d}+00:00",
+             "stage": "enrich", "agent": "research", "model": "gemini-3.8-flash",
+             "est_cost_usd": 0.001, "total_tokens": 100} for i in range(1, n + 1)]
+
+
+def test_usage_log_pages_by_keyset_never_offset():
+    conn = _UsageCountingConn(_usage_rows(250))
+    first = db.api_usage_log_page(conn, limit=100)
+    assert len(first) == 100
+    assert first[0]["id"] == 250 and first[-1]["id"] == 151  # newest first
+    nxt = db.api_usage_log_page(conn, limit=100, before_id=first[-1]["id"])
+    assert nxt[0]["id"] == 150
+    assert conn.saw_offset is False          # keyset, never OFFSET on a growing table
+    assert conn.requests == 2                # one request per page, bounded
+
+
+def test_usage_between_pages_to_completeness():
+    conn = _UsageCountingConn(_usage_rows(10))
+    rows = db.api_usage_between(conn, None, None)
+    assert len(rows) == 10
+    # Keyset paging reads one page then one empty confirm -- bounded, never the
+    # server's 1000-row cut masquerading as "all rows".
+    assert conn.requests == 2
+    assert conn.saw_offset is False

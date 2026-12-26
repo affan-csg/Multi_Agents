@@ -18,12 +18,16 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
+import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Iterator, Optional
 
+from . import cost as _cost
 from .diagnostics import log_event, worker_version
+
+AGENT_NAME = "research"
 
 _LOCK = threading.Lock()
 
@@ -50,7 +54,61 @@ class _Usage:
     # tool, cache). Logged on the provider_call diagnostic event only -- no
     # schema change.
     token_details: Optional[dict[str, int]] = None
+    # --- AI usage monitoring (added columns; all optional, all nullable) ------
+    model: Optional[str] = None               # requested model id
+    response_model: Optional[str] = None       # model/version Gemini echoes back
+    stage: Optional[str] = None                # finer than call_kind
+    campaign_id: Optional[str] = None          # Outreach only; None here
+    request_id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    attempt_no: int = 1
+    thinking_tokens: Optional[int] = None
+    cached_tokens: Optional[int] = None
+    tool_tokens: Optional[int] = None
+    grounding_requests: Optional[int] = None
+    prompt_chars: Optional[int] = None
+    prompt_words: Optional[int] = None
+    response_chars: Optional[int] = None
+    response_words: Optional[int] = None
+    est_input_tokens: Optional[int] = None
+    est_cost_usd: Optional[float] = None
+    pricing_version: Optional[str] = None
     _start: float = field(default_factory=time.monotonic)
+
+    def record_prompt(self, prompt: Optional[str]) -> None:
+        """Cheap, local, pre-call sizing. Stores no prompt text -- only counts
+        and a ~chars/4 input-token estimate (flagged as an estimate upstream)."""
+        if not isinstance(prompt, str):
+            return
+        self.prompt_chars = len(prompt)
+        self.prompt_words = len(prompt.split())
+        self.est_input_tokens = (len(prompt) + 3) // 4
+
+    def record_response_meta(self, response: Any) -> None:
+        """After-call capture from the response already in hand: token
+        breakdown, grounding requests, response size, echoed model, and the
+        cost estimate. Never raises and never makes a provider call."""
+        try:
+            text = getattr(response, "text", None)
+            if isinstance(text, str):
+                self.response_chars = len(text)
+                self.response_words = len(text.split())
+            meta = getattr(response, "usage_metadata", None)
+            counts = _cost.extract_tokens(meta, response)
+            self.prompt_tokens = counts.prompt_tokens
+            self.completion_tokens = counts.completion_tokens
+            self.total_tokens = counts.total_tokens
+            self.thinking_tokens = counts.thinking_tokens
+            self.cached_tokens = counts.cached_tokens
+            self.tool_tokens = counts.tool_tokens
+            self.grounding_requests = counts.grounding_requests
+            self.token_details = _detail_map(counts)
+            model_version = getattr(response, "model_version", None)
+            if isinstance(model_version, str):
+                self.response_model = model_version
+            self.est_cost_usd = _cost.estimate_cost(counts, self.model)
+            self.pricing_version = _cost.pricing_version()
+        except Exception:
+            pass  # after-call capture must never surface to the caller
 
     def mark_failure(
         self, status_code: Optional[int] = None, error_kind: Optional[str] = None,
@@ -91,12 +149,31 @@ def gemini_token_details(meta: Any) -> Optional[dict[str, int]]:
     return details or None
 
 
+def _detail_map(counts: "_cost.TokenCounts") -> Optional[dict[str, int]]:
+    """The thinking/tool/cached subset, for the diagnostic event (unchanged
+    shape, so existing readers keep working)."""
+    details = {
+        "thoughts": counts.thinking_tokens,
+        "tool_use_prompt": counts.tool_tokens,
+        "cached_content": counts.cached_tokens,
+    }
+    kept = {k: v for k, v in details.items() if isinstance(v, int)}
+    return kept or None
+
+
 @contextmanager
 def track(
     provider: str,
     call_kind: str,
     run_id: Optional[str] = None,
     domain: Optional[str] = None,
+    *,
+    model: Optional[str] = None,
+    stage: Optional[str] = None,
+    campaign_id: Optional[str] = None,
+    request_id: Optional[str] = None,
+    attempt_no: int = 1,
+    prompt: Optional[str] = None,
 ) -> Iterator[_Usage]:
     """Wrap one outbound call. On any exception raised inside the block, the
     row is recorded as a failure (best-guess status_code/error_kind from the
@@ -104,11 +181,23 @@ def track(
     manager never swallows or alters caller behavior.
 
     Usage:
-        with track("gemini", "enrich_firmographics", domain=company.domain) as u:
+        with track("gemini", "enrich_firmographics", domain=d, model=MODEL,
+                   stage="enrich", prompt=prompt) as u:
             response = client.models.generate_content(...)
-            u.set_tokens(*extract_gemini_tokens(response))
+            u.record_response_meta(response)
+
+    ``request_id`` groups a logical operation's physical attempts; pass the same
+    value with an incrementing ``attempt_no`` for each retry/repair so overhead
+    is just the rows beyond attempt 1.
     """
-    usage = _Usage(provider=provider, call_kind=call_kind, run_id=run_id, domain=domain)
+    usage = _Usage(
+        provider=provider, call_kind=call_kind, run_id=run_id, domain=domain,
+        model=model, stage=stage or call_kind, campaign_id=campaign_id,
+        attempt_no=attempt_no,
+    )
+    if request_id:
+        usage.request_id = request_id
+    usage.record_prompt(prompt)
     try:
         yield usage
     except asyncio.CancelledError:
@@ -236,8 +325,8 @@ def classify_error(exc: Exception) -> str:
     return "other"
 
 
-def _record_async(usage: _Usage, latency_ms: int) -> None:
-    row = {
+def _row_from_usage(usage: _Usage, latency_ms: int) -> dict[str, Any]:
+    return {
         "provider": usage.provider,
         "call_kind": usage.call_kind,
         "run_id": usage.run_id,
@@ -253,7 +342,30 @@ def _record_async(usage: _Usage, latency_ms: int) -> None:
         "worker_version": worker_version(),
         "error_details": usage.error_details,
         "created_at": _utc_now_iso(),
+        # --- AI usage monitoring columns -------------------------------------
+        "agent": AGENT_NAME,
+        "model": usage.model,
+        "response_model": usage.response_model,
+        "stage": usage.stage,
+        "campaign_id": usage.campaign_id,
+        "request_id": usage.request_id,
+        "attempt_no": usage.attempt_no,
+        "thinking_tokens": usage.thinking_tokens,
+        "cached_tokens": usage.cached_tokens,
+        "tool_tokens": usage.tool_tokens,
+        "grounding_requests": usage.grounding_requests,
+        "prompt_chars": usage.prompt_chars,
+        "prompt_words": usage.prompt_words,
+        "response_chars": usage.response_chars,
+        "response_words": usage.response_words,
+        "est_input_tokens": usage.est_input_tokens,
+        "est_cost_usd": usage.est_cost_usd,
+        "pricing_version": usage.pricing_version,
     }
+
+
+def _record_async(usage: _Usage, latency_ms: int) -> None:
+    row = _row_from_usage(usage, latency_ms)
     log_event(
         "provider_call",
         provider=usage.provider,
@@ -270,12 +382,7 @@ def _record_async(usage: _Usage, latency_ms: int) -> None:
         created_at=row["created_at"],
         **({"token_details": usage.token_details} if usage.token_details else {}),
     )
-    # A daemon thread per call is deliberately simple (usage volume is low --
-    # at most a few dozen calls per research run) rather than a shared queue/
-    # worker: it guarantees this module can never block the caller waiting
-    # for a DB round trip, and a process exit mid-write just drops that one
-    # row, which is fine for a best-effort metrics table.
-    threading.Thread(target=_write_row, args=(row,), daemon=True).start()
+    _enqueue(row)
 
 
 def _persist_row(row: dict[str, Any]) -> None:
@@ -291,11 +398,119 @@ def _persist_row(row: dict[str, Any]) -> None:
 
 
 # Indirection point for the write itself. The offline test suite replaces this
-# for the whole session (tests/conftest.py) so a fire-and-forget daemon thread
-# can never reach the live api_usage table -- including a thread that outlives
-# the test which spawned it and any function-scoped db monkeypatch. Tests that
-# assert the persisted row opt back into `_persist_row` explicitly.
+# for the whole session (tests/conftest.py) so the background worker can never
+# reach the live api_usage table. Tests that assert the persisted row opt back
+# into `_persist_row` explicitly.
 _write_row = _persist_row
+
+
+# --- bounded background writer ---------------------------------------------
+#
+# One worker thread drains a bounded queue, instead of a thread per call. This
+# keeps thread count flat under a burst (a big research run), still never blocks
+# the caller (enqueue is non-blocking; a full queue DROPS the row and counts it
+# rather than waiting), and shuts down gracefully (atexit drains what is queued
+# within a short deadline). A dropped row is acceptable for a best-effort
+# metrics table, but it is never silent: `dropped_records()` exposes the count,
+# the Usage endpoint surfaces it, and each drop logs once.
+
+import atexit
+import queue as _queue
+
+_MAX_QUEUE = 2000            # bound: memory stays flat even under a burst
+_SHUTDOWN_DRAIN_SECONDS = 3.0
+
+_queue_obj: "Optional[_queue.Queue[Optional[dict[str, Any]]]]" = None
+_worker: Optional[threading.Thread] = None
+_dropped = 0
+_written = 0
+_worker_lock = threading.Lock()
+
+
+def _ensure_worker() -> "Optional[_queue.Queue[Optional[dict[str, Any]]]]":
+    global _queue_obj, _worker
+    with _worker_lock:
+        if _queue_obj is None:
+            _queue_obj = _queue.Queue(maxsize=_MAX_QUEUE)
+        if _worker is None or not _worker.is_alive():
+            _worker = threading.Thread(
+                target=_drain_loop, args=(_queue_obj,),
+                name="usage-writer", daemon=True,
+            )
+            _worker.start()
+        return _queue_obj
+
+
+def _drain_loop(q: "_queue.Queue[Optional[dict[str, Any]]]") -> None:
+    global _written
+    while True:
+        item = q.get()
+        try:
+            if item is None:  # shutdown sentinel
+                return
+            _write_row(item)
+            _written += 1
+        except Exception:
+            pass  # never let a write error kill the worker
+        finally:
+            q.task_done()
+
+
+def _enqueue(row: dict[str, Any]) -> None:
+    """Hand a row to the background writer without ever blocking the caller.
+    A full queue drops the row (counted + logged once), never waits."""
+    global _dropped
+    try:
+        q = _ensure_worker()
+        if q is None:
+            return
+        q.put_nowait(row)
+    except _queue.Full:
+        _dropped += 1
+        log_event("usage_record_dropped", provider=row.get("provider"),
+                  call_kind=row.get("call_kind"), dropped_total=_dropped)
+    except Exception:
+        pass  # enqueue must never surface to the caller
+
+
+def dropped_records() -> int:
+    """How many usage rows were dropped because the writer queue was full.
+    Surfaced on the Usage endpoint as tracking overhead; 0 in normal operation."""
+    return _dropped
+
+
+def written_records() -> int:
+    """How many usage rows the background writer has persisted this process."""
+    return _written
+
+
+def flush(timeout: float = _SHUTDOWN_DRAIN_SECONDS) -> bool:
+    """Block until the queued rows are written or ``timeout`` elapses. Returns
+    True if the queue drained in time. Used by graceful shutdown and tests; not
+    on any request path."""
+    q = _queue_obj
+    if q is None:
+        return True
+    deadline = time.monotonic() + timeout
+    while not q.empty() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return q.empty()
+
+
+@atexit.register
+def _shutdown() -> None:
+    """Best-effort graceful drain at process exit: give the writer a short window
+    to flush what is queued, then stop it. Never raises."""
+    try:
+        flush(_SHUTDOWN_DRAIN_SECONDS)
+        q = _queue_obj
+        if q is not None:
+            try:
+                q.put_nowait(None)  # wake the worker to exit
+            except Exception:
+                pass
+    except Exception:
+        pass
 
 
 def record_usage(
@@ -331,6 +546,8 @@ def record_usage(
         "worker_version": worker_version(),
         "error_details": error_details,
         "created_at": _utc_now_iso(),
+        "agent": AGENT_NAME,
+        "stage": call_kind,
     }
     log_event(
         "provider_call",
@@ -347,4 +564,4 @@ def record_usage(
         latency_ms=latency_ms,
         created_at=row["created_at"],
     )
-    threading.Thread(target=_write_row, args=(row,), daemon=True).start()
+    _enqueue(row)

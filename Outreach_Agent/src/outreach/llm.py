@@ -58,9 +58,13 @@ import time
 from dataclasses import dataclass, field
 from typing import Iterator, Optional
 
+from . import model_guard
+
 log = logging.getLogger("outreach.llm")
 
-GEMINI_MODEL = "gemini-3.8-flash"
+# The one model Outreach and the Conversation Agent call. Derived from the central
+# guard so it can never drift from Research's constant (see outreach/model_guard.py).
+GEMINI_MODEL = model_guard.GEMINI_MODEL
 API_KEY_ENV = "GEMINI_API_KEY"
 
 REQUEST_TIMEOUT_SECONDS = 45.0
@@ -176,6 +180,11 @@ def redact(text: object) -> str:
 _last_failure: contextvars.ContextVar[Optional[LlmFailure]] = contextvars.ContextVar(
     "outreach_llm_last_failure", default=None)
 _purpose: contextvars.ContextVar[str] = contextvars.ContextVar("outreach_llm_purpose", default="llm")
+# Optional usage-attribution context (company domain, campaign) for AI usage
+# monitoring. Purely a label on the usage row -- never changes behaviour. Set via
+# the `context()` manager around a drafting/revision/reply block.
+_usage_context: contextvars.ContextVar[dict] = contextvars.ContextVar(
+    "outreach_llm_usage_context", default={})
 
 
 def last_failure() -> Optional[LlmFailure]:
@@ -216,6 +225,19 @@ def purpose(name: str) -> Iterator[None]:
         yield
     finally:
         _purpose.reset(token)
+
+
+@contextlib.contextmanager
+def context(*, domain: Optional[str] = None, campaign_id: Optional[str] = None) -> Iterator[None]:
+    """Attribute every ``generate`` inside the block to a company and/or campaign
+    for AI usage monitoring (the per-company / per-campaign breakdowns). Purely a
+    label on the usage row: it never changes drafting, sending or any behaviour,
+    and a caller that omits it just records the row without those dimensions."""
+    token = _usage_context.set({"domain": domain, "campaign_id": campaign_id})
+    try:
+        yield
+    finally:
+        _usage_context.reset(token)
 
 
 # --- the client -------------------------------------------------------------
@@ -343,14 +365,28 @@ def _log_failure(failure: LlmFailure) -> None:
     )
 
 
-def generate(prompt: str, *, purpose: Optional[str] = None) -> LlmResult:
+def generate(
+    prompt: str,
+    *,
+    purpose: Optional[str] = None,
+    stage: Optional[str] = None,
+    domain: Optional[str] = None,
+    campaign_id: Optional[str] = None,
+    request_id: Optional[str] = None,
+) -> LlmResult:
     """Ask Gemini once (plus at most one retry of a transient failure).
 
     Never raises for a provider problem: the outcome is an ``LlmResult`` whose
     ``failure`` says what happened, and the same failure is available from
     ``last_failure()`` for the compatibility wrappers. ``BaseException``s that
     are not ``Exception``s (KeyboardInterrupt, a test guard's ``pytest.fail``)
-    propagate untouched."""
+    propagate untouched.
+
+    AI usage monitoring: every physical attempt is recorded via usage_tracker
+    (one row per attempt, sharing one ``request_id`` so retries group as
+    overhead). ``stage``/``domain``/``campaign_id`` are context from the caller;
+    they default to None and tracking never affects the call. The ``no_key``
+    short-circuit makes no provider call, so it is not recorded as an attempt."""
     label = purpose or _purpose.get()
     _last_failure.set(None)
 
@@ -361,19 +397,42 @@ def generate(prompt: str, *, purpose: Optional[str] = None) -> LlmResult:
         _log_failure(failure)
         return LlmResult(failure=failure)
 
+    import uuid as _uuid
+    from . import usage_tracker
+
+    stage = stage or label
+    # Fall back to the ambient usage context (set via `context()`) for attribution
+    # the caller did not pass explicitly. Label only -- never affects the call.
+    _ctx = _usage_context.get()
+    if domain is None:
+        domain = _ctx.get("domain")
+    if campaign_id is None:
+        campaign_id = _ctx.get("campaign_id")
+    req_id = request_id or _uuid.uuid4().hex
+
     attempts = 0
     failure: Optional[LlmFailure] = None
     while attempts <= MAX_RETRIES:
         attempts += 1
         delay_hint: Optional[float] = None
         try:
-            client = make_gemini_client(key)
-            resp = client.models.generate_content(
-                model=GEMINI_MODEL, contents=prompt, config=_request_config())
-            text = getattr(resp, "text", None)
-            if isinstance(text, str) and text.strip():
-                log.debug("llm_ok purpose=%s attempts=%s model=%s", label or "-", attempts, GEMINI_MODEL)
-                return LlmResult(text=text, attempts=attempts)
+            with usage_tracker.track(
+                "gemini", label or "generate", domain=domain,
+                model=GEMINI_MODEL, stage=stage, campaign_id=campaign_id,
+                request_id=req_id, attempt_no=attempts, prompt=prompt,
+            ) as _u:
+                model_guard.enforce(GEMINI_MODEL, where="outreach.llm.generate")
+                client = make_gemini_client(key)
+                resp = client.models.generate_content(
+                    model=GEMINI_MODEL, contents=prompt, config=_request_config())
+                _u.record_response_meta(resp)
+                text = getattr(resp, "text", None)
+                if isinstance(text, str) and text.strip():
+                    log.debug("llm_ok purpose=%s attempts=%s model=%s", label or "-", attempts, GEMINI_MODEL)
+                    return LlmResult(text=text, attempts=attempts)
+                # Empty/blocked answer is not an exception: mark the row so it is
+                # not counted as a silent success, then stop retrying.
+                _u.mark_failure(error_kind="empty_response")
             failure = LlmFailure(code="empty_response", attempts=attempts, purpose=label)
             break  # asking again for the same prompt rarely changes a blocked/empty answer
         except Exception as exc:  # noqa: BLE001 - classified, never re-raised

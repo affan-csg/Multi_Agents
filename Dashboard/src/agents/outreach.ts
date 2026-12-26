@@ -4,7 +4,9 @@
 
 import { agentBaseUrl } from "./registry";
 import { withToken } from "../auth";
-import type { CompanyResearchAssessment, DatabaseUsage } from "./research";
+import type {
+  CompanyResearchAssessment, DatabaseUsage, UsageSummary, UsageLogPage, UsageGroupBy,
+} from "./research";
 
 const BASE = agentBaseUrl("outreach");
 
@@ -756,6 +758,57 @@ export const outreachApi = {
       .then((r) => r.count),
 
   databaseUsage: () => req<DatabaseUsage>("/db-usage"),
+
+  /** AI (Gemini) token/cost usage for the Outreach agent -- same shape as
+   *  Research's so the AI Usage panel reads both agents identically. */
+  getUsage: (
+    opts: { hours?: number; since?: string; until?: string; groupBy?: UsageGroupBy } = {},
+  ) => {
+    const params = new URLSearchParams();
+    if (opts.since) params.set("since", opts.since);
+    else if (opts.hours !== undefined) params.set("hours", String(opts.hours));
+    if (opts.until) params.set("until", opts.until);
+    if (opts.groupBy) params.set("group_by", opts.groupBy);
+    const qs = params.toString();
+    return req<UsageSummary>(`/settings/usage${qs ? `?${qs}` : ""}`);
+  },
+
+  getUsageLog: (
+    opts: {
+      hours?: number; since?: string; until?: string; beforeId?: number; limit?: number;
+      provider?: string; agent?: string; stage?: string; model?: string;
+      domain?: string; runId?: string; campaignId?: string;
+    } = {},
+  ) => {
+    const p = new URLSearchParams();
+    if (opts.since) p.set("since", opts.since);
+    if (opts.until) p.set("until", opts.until);
+    if (opts.beforeId !== undefined) p.set("before_id", String(opts.beforeId));
+    if (opts.limit !== undefined) p.set("limit", String(opts.limit));
+    for (const [k, v] of Object.entries({
+      provider: opts.provider, agent: opts.agent, stage: opts.stage, model: opts.model,
+      domain: opts.domain, run_id: opts.runId, campaign_id: opts.campaignId,
+    })) if (v) p.set(k, v);
+    const qs = p.toString();
+    return req<UsageLogPage>(`/settings/usage/log${qs ? `?${qs}` : ""}`);
+  },
+
+  usageExportUrl: (opts: {
+    format: "csv" | "xlsx"; kind?: "log" | "summary"; hours?: number; since?: string;
+    until?: string; groupBy?: UsageGroupBy; provider?: string; agent?: string;
+    stage?: string; model?: string; domain?: string; runId?: string; campaignId?: string;
+  }) => {
+    const p = new URLSearchParams({ format: opts.format, kind: opts.kind ?? "log" });
+    if (opts.since) p.set("since", opts.since);
+    else if (opts.hours !== undefined) p.set("hours", String(opts.hours));
+    if (opts.until) p.set("until", opts.until);
+    if (opts.groupBy) p.set("group_by", opts.groupBy);
+    for (const [k, v] of Object.entries({
+      provider: opts.provider, agent: opts.agent, stage: opts.stage, model: opts.model,
+      domain: opts.domain, run_id: opts.runId, campaign_id: opts.campaignId,
+    })) if (v) p.set(k, v);
+    return withToken(`${BASE}/settings/usage/export?${p.toString()}`);
+  },
 
   // Same cascade the Research Agent triggers on its own when a run is
   // deleted (see Research_Agent's api.delete_run / WORKFLOW.md "Deleting a
