@@ -31,6 +31,9 @@ export type Stage =
 // shown as its own "Bounced" board column after "Failed (not interested)".
 // Unlike 'failed' (send errors), it IS shown on the board, because a bounce
 // is something a person acts on (fix the address and re-open the card).
+/** The viewer's offset in minutes east of UTC: the usage panel's days are local days. */
+const tzOffset = () => String(-new Date().getTimezoneOffset());
+
 export const STAGE_ORDER: Stage[] = ["needs_review", "pending", "sent", "waiting", "replied", "booked", "not_interested", "bounced"];
 
 // Stages the Outreach Agent sets on its own (pending -> sent, or -> failed on
@@ -762,13 +765,15 @@ export const outreachApi = {
   /** AI (Gemini) token/cost usage for the Outreach agent -- same shape as
    *  Research's so the AI Usage panel reads both agents identically. */
   getUsage: (
-    opts: { hours?: number; since?: string; until?: string; groupBy?: UsageGroupBy } = {},
+    opts: { hours?: number; since?: string; until?: string; groupBy?: UsageGroupBy; runId?: string } = {},
   ) => {
     const params = new URLSearchParams();
     if (opts.since) params.set("since", opts.since);
     else if (opts.hours !== undefined) params.set("hours", String(opts.hours));
     if (opts.until) params.set("until", opts.until);
     if (opts.groupBy) params.set("group_by", opts.groupBy);
+    if (opts.runId) params.set("run_id", opts.runId);
+    params.set("tz_offset", tzOffset());
     const qs = params.toString();
     return req<UsageSummary>(`/settings/usage${qs ? `?${qs}` : ""}`);
   },
@@ -804,6 +809,7 @@ export const outreachApi = {
     else if (opts.hours !== undefined) p.set("hours", String(opts.hours));
     if (opts.until) p.set("until", opts.until);
     if (opts.groupBy) p.set("group_by", opts.groupBy);
+    p.set("tz_offset", tzOffset());
     for (const [k, v] of Object.entries({
       provider: opts.provider, agent: opts.agent, stage: opts.stage, model: opts.model,
       domain: opts.domain, run_id: opts.runId, campaign_id: opts.campaignId,

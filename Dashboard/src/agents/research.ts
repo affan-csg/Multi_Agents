@@ -1035,6 +1035,8 @@ export interface GroundingMonth {
   billable: number;
 }
 export interface GroundingUsage {
+  /** What the searches would cost if the whole monthly allowance were still free; null for one run. */
+  after_allowance_usd?: number | null;
   requests: number;
   free_requests_per_month: number;   // per-month allowance
   per_thousand_after: number;
@@ -1046,8 +1048,20 @@ export interface GroundingUsage {
   full_month_window: boolean;
 }
 
+/** Requests recorded before cost monitoring: priced from their token totals, searches unknown. */
+export interface UsageHistory {
+  estimated_requests: number;
+  estimated_usd: number;
+  unpriced_requests: number;
+  until: string | null;
+}
+
 /** Spend and what it bought, per agent (usage_insights.units). Cost includes searches at list price. */
 export interface UsageUnits {
+  /** Spend of fully recorded requests only; averages divide this. */
+  measured_usd?: number;
+  measured_drafting_usd?: number;
+  partly_recorded_companies?: number;
   total_usd: number;
   drafting_usd: number;
   researched_companies: number;
@@ -1085,6 +1099,7 @@ export interface UsageSummary {
   pricing_version?: string | null;
   dropped_records?: number;
   grounding?: GroundingUsage | null;
+  history?: UsageHistory;
   group_by?: UsageGroupBy | null;
   breakdown?: UsageBreakdownRow[] | null;
 }
@@ -1126,6 +1141,9 @@ export interface CompanyDeleteResult {
     | ({ status: "ok" } & Partial<ProspectDeleteResult>);
 }
 
+/** The viewer's offset in minutes east of UTC: the usage panel's days are local days. */
+const tzOffset = () => String(-new Date().getTimezoneOffset());
+
 export const researchApi = {
   baseUrl: BASE,
 
@@ -1138,6 +1156,9 @@ export const researchApi = {
     }),
 
   listRuns: () => req<RunSummary[]>("/runs"),
+
+  /** Every saved run (listRuns stops at the newest 50), for the usage run filter. */
+  getUsageRuns: () => req<Pick<RunSummary, "run_id" | "label" | "started_at">[]>("/settings/usage/runs"),
 
   renameRun: (runId: string, label: string) =>
     req<{ status: string }>(`/runs/${runId}`, {
@@ -1275,13 +1296,15 @@ export const researchApi = {
    *  (an ISO timestamp, e.g. a run's started_at, for "Latest Research
    *  Run") -- omit both for "All Time". */
   getUsage: (
-    opts: { hours?: number; since?: string; until?: string; groupBy?: UsageGroupBy } = {},
+    opts: { hours?: number; since?: string; until?: string; groupBy?: UsageGroupBy; runId?: string } = {},
   ) => {
     const params = new URLSearchParams();
     if (opts.since) params.set("since", opts.since);
     else if (opts.hours !== undefined) params.set("hours", String(opts.hours));
     if (opts.until) params.set("until", opts.until);
     if (opts.groupBy) params.set("group_by", opts.groupBy);
+    if (opts.runId) params.set("run_id", opts.runId);
+    params.set("tz_offset", tzOffset());
     const qs = params.toString();
     return req<UsageSummary>(`/settings/usage${qs ? `?${qs}` : ""}`);
   },
@@ -1321,6 +1344,7 @@ export const researchApi = {
     else if (opts.hours !== undefined) p.set("hours", String(opts.hours));
     if (opts.until) p.set("until", opts.until);
     if (opts.groupBy) p.set("group_by", opts.groupBy);
+    p.set("tz_offset", tzOffset());
     for (const [k, v] of Object.entries({
       provider: opts.provider, agent: opts.agent, stage: opts.stage, model: opts.model,
       domain: opts.domain, run_id: opts.runId, campaign_id: opts.campaignId,

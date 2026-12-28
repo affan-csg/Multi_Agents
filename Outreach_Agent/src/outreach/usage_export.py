@@ -12,7 +12,7 @@ import csv
 from io import BytesIO, StringIO
 from typing import Any, Optional
 
-from . import db
+from . import cost, db, usage_insights
 
 
 # Columns exported for the full/filtered log, in a readable order.
@@ -23,11 +23,29 @@ LOG_FIELDS = [
     "latency_ms", "prompt_tokens", "completion_tokens", "thinking_tokens",
     "cached_tokens", "tool_tokens", "total_tokens", "grounding_requests",
     "prompt_chars", "response_chars", "est_input_tokens", "est_cost_usd",
-    "pricing_version",
+    "pricing_version", "search_cost_usd_list_price", "total_cost_usd", "cost_basis",
 ]
 
 _DISCLAIMER = ("est_cost_usd is an ESTIMATE from configurable list prices, "
-               "not actual Vertex AI billing; token counts are measured.")
+               "not actual Vertex AI billing; token counts are measured. est_cost_usd is the token cost; "
+               "total_cost_usd adds every search query at list price (no free allowance deducted). "
+               "Actual charges are in Google Cloud Billing. "
+               "cost_basis estimated_from_totals: recorded before cost monitoring, priced from token totals, "
+               "searches not recorded.")
+
+SUMMARY_FIELDS = ["requests", "failures", "retry_attempts", "prompt_tokens",
+                  "completion_tokens", "thinking_tokens", "cached_tokens", "tool_tokens",
+                  "total_tokens", "grounding_requests", "est_cost_usd",
+                  "search_cost_usd_list_price", "total_cost_usd"]
+
+
+def _with_costs(row: dict[str, Any]) -> dict[str, Any]:
+    """The row with its search cost and total: ``usage_insights.row_usd``, the figure the panel shows."""
+    rates = cost.grounding_rates()
+    per_query = (rates or {}).get("per_thousand_after", 14.0) / 1000.0
+    total = usage_insights.row_usd(row, per_query)
+    return {**row, "search_cost_usd_list_price": round((row.get("grounding_requests") or 0) * per_query, 6),
+            "total_cost_usd": round(total, 6)}
 
 
 MAX_ROWS = 100_000
@@ -44,7 +62,7 @@ def _read_rows(
     stage: Optional[str] = None, model: Optional[str] = None,
     domain: Optional[str] = None, run_id: Optional[str] = None,
     campaign_id: Optional[str] = None, success: Optional[bool] = None,
-    max_rows: int = MAX_ROWS,
+    max_rows: int = MAX_ROWS, tz_offset: Optional[int] = None,
 ) -> list[dict[str, Any]]:
     """Page the log (keyset, newest first) applying the given filters, capped at
     ``max_rows`` so an export is bounded. Degrades to [] if the table is absent; a read
@@ -71,7 +89,7 @@ def _read_rows(
         if out:
             raise
         return []
-    return out[:max_rows]
+    return [_with_costs(r) for r in usage_insights.to_local(usage_insights.fill_costs(out[:max_rows]), tz_offset)]
 
 
 def log_csv(**filters: Any) -> bytes:
@@ -90,12 +108,10 @@ def summary_csv(summary_rows: list[dict[str, Any]], group_by: str) -> bytes:
     breakdown the API already computed, so the numbers match the dashboard."""
     buf = StringIO()
     buf.write(f"# {_DISCLAIMER}\n")
-    fields = [group_by, "requests", "failures", "retry_attempts", "prompt_tokens",
-              "completion_tokens", "thinking_tokens", "cached_tokens", "tool_tokens",
-              "total_tokens", "grounding_requests", "est_cost_usd"]
+    fields = [group_by, *SUMMARY_FIELDS]
     writer = csv.writer(buf)
     writer.writerow(fields)
-    for r in summary_rows:
+    for r in map(_with_costs, summary_rows):
         writer.writerow([r.get("group")] + [r.get(f) for f in fields[1:]])
     return buf.getvalue().encode("utf-8")
 
@@ -129,13 +145,11 @@ def summary_xlsx(summary_rows: list[dict[str, Any]], group_by: str) -> bytes:
     ws.title = f"AI usage by {group_by}"
     ws.append([_DISCLAIMER])
     ws["A1"].font = Font(italic=True, color="888888")
-    fields = [group_by, "requests", "failures", "retry_attempts", "prompt_tokens",
-              "completion_tokens", "thinking_tokens", "cached_tokens", "tool_tokens",
-              "total_tokens", "grounding_requests", "est_cost_usd"]
+    fields = [group_by, *SUMMARY_FIELDS]
     ws.append(fields)
     for c in ws[2]:
         c.font = Font(bold=True)
-    for r in summary_rows:
+    for r in map(_with_costs, summary_rows):
         ws.append([r.get("group")] + [r.get(f) for f in fields[1:]])
     buf = BytesIO()
     wb.save(buf)

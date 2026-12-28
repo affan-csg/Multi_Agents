@@ -85,6 +85,7 @@ interface Ledger {
   unverified?: unknown;
   inaccessible?: unknown;
   research_claims?: unknown;
+  moved_to?: string;
   stages?: Record<string, Stage>;
 }
 
@@ -155,6 +156,10 @@ function reasonsFor(ledger: Ledger | null): string[] {
   const unreadable = count(ledger.inaccessible);
   if (unreadable) {
     reasons.push(`${plural(unreadable, "source")} refused or could not be read (blocked, rate-limited or unavailable).`);
+  }
+  if (ledger.moved_to) {
+    reasons.push(`The company's site or careers pages now lead to ${ledger.moved_to}, another domain. ` +
+      "Check there by hand: nothing on it was counted as this company's.");
   }
   if (stages.careers_page?.status === "unreachable") {
     reasons.push("None of the company's careers pages could be reached.");

@@ -102,7 +102,8 @@ def test_grounding_block_estimates_monthly_cost(client, monkeypatch, tmp_path):
     assert g["months_covered"] == 1
     assert g["free_allowance_total"] == 10
     assert g["billable_requests"] == 12000
-    assert g["est_cost_usd"] == pytest.approx(168.0, abs=1e-6)
+    assert g["after_allowance_usd"] == pytest.approx(168.0, abs=1e-6)
+    assert g["est_cost_usd"] == pytest.approx(12010 * 14 / 1000, abs=1e-6)   # list price
     assert g["by_month"] == [{"month": "2026-12", "requests": 12010, "billable": 12000}]
     # "All Time" window (no since/until) is not a full calendar month.
     assert g["full_month_window"] is False
@@ -134,7 +135,8 @@ def test_grounding_allowance_applied_per_calendar_month(client, monkeypatch, tmp
     assert g["months_covered"] == 2
     assert g["free_allowance_total"] == 10000       # 5,000 x 2 months
     assert g["billable_requests"] == 75880
-    assert g["est_cost_usd"] == pytest.approx(1062.32, abs=0.01)
+    assert g["after_allowance_usd"] == pytest.approx(1062.32, abs=0.01)
+    assert g["est_cost_usd"] == pytest.approx(85880 * 14 / 1000, abs=1e-6)   # list price
     assert len(g["by_month"]) == 2
 
 

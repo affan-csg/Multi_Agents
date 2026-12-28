@@ -1861,16 +1861,22 @@ _API_USAGE_COLUMNS = ("id,created_at,provider,success,error_kind,retry_count,pro
 _API_USAGE_LOG_COLUMNS = _API_USAGE_COLUMNS + ",status_code,prompt_chars,response_chars"
 
 
-def api_usage_since(conn: SupabaseConn, since_iso: str) -> list[dict[str, Any]]:
+def api_usage_since(conn: SupabaseConn, since_iso: str, run_id: Optional[str] = None) -> list[dict[str, Any]]:
     """Every call recorded since `since_iso`, oldest first. Read in pages: one request is cut at the server's row
     cap (1000), which used to make the totals stop at the first thousand calls."""
-    return select_all(conn, "api_usage", key="id", select=_API_USAGE_COLUMNS, created_at=f"gte.{since_iso}")
+    return select_all(conn, "api_usage", key="id", select=_API_USAGE_COLUMNS, created_at=f"gte.{since_iso}",
+                      **_run_filter(run_id))
 
 
-def api_usage_between(conn: SupabaseConn, since_iso: Optional[str], until_iso: Optional[str]) -> list[dict[str, Any]]:
+def _run_filter(run_id: Optional[str]) -> dict[str, str]:
+    return {"run_id": f"eq.{run_id}"} if run_id else {}
+
+
+def api_usage_between(conn: SupabaseConn, since_iso: Optional[str], until_iso: Optional[str],
+                      run_id: Optional[str] = None) -> list[dict[str, Any]]:
     """Every call in the [since, until) window, oldest first, paged. Either bound
     may be None (open-ended). Used by the AI Usage panel's date-range filter."""
-    filters: dict[str, Any] = {}
+    filters: dict[str, Any] = _run_filter(run_id)
     if since_iso and until_iso:
         # PostgREST AND of two bounds on one column.
         filters["and"] = f"(created_at.gte.{since_iso},created_at.lt.{until_iso})"
@@ -1983,9 +1989,15 @@ def hunter_search_count_since(conn: SupabaseConn, since_iso: str) -> int:
     return total
 
 
-def api_usage_all(conn: SupabaseConn) -> list[dict[str, Any]]:
+def api_usage_all(conn: SupabaseConn, run_id: Optional[str] = None) -> list[dict[str, Any]]:
     """Same as api_usage_since but with no lower time bound -- the Usage tab's
     "All Time" filter. Kept as its own function (rather than an Optional
     since_iso on api_usage_since) so every existing call site's signature is
     untouched."""
-    return select_all(conn, "api_usage", key="id", select=_API_USAGE_COLUMNS)
+    return select_all(conn, "api_usage", key="id", select=_API_USAGE_COLUMNS, **_run_filter(run_id))
+
+
+def usage_runs(conn: SupabaseConn) -> list[dict[str, Any]]:
+    """Every saved run, newest first, for the usage filter: names and dates only."""
+    rows = select_all(conn, "runs", key="run_id", select="run_id,label,started_at")
+    return sorted(rows, key=lambda r: str(r.get("started_at") or ""), reverse=True)

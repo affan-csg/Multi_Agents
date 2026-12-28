@@ -1425,13 +1425,17 @@ async def run_discovery(
         stats.eligible_found = len(candidates)
 
         # --- 2. enrich (skips companies already researched) ---
-        pairs, skipped, enrich_failures = await _enrich_all(
-            conn, candidates, region, on_progress,
-            checkpoint_load=checkpoint_load,
-            checkpoint_save=checkpoint_save,
-            ensure_owned=ensure_owned,
-            run_id=rid,
-        )
+        covered = pipeline_v2.RUN_STATES.set(geo_scope.run_scope(cfg, region).states)
+        try:
+            pairs, skipped, enrich_failures = await _enrich_all(
+                conn, candidates, region, on_progress,
+                checkpoint_load=checkpoint_load,
+                checkpoint_save=checkpoint_save,
+                ensure_owned=ensure_owned,
+                run_id=rid,
+            )
+        finally:
+            pipeline_v2.RUN_STATES.reset(covered)
         researched = {candidate.domain for candidate, _ in pairs}
         lineage_blocked = sorted(c.domain for c in candidates if c.domain not in researched)
         stats.company_outcomes.extend(

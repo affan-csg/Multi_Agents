@@ -32,11 +32,13 @@ import hashlib
 import math
 import os
 import time as _time
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Optional
 
 from .. import claim_matching, coverage, recency, research_fields
+from .. import geo_scope
 from ..diagnostics import log_event
 from ..models import Company
 from ..usage_tracker import spend_meter
@@ -318,6 +320,25 @@ class Context:
     ask_with_retry: Callable[[str, Callable[[], Awaitable[dict[str, Any]]]], Awaitable[dict[str, Any]]]
 
 
+# The states the current run covers, set by discovery around its research. Empty: nothing is excluded.
+RUN_STATES: ContextVar[frozenset[str]] = ContextVar("v2_run_states", default=frozenset())
+
+
+def placed_outside(states: frozenset[str], stated: list[Any]) -> bool:
+    """Every headquarters the answers gave is outside ``states``. No answer, one without a readable state, or one
+    inside the run all say no: research goes on whenever there is any doubt."""
+    def outside(hq: Any) -> bool:
+        if not isinstance(hq, dict):
+            return False
+        if geo_scope.is_us_country(hq.get("country")) is False:
+            return True
+        state = geo_scope.normalize_state(hq.get("state"))
+        return state is not None and state not in states
+
+    given = [hq for hq in stated if hq not in (None, "", [], {})]
+    return bool(states) and bool(given) and all(outside(hq) for hq in given)
+
+
 async def run(ctx: Context) -> None:
     """Research one company. Values taken on the model's word are held by the caller's
     ``recovery.hold_model_reported`` until every page check is done."""
@@ -349,6 +370,8 @@ async def run(ctx: Context) -> None:
         recovery.accept_model_reported(company, answer["data"], answer["fields"], answer["redirects"])
 
     fields = all_fields()
+    # What each answer said the headquarters is, to stop early for a company outside the run.
+    stated_hq: list[Any] = [(a.get("data") or {}).get("headquarters") for a in state["pending"]]
     corpus = build_corpus(ctx.documents, total=int(cap["page_chars"]), per_page=int(cap["chars_per_page"]))
     has_careers_page = any("career" in u.lower() or "/jobs" in u.lower() for u in corpus.urls)
     # What a stopped run had already spent still counts against this company's limits.
@@ -398,6 +421,7 @@ async def run(ctx: Context) -> None:
                     research._call_policy.reset(token)
                 fetched.clear()
                 fetched.update(reply)
+                stated_hq.append((reply.get("data") or {}).get("headquarters"))
                 grounding = company.research_outcomes.get("_grounding")
                 grounding = dict(grounding) if isinstance(grounding, dict) else None
                 already = {f for f in asked if _status(company, f) == "searched_but_not_found"}
@@ -491,8 +515,12 @@ async def run(ctx: Context) -> None:
 
         # 3. One more search, only for scoring and hiring inputs: lost, or unsourced.
         ungrounded = state["ungrounded"]
-        await search("recover", recovery_fields(company, ungrounded=ungrounded), int(cap["recovery_queries"]),
-                     questions=False, note=_RECOVERY_NOTE if ungrounded else "")
+        # A company every answer places outside the run is never selected from it: its second search is not bought.
+        if placed_outside(RUN_STATES.get(), stated_hq):
+            state["skipped"].append({"stage": "recover", "why": "outside_run_states"})
+        else:
+            await search("recover", recovery_fields(company, ungrounded=ungrounded), int(cap["recovery_queries"]),
+                         questions=False, note=_RECOVERY_NOTE if ungrounded else "")
 
         _forget_answered_omissions(company, state["asked"])
         note_spend()

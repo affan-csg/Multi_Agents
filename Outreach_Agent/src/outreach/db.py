@@ -888,7 +888,8 @@ _API_USAGE_COLUMNS = (
 _API_USAGE_LOG_COLUMNS = _API_USAGE_COLUMNS + ",status_code,prompt_chars,response_chars"
 
 
-def api_usage_between(conn: SupabaseConn, since_iso: Optional[str], until_iso: Optional[str]) -> list[dict[str, Any]]:
+def api_usage_between(conn: SupabaseConn, since_iso: Optional[str], until_iso: Optional[str],
+                      run_id: Optional[str] = None) -> list[dict[str, Any]]:
     """Every usage row in [since, until), oldest first, keyset-paged on id so the
     server's 1000-row cap never silently truncates the totals."""
     rows: list[dict[str, Any]] = []
@@ -902,6 +903,7 @@ def api_usage_between(conn: SupabaseConn, since_iso: Optional[str], until_iso: O
         page = conn.select(
             "api_usage", select=_API_USAGE_COLUMNS, order="id.asc", limit="1000",
             **{"and": "(" + ",".join(conds) + ")"},
+            **({"run_id": f"eq.{run_id}"} if run_id else {}),
         )
         if not page:
             break

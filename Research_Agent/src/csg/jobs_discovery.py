@@ -61,7 +61,7 @@ from typing import Any, Awaitable, Callable, Optional
 from .urls import safe_urlparse as urlparse
 
 from . import ats, job_search, js_render, parent_board, recency, research_jobs
-from .aliases import official_aliases, stored_aliases
+from .aliases import bare_host, official_aliases, stored_aliases
 from .ats._common import Listing, parse_dt, parse_listed_date, strip_html
 from .http import Fetcher, observed_fetches
 from .job_links import (
@@ -390,6 +390,7 @@ class _PageRead:
     external: list[Anchor] = field(default_factory=list)
     states_none: bool = False
     rendered: bool = False          # the page draws its content with script and was read in a browser
+    moved_to: Optional[str] = None  # another domain the company's careers address led to, or links to
 
 
 @dataclass
@@ -406,6 +407,7 @@ class _Scrape:
     dedicated: bool = False            # one of them is a page of its own, not the home page or a repeat of it
     generic: list[str] = field(default_factory=list)   # addresses that answered with a page already read
     no_careers_page: bool = False      # pages answered, but none is a careers page
+    moved_to: Optional[str] = None     # another domain holding the careers pages; nothing there is counted
 
 
 async def _read_listing(
@@ -420,6 +422,8 @@ async def _read_listing(
     status, body, final_url = await _page(fetcher, url)
     ats.diagnostics.note_host_status(url, status)
     read = _PageRead(status=status, final_url=final_url, body=body or "")
+    if status == 200 and owner.owns(url) and not owner.owns(final_url):
+        read.moved_to = _other_employer_domain(final_url)
     if status != 200 or not body or not owner.owns(final_url):
         return read
     read.fetched = True
@@ -464,6 +468,24 @@ def _read_body(read: _PageRead, company: Company, final_url: str, body: str, own
     read.listings = [a for a in own if is_listing_link(a) and a.url != final_url]
     read.external = [a for a in every if not owner.owns(a.url) and is_external_board_host(a.url)]
     read.entries, read.states_none = section_entries(final_url, body)
+    if ats._careers_path(final_url) and not (read.jobs or read.entries or read.structured or read.external):
+        # "See our openings" leading to another company's careers page, as after an acquisition.
+        read.moved_to = next((domain for a in every if not owner.owns(a.url)
+                              and urlparse(a.url).path.rstrip("/").lower() in ("/careers", "/career", "/jobs")
+                              and (domain := _other_employer_domain(a.url))), None)
+
+
+# Sites that list many employers' jobs: a link there says nothing about where a company's careers moved.
+_JOB_MARKETS = ("linkedin.com", "indeed.com", "glassdoor.com", "wellfound.com", "angel.co", "ziprecruiter.com",
+                "builtin.com", "monster.com", "google.com", "facebook.com")
+
+
+def _other_employer_domain(url: str) -> Optional[str]:
+    """The host of another organisation's site, or None for a job system or a job market."""
+    host = bare_host(url)
+    if not host or is_external_board_host(url) or any(host == m or host.endswith("." + m) for m in _JOB_MARKETS):
+        return None
+    return host
 
 
 async def _confirm_link(
@@ -576,6 +598,7 @@ async def _scrape_careers_page_jobs(
     for url in dict.fromkeys(urls):
         try:
             read = await _read_listing(fetcher, company, url, owner)
+            result.moved_to = result.moved_to or read.moved_to
             if _inaccessible(read.status) and url not in result.inaccessible and url not in guesses:
                 result.inaccessible.append(url)
             if not read.fetched:
@@ -818,6 +841,7 @@ class _Run:
     board: Optional[tuple] = None
     url: Optional[str] = None
     empty_board: bool = False          # a board lists nothing
+    moved_to: Optional[str] = None     # the company's pages lead to this other domain
     probed: bool = False               # the board was only guessed, so its emptiness proves nothing
     first_party_empty: bool = False    # a first-party source was read and has no openings
     inaccessible: list[str] = field(default_factory=list)
@@ -909,6 +933,8 @@ def _causes(run: _Run, outcome: str, merged: list[JobPosting]) -> list[str]:
         return []
     stages = run.stages
     causes: list[str] = []
+    if run.moved_to:
+        causes.append("careers_moved")
     if run.failures:
         causes.append("technical_error")
     if run.inaccessible:
@@ -937,6 +963,7 @@ def _ledger(run: _Run, outcome: str, signal: str, merged: list[JobPosting]) -> d
         "unverified": len([p for p in merged if not is_current_validated_posting(p)]),
         "dropped": run.dropped, "research_claims": len(run.claims),
         "inaccessible": len(dict.fromkeys(run.inaccessible)),
+        **({"moved_to": run.moved_to} if run.moved_to and "careers_moved" in _causes(run, outcome, merged) else {}),
     }
 
 
@@ -1323,6 +1350,9 @@ async def discover_jobs(
     run.pages.update(scraped.pages)
     run.inaccessible.extend(u for u in scraped.inaccessible if u not in run.inaccessible)
     run.first_party_empty = run.first_party_empty or (scraped.states_none and not scraped.postings)
+    identity = (company.research_outcomes or {}).get("_identity") or {}
+    # A home page that leads elsewhere without proof of a rename, or careers pages on another domain.
+    run.moved_to = scraped.moved_to or (identity.get("redirects_to") if not aliases else None)
 
     # A guess that proved nothing is worth reading again if the company's own pages link it.
     if scraped.board and (unproven or tuple(scraped.board[:2]) != tuple((ats_result or (None, None))[:2])):
@@ -1527,6 +1557,9 @@ def _finish(
     ledger = _ledger(run, outcome, signal, merged)
     ledger["verified_by"] = verified_by
     ledger["causes"] = _causes(run, outcome, merged)
+    if "careers_moved" in ledger["causes"]:
+        run.notes.append(f"the company's site or careers pages now lead to {run.moved_to}, another domain: "
+                         "check there by hand; nothing on it was counted as this company's")
     company.research_outcomes = {**(company.research_outcomes or {}), LEDGER_KEY: ledger}
     ats.remember_oracle_board(company, board)
     print(f"[jobs_discovery] {domain}: {outcome} -> {len(counted)} counted, {unverified} unverified, "

@@ -92,7 +92,8 @@ def test_grounding_block_estimates_monthly_cost(client, monkeypatch, tmp_path):
     assert g["requests"] == 10010
     assert g["months_covered"] == 1
     assert g["billable_requests"] == 10000
-    assert g["est_cost_usd"] == pytest.approx(140.0, abs=1e-6)  # 10,000/1k * $14
+    assert g["after_allowance_usd"] == pytest.approx(140.0, abs=1e-6)  # 10,000/1k * $14
+    assert g["est_cost_usd"] == pytest.approx(g["requests"] * 14 / 1000, abs=1e-6)  # list price
 
 
 def test_grounding_allowance_per_calendar_month(client, monkeypatch, tmp_path):
@@ -115,7 +116,8 @@ def test_grounding_allowance_per_calendar_month(client, monkeypatch, tmp_path):
     assert g["months_covered"] == 2
     assert g["free_allowance_total"] == 10000
     assert g["billable_requests"] == 8000
-    assert g["est_cost_usd"] == pytest.approx(112.0, abs=1e-6)
+    assert g["after_allowance_usd"] == pytest.approx(112.0, abs=1e-6)
+    assert g["est_cost_usd"] == pytest.approx(18000 * 14 / 1000, abs=1e-6)   # list price
 
 
 def test_breakdown_by_stage(client, monkeypatch):

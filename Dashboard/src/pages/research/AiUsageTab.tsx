@@ -4,7 +4,7 @@ import {
   Tooltip, XAxis, YAxis,
 } from "recharts";
 import {
-  researchApi, type RunSummary, type UsageSummary,
+  researchApi, type UsageSummary,
   type UsageGroupBy, type UsageLogPage, type UsageLogRow,
 } from "../../agents/research";
 import { outreachApi } from "../../agents/outreach";
@@ -12,7 +12,8 @@ import { useCachedFetch } from "../../hooks/useCachedFetch";
 import { ChartCardSkeleton, EmptyState, Icon, StatCard, formatDate } from "../../components/ui";
 import {
   usd, num, combineGemini, combineGrounding, mergeBreakdown, retryOverheadPct,
-  usageRange, percentChange, trend, unitCosts, usageAlerts, type Granularity, type UsageWindow,
+  usageRange, percentChange, trend, unitCosts, usageAlerts, withSearches, runLabel, combineHistory,
+  type Granularity, type UsageWindow,
 } from "./aiUsage";
 
 // AI Usage & Token Monitoring: Gemini token consumption and ESTIMATED cost
@@ -29,7 +30,6 @@ const RESEARCH_COLOR = "#5145e8";
 const OUTREACH_COLOR = "#2d9cdb";
 
 const WINDOW_OPTIONS: { key: UsageWindow; label: string }[] = [
-  { key: "latest_run", label: "Latest Research Run" },
   { key: "7d", label: "Last 7 Days" },
   { key: "30d", label: "Last 30 Days" },
   { key: "all", label: "All Time" },
@@ -42,8 +42,8 @@ const GRANULARITY: { key: Granularity; label: string }[] = [
   { key: "month", label: "Monthly" },
 ];
 
-type LogFilters = { stage: string; model: string; domain: string; runId: string; status: "" | "ok" | "failed" };
-const NO_LOG_FILTERS: LogFilters = { stage: "", model: "", domain: "", runId: "", status: "" };
+type LogFilters = { stage: string; model: string; domain: string; status: "" | "ok" | "failed" };
+const NO_LOG_FILTERS: LogFilters = { stage: "", model: "", domain: "", status: "" };
 
 const GROUP_OPTIONS: { key: UsageGroupBy; label: string }[] = [
   { key: "stage", label: "Stage" },
@@ -60,31 +60,39 @@ export function AiUsageTab() {
   const [windowFilter, setWindowFilter] = useState<UsageWindow>("30d");
   const [groupBy, setGroupBy] = useState<UsageGroupBy>("stage");
 
-  const { data: runsData } = useCachedFetch<RunSummary[]>("research-runs", () => researchApi.listRuns());
-  const latestRun = useMemo(() => {
-    const runs = runsData ?? [];
-    return runs.length ? runs.reduce((a, b) => (a.started_at > b.started_at ? a : b)) : null;
-  }, [runsData]);
+  // Every saved run, newest first. The run filter is separate from the dates: a run keeps its requests
+  // whenever they were made (later qualification and drafting included), and a date range narrows them.
+  const { data: runsData } = useCachedFetch("ai-usage-runs", () => researchApi.getUsageRuns());
+  const runs = useMemo(() => runsData ?? [], [runsData]);
+  const [runId, setRunId] = useState("");
+  const selectedRun = runs.find((r) => r.run_id === runId) ?? null;
+  const latestRun = runs[0] ?? null;
+  const datesChosen = useRef(false);
+
+  function chooseRun(id: string) {
+    setRunId(id);
+    // The default "Last 30 Days" would hide an older run; a range the person picked stays.
+    if (id && !datesChosen.current) setWindowFilter("all");
+  }
 
   const [from, setFrom] = useState("");
   const [to, setTo] = useState("");
   const [compare, setCompare] = useState(false);
   const [granularity, setGranularity] = useState<Granularity>("day");
 
-  const range = useMemo(
-    () => usageRange(windowFilter, { from, to, latestRunStart: latestRun?.started_at }),
-    [windowFilter, from, to, latestRun]);
-  const params = useMemo(() => ({ since: range.since, until: range.until }), [range]);
+  const range = useMemo(() => usageRange(windowFilter, { from, to }), [windowFilter, from, to]);
+  const params = useMemo(
+    () => ({ since: range.since, until: range.until, runId: runId || undefined }), [range, runId]);
 
-  const kb = `${params.since ?? ""}:${params.until ?? ""}`;
+  const kb = `${params.since ?? ""}:${params.until ?? ""}:${runId}`;
   const { data: research, loading: lr } = useCachedFetch<UsageSummary>(
     `ai-usage-research:${kb}:${groupBy}`, () => researchApi.getUsage({ ...params, groupBy }));
   const { data: outreach, loading: lo } = useCachedFetch<UsageSummary>(
     `ai-usage-outreach:${kb}:${groupBy}`, () => outreachApi.getUsage({ ...params, groupBy }));
 
   // The earlier period is read only when asked for: it is a second read of the usage table.
-  const previous = compare ? range.previous : undefined;
-  const pk = previous ? `${previous.since}:${previous.until}` : "off";
+  const previous = compare && range.previous ? { ...range.previous, runId: params.runId } : undefined;
+  const pk = previous ? `${previous.since}:${previous.until}:${runId}` : "off";
   const { data: beforeResearch } = useCachedFetch<UsageSummary | null>(
     `ai-usage-research-before:${pk}`,
     () => previous ? researchApi.getUsage(previous) : Promise.resolve(null));
@@ -101,10 +109,10 @@ export function AiUsageTab() {
   const [logFilters, setLogFilters] = useState<LogFilters>(NO_LOG_FILTERS);
   const logParams = {
     ...params,
+    provider: "gemini",
     stage: logFilters.stage || undefined,
     model: logFilters.model || undefined,
     domain: logFilters.domain.trim() || undefined,
-    runId: logFilters.runId || undefined,
     success: logFilters.status === "" ? undefined : logFilters.status === "ok",
   };
 
@@ -140,13 +148,25 @@ export function AiUsageTab() {
     <div className="filter-bar" style={{ marginBottom: 16 }}>
       <div className="filter-bar-row">
         <Icon name="filter" size={14} />
+        <label>Research run{" "}
+          <select aria-label="Research run" value={runId} style={{ width: "auto", maxWidth: 340 }}
+            onChange={(e) => chooseRun(e.target.value)}>
+            <option value="">All runs</option>
+            {runs.map((r) => <option key={r.run_id} value={r.run_id}>{runLabel(r)}</option>)}
+          </select>
+        </label>
+      </div>
+      <div className="filter-bar-row">
         <div className="chip-row">
+          <button type="button" disabled={!latestRun} title={latestRun ? undefined : "No research runs yet"}
+            className={`chip${latestRun && runId === latestRun.run_id && windowFilter === "all" ? " chip-active" : ""}`}
+            onClick={() => { if (latestRun) { setRunId(latestRun.run_id); setWindowFilter("all"); } }}>
+            Latest Research Run
+          </button>
           {WINDOW_OPTIONS.map((opt) => (
             <button key={opt.key} type="button"
               className={`chip${windowFilter === opt.key ? " chip-active" : ""}`}
-              onClick={() => setWindowFilter(opt.key)}
-              disabled={opt.key === "latest_run" && !latestRun}
-              title={opt.key === "latest_run" && !latestRun ? "No research runs yet" : undefined}>
+              onClick={() => { datesChosen.current = true; setWindowFilter(opt.key); }}>
               {opt.label}
             </button>
           ))}
@@ -159,7 +179,7 @@ export function AiUsageTab() {
               style={{ width: "auto" }} onChange={(e) => setFrom(e.target.value)} /></label>
             <label>To <input type="date" aria-label="To date" value={to} min={from || undefined}
               style={{ width: "auto" }} onChange={(e) => setTo(e.target.value)} /></label>
-            <span className="card-sub">UTC days</span>
+            <span className="card-sub">Your local days</span>
           </>
         )}
         <label>
@@ -170,7 +190,7 @@ export function AiUsageTab() {
     </div>
   );
 
-  if ((lr || lo) && !research && !outreach) {
+  if ((lr && !research) || (lo && !outreach)) {
     return (<>{filterBar}<div className="chart-grid">
       <ChartCardSkeleton /><ChartCardSkeleton /><ChartCardSkeleton tall /></div></>);
   }
@@ -180,7 +200,9 @@ export function AiUsageTab() {
 
   if (totals.requests === 0) {
     return (<>{filterBar}<div className="card"><EmptyState icon="chart"
-      message={windowFilter === "all"
+      message={runId
+        ? `No Gemini usage recorded for this run${windowFilter === "all" ? "." : " in this date range — try All Time."}`
+        : windowFilter === "all"
         ? "No Gemini usage recorded yet. Once the api_usage columns/table exist (migrations 020 / 019) and a research or drafting job runs, token and cost data appears here."
         : "No Gemini usage in this window — try a wider filter."} /></div></>);
   }
@@ -188,6 +210,7 @@ export function AiUsageTab() {
   const costSeries = trend(research, outreach, granularity);
   const units = unitCosts(research, outreach);
   const alerts = usageAlerts(research, outreach);
+  const history = combineHistory(research, outreach);
   const filterOptions = (logAgent === "research" ? research : outreach)?.filter_options;
 
   const comparison = previous && beforeResearch && beforeOutreach ? (() => {
@@ -209,18 +232,27 @@ export function AiUsageTab() {
   })() : null;
 
   // Breakdown: merge both agents' rows for the chosen dimension, costliest first.
-  const breakdown = mergeBreakdown(research, outreach);
-  const topCost = breakdown.slice(0, 10).map((r) => ({ group: r.group, cost: Number(r.est_cost_usd.toFixed(6)) }));
+  const perThousand = grounding.per_thousand_after;
+  const groupName = (group: string) => {
+    const run = groupBy === "run" ? runs.find((r) => r.run_id === group) : undefined;
+    if (group === "(none)") return "Not recorded";
+    return run ? runLabel(run) : group;
+  };
+  const breakdown = mergeBreakdown(research, outreach)
+    .map((r) => ({ ...r, total_usd: withSearches(r, perThousand) }))
+    .sort((a, b) => b.total_usd - a.total_usd);
+  const topCost = breakdown.slice(0, 10).map((r) => ({ group: groupName(r.group), cost: Number(r.total_usd.toFixed(6)) }));
 
-  const windowDesc = windowFilter === "latest_run" && latestRun
-    ? `since the latest research run (${formatDate(latestRun.started_at)})`
-    : windowFilter === "7d" ? "over the last 7 days"
+  const dateDesc = windowFilter === "7d" ? "over the last 7 days"
     : windowFilter === "30d" ? "over the last 30 days"
     : windowFilter === "custom" && (from || to) ? `from ${from || "the start"} to ${to || "today"}`
     : "across all recorded history";
+  const windowDesc = runId
+    ? `for the run ${selectedRun ? runLabel(selectedRun) : runId}${windowFilter === "all" ? ", all dates" : `, ${dateDesc}`}`
+    : dateDesc;
 
   const exportOpts = (kind: "log" | "summary", format: "csv" | "xlsx") => ({
-    format, kind, groupBy, ...params,
+    format, kind, groupBy, ...params, provider: "gemini",
   });
 
   return (
@@ -245,23 +277,37 @@ export function AiUsageTab() {
       <div className="stat-grid" style={{ marginBottom: 20 }}>
         <StatCard icon="chart" tone="accent"
           value={usd(totals.est_cost_usd + (grounding.priced ? grounding.est_cost_usd : 0))}
-          label="Estimated total cost (tokens + grounding)" />
+          label="Estimated total cost (tokens + searches, list price)" />
         <StatCard icon="chart" tone="violet" value={usd(totals.est_cost_usd)} label="Estimated token cost" />
         <StatCard icon="database" tone="amber"
           value={grounding.priced ? usd(grounding.est_cost_usd) : "—"}
-          label="Estimated grounding cost (monthly)" />
+          label="Estimated search cost (list price)" />
         <StatCard icon="database" tone="mint" value={num(totals.grounding_requests)} label="Grounding requests" />
       </div>
+      {(history.estimated > 0 || history.unpriced > 0) && (
+        <div className="banner banner--info" style={{ marginBottom: 16 }} data-testid="usage-history">
+          <Icon name="info" size={14} />
+          <span>
+            <strong>This range includes requests from before cost monitoring</strong>
+            {history.until ? ` (up to ${history.until})` : ""}. {num(history.estimated)} of them have token
+            totals but no recorded price: {usd(history.estimatedUsd)} of the token cost is estimated from those
+            totals. Their searches were never recorded, so <strong>search cost and the total are
+            understated</strong>.
+            {history.unpriced > 0 && ` ${num(history.unpriced)} requests have no token counts at all.`}{" "}
+            Averages use fully recorded requests only.
+          </span>
+        </div>
+      )}
       {grounding.priced && grounding.requests > 0 && (
         <p className="card-sub" style={{ marginTop: -8, marginBottom: 16, fontSize: 12 }}>
-          Grounding (Google Search) is the largest Vertex line item and is billed{" "}
-          <strong>per query, with {num(grounding.free_requests_per_month)} free per calendar month</strong>{" "}
-          (shared across Gemini 3 models): {num(grounding.requests)} queries across{" "}
-          {num(grounding.months_covered)} month{grounding.months_covered === 1 ? "" : "s"},{" "}
-          {num(grounding.free_allowance_total)} free, {num(grounding.billable_requests)} billable at{" "}
-          ${grounding.per_thousand_after.toFixed(2)}/1,000. The allowance is applied{" "}
-          <strong>once per month</strong>, so a multi-month range frees it each month; a partial month
-          still frees the whole monthly allowance.
+          <strong>List price:</strong> {num(grounding.requests)} search queries at
+          ${grounding.per_thousand_after.toFixed(2)}/1,000.{" "}
+          {grounding.after_allowance_usd === null
+            ? "The free monthly allowance belongs to the account, not to a run."
+            : `If the whole free allowance (${num(grounding.free_requests_per_month)} queries a month) were
+               still available to these requests, they would cost ${usd(grounding.after_allowance_usd)}; the
+               account's other usage is not visible here.`}{" "}
+          <strong>Actual charges</strong> are only in Google Cloud Billing.
         </p>
       )}
 
@@ -331,7 +377,7 @@ export function AiUsageTab() {
               onClick={() => setGranularity(g.key)}>{g.label}</button>
           ))}
         </div>
-        <p className="card-sub">Estimated Gemini cost per agent (USD), searches at list price. Weeks start Monday (UTC).</p>
+        <p className="card-sub">Estimated Gemini cost per agent (USD), searches at list price. Days are your local days; weeks start Monday.</p>
         {costSeries.length === 0 ? (
           <EmptyState icon="chart" message="Not enough history yet to chart." />
         ) : (
@@ -382,24 +428,28 @@ export function AiUsageTab() {
                 <th style={{ textAlign: "right" }}>Tokens</th>
                 <th style={{ textAlign: "right" }}>Thinking</th>
                 <th style={{ textAlign: "right" }}>Grounding</th>
-                <th style={{ textAlign: "right" }}>Est. cost</th>
+                <th style={{ textAlign: "right" }}>Token cost</th>
+                <th style={{ textAlign: "right" }}>With searches</th>
               </tr>
             </thead>
             <tbody>
               {breakdown.map((r) => (
                 <tr key={r.group}>
-                  <td>{r.group}</td>
+                  <td>{groupName(r.group)}</td>
                   <td style={{ textAlign: "right" }}>{num(r.requests)}</td>
                   <td style={{ textAlign: "right" }}>{num(r.total_tokens)}</td>
                   <td style={{ textAlign: "right" }}>{num(r.thinking_tokens)}</td>
                   <td style={{ textAlign: "right" }}>{num(r.grounding_requests)}</td>
                   <td style={{ textAlign: "right" }}>{usd(r.est_cost_usd)}</td>
+                  <td style={{ textAlign: "right" }}>{usd(r.total_usd)}</td>
                 </tr>
               ))}
             </tbody>
           </table>
         </div>
-        <p className="card-sub" style={{ marginTop: 12 }}>Exports cover the chosen date range.</p>
+        <p className="card-sub" style={{ marginTop: 12 }}>
+          Exports cover the chosen run and date range. Their total_cost_usd column includes searches at list price.
+        </p>
         {([["Research", researchApi], ["Outreach", outreachApi]] as const).map(([name, api]) => (
           <div className="chip-row" key={name} style={{ marginTop: 6 }}>
             <span style={{ minWidth: 70 }}>{name}</span>
@@ -431,8 +481,8 @@ export function AiUsageTab() {
         </div>
         <p className="card-sub">Individual Gemini attempts (no prompt or response text is stored). Newest first.</p>
         <div className="chip-row" style={{ marginBottom: 12, gap: 8 }}>
-          {([["stage", "All stages", filterOptions?.stages], ["model", "All models", filterOptions?.models],
-            ["runId", "All runs", filterOptions?.runs]] as const).map(([key, all, options]) => (
+          {([["stage", "All stages", filterOptions?.stages],
+            ["model", "All models", filterOptions?.models]] as const).map(([key, all, options]) => (
             <select key={key} aria-label={all} value={logFilters[key]} style={{ width: "auto" }}
               onChange={(e) => setLogFilters({ ...logFilters, [key]: e.target.value })}>
               <option value="">{all}</option>
@@ -472,7 +522,8 @@ export function AiUsageTab() {
                   <th style={{ textAlign: "right" }}>Ground</th>
                   <th style={{ textAlign: "center" }}>Try</th>
                   <th style={{ textAlign: "center" }}>OK</th>
-                  <th style={{ textAlign: "right" }}>Est. cost</th>
+                  <th style={{ textAlign: "right" }}>Token cost</th>
+                  <th style={{ textAlign: "right" }}>With searches</th>
                 </tr>
               </thead>
               <tbody>
@@ -490,6 +541,7 @@ export function AiUsageTab() {
                       {r.success ? "✓" : "✗"}
                     </td>
                     <td style={{ textAlign: "right" }}>{usd(r.est_cost_usd)}</td>
+                    <td style={{ textAlign: "right" }}>{usd(withSearches(r, perThousand))}</td>
                   </tr>
                 ))}
               </tbody>

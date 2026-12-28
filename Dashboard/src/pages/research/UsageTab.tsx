@@ -87,7 +87,7 @@ export function UsageTab() {
   }, [runsData]);
 
   const usageParams = useMemo(() => {
-    if (windowFilter === "latest_run") return latestRun ? { since: latestRun.started_at } : {};
+    if (windowFilter === "latest_run") return latestRun ? { runId: latestRun.run_id } : {};
     if (windowFilter === "7d") return { hours: 24 * 7 };
     if (windowFilter === "30d") return { hours: 24 * 30 };
     return {}; // "all"
@@ -97,7 +97,7 @@ export function UsageTab() {
   // "Latest Research Run" before listRuns() has loaded, then having it load
   // a moment later, is treated as a genuinely different request rather than
   // silently reusing an "all time" response cached under the same key.
-  const usageKey = `settings-usage:${windowFilter}:${usageParams.since ?? ""}:${usageParams.hours ?? ""}`;
+  const usageKey = `settings-usage:${windowFilter}:${usageParams.runId ?? ""}:${usageParams.hours ?? ""}`;
   const { data, loading } = useCachedFetch<UsageSummary>(usageKey, () => researchApi.getUsage(usageParams));
 
   const filterBar = (
@@ -178,7 +178,7 @@ export function UsageTab() {
 
   const windowDescription =
     windowFilter === "latest_run" && latestRun
-      ? `since the latest research run started (${formatDate(latestRun.started_at)})`
+      ? `for the latest research run (${latestRun.label || formatDate(latestRun.started_at)})`
       : windowFilter === "7d"
       ? "over the last 7 days"
       : windowFilter === "30d"

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { UsageSummary } from "../../agents/research";
 import { usd, num, combineGemini, combineGrounding, mergeBreakdown, retryOverheadPct,
-  usageRange, percentChange, periodKey, trend, unitCosts, spendSpike, usageAlerts } from "./aiUsage";
+  usageRange, percentChange, periodKey, trend, unitCosts, spendSpike, usageAlerts, withSearches, runLabel } from "./aiUsage";
 import type { GroundingUsage } from "../../agents/research";
 
 function summary(over: Partial<UsageSummary["providers"]["gemini"]> = {},
@@ -91,7 +91,8 @@ describe("combineGrounding", () => {
     expect(c.months_covered).toBe(2);
     expect(c.free_allowance_total).toBe(10000);  // 5,000 x 2 months
     expect(c.billable_requests).toBe(75880);
-    expect(c.est_cost_usd).toBeCloseTo(1062.32, 2);
+    expect(c.after_allowance_usd).toBeCloseTo(1062.32, 2);
+    expect(c.est_cost_usd).toBeCloseTo(1202.32, 2);    // all 85,880 at list price
   });
 
   it("does NOT double-count the free tier across agents in the same month", () => {
@@ -101,15 +102,23 @@ describe("combineGrounding", () => {
     const o = summary({}, { grounding: g({ "2026-12": 3000 }) });
     const c = combineGrounding(r, o);
     expect(c.billable_requests).toBe(1000);
-    expect(c.est_cost_usd).toBeCloseTo(14, 6);
+    expect(c.after_allowance_usd).toBeCloseTo(14, 6);
+    expect(c.est_cost_usd).toBeCloseTo(84, 6);
   });
 
   it("frees the allowance again each additional month", () => {
     const oneMonth = combineGrounding(summary({}, { grounding: g({ "2026-12": 16000 }) }), summary());
     const twoMonths = combineGrounding(
       summary({}, { grounding: g({ "2026-11": 8000, "2026-12": 8000 }) }), summary());
-    expect(oneMonth.est_cost_usd).toBeCloseTo(154, 6);   // (16,000-5,000)*14/1k
-    expect(twoMonths.est_cost_usd).toBeCloseTo(84, 6);    // 2 x (8,000-5,000)*14/1k
+    expect(oneMonth.after_allowance_usd).toBeCloseTo(154, 6);   // (16,000-5,000)*14/1k
+    expect(twoMonths.after_allowance_usd).toBeCloseTo(84, 6);    // 2 x (8,000-5,000)*14/1k
+  });
+
+  it("shows no allowance figure for one run (the server sends no free queries)", () => {
+    const run = g({ "2026-12": 928 }, { free_requests_per_month: 0 });
+    const c = combineGrounding(summary({}, { grounding: run }), summary());
+    expect(c.est_cost_usd).toBeCloseTo(12.992, 3);
+    expect(c.after_allowance_usd).toBeNull();
   });
 
   it("reports priced=false and no cost when neither agent has a grounding block", () => {
@@ -123,7 +132,7 @@ describe("combineGrounding", () => {
     const c = combineGrounding(r, summary());
     expect(c.priced).toBe(true);
     expect(c.billable_requests).toBe(7000);              // 12,000 - 5,000
-    expect(c.est_cost_usd).toBeCloseTo(98, 6);
+    expect(c.after_allowance_usd).toBeCloseTo(98, 6);
   });
 });
 
@@ -165,10 +174,11 @@ describe("usageRange", () => {
       previous: { since: "2026-12-14T12:00:00.000Z", until: "2026-12-21T12:00:00.000Z" },
     });
   });
-  it("includes both ends of a custom range", () => {
+  it("includes both ends of a custom range of local days", () => {
+    const local = (month: number, day: number) => new Date(2026, month - 1, day).toISOString();
     expect(usageRange("custom", { from: "2026-12-01", to: "2026-12-02" })).toEqual({
-      since: "2026-12-01T00:00:00.000Z", until: "2026-12-03T00:00:00.000Z",
-      previous: { since: "2026-11-29T00:00:00.000Z", until: "2026-12-01T00:00:00.000Z" },
+      since: local(12, 1), until: local(12, 3),
+      previous: { since: local(11, 29), until: local(12, 1) },
     });
   });
   it("offers no comparison for an open or unbounded range", () => {
@@ -222,5 +232,31 @@ describe("unitCosts", () => {
   });
   it("shows nothing, never zero, when nothing was produced", () => {
     expect(unitCosts(summary({}, { units: units({ total_usd: 3 }) }), null).perCompany).toBeNull();
+  });
+});
+
+describe("one selected run", () => {
+  const block = {
+    requests: 928, free_requests_per_month: 0, per_thousand_after: 14, months_covered: 1,
+    free_allowance_total: 0, billable_requests: 928, est_cost_usd: 12.992, full_month_window: false,
+    by_month: [{ month: "2026-12", requests: 928, billable: 928 }],
+  } as GroundingUsage;
+
+  it("prices its searches at list and raises no free-allowance alert", () => {
+    const research = summary({}, { grounding: block });
+    expect(combineGrounding(research, undefined)).toMatchObject({ after_allowance_usd: null, est_cost_usd: 12.992 });
+    expect(usageAlerts(research, undefined)).toEqual([]);
+  });
+
+  it("adds searches to a row's token cost", () => {
+    expect(withSearches({ est_cost_usd: 3.9, grounding_requests: 606 }, 14)).toBeCloseTo(12.384, 6);
+    expect(withSearches({ est_cost_usd: null }, 14)).toBe(0);
+  });
+
+  it("names a run with the local day the date filters use", () => {
+    const started = new Date(2026, 11, 28, 23, 30).toISOString();
+    expect(runLabel({ run_id: "disc-1", label: "GA Outreach 29 Dec", started_at: started }))
+      .toBe("GA Outreach 29 Dec · 2026-12-28");
+    expect(runLabel({ run_id: "disc-1" })).toBe("disc-1");
   });
 });

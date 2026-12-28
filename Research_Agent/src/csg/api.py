@@ -2051,7 +2051,7 @@ def database_usage() -> dict[str, Any]:
 
 
 def _usage_rows_for_window(
-    since: Optional[str], until: Optional[str], hours: Optional[int],
+    since: Optional[str], until: Optional[str], hours: Optional[int], run_id: Optional[str] = None,
 ) -> tuple[list[dict[str, Any]], Optional[str]]:
     """Read api_usage for a window, degrading to [] (never 500) if the table or
     its columns are absent. Returns the rows and the effective `since`."""
@@ -2062,12 +2062,13 @@ def _usage_rows_for_window(
     try:
         conn = db.connect()
         try:
+            run = {"run_id": run_id} if run_id else {}
             if until:
-                rows = db.api_usage_between(conn, since, until)
+                rows = db.api_usage_between(conn, since, until, **run)
             elif since:
-                rows = db.api_usage_since(conn, since)
+                rows = db.api_usage_since(conn, since, **run)
             else:
-                rows = db.api_usage_all(conn)
+                rows = db.api_usage_all(conn, **run)
         finally:
             conn.close()
     except db.SupabaseError:
@@ -2130,7 +2131,8 @@ def get_usage(
     since: Optional[str] = None,
     until: Optional[str] = None,
     group_by: Optional[str] = None,
-) -> dict[str, Any]:
+    run_id: Optional[str] = None,
+ tz_offset: Optional[int] = None,) -> dict[str, Any]:
     """Usage/quota rollup for Gemini and Hunter.io, for the
     Settings > Usage tab. Reads api_usage rows written best-effort by
     usage_tracker.py -- this table is purely observational, so an
@@ -2147,10 +2149,16 @@ def get_usage(
     - neither -- "All Time", no lower time bound at all.
     `since` wins if both are somehow passed.
 
+    `run_id` keeps only that research run's requests, whenever they were made (later qualification and
+    drafting included), and may be combined with any window. A run's searches are counted at list price:
+    the free monthly allowance belongs to the account, not to a run.
+
     Returns both a per-provider summary (for the tab's top-line cards) and a
     day-bucketed time series per provider (for the "usage over time" chart).
     """
-    rows, since = _usage_rows_for_window(since, until, hours)
+    rows, since = _usage_rows_for_window(since, until, hours, run_id)
+    from . import usage_insights
+    rows = usage_insights.to_local(usage_insights.fill_costs(rows), tz_offset)
 
     summary: dict[str, dict[str, Any]] = {p: _empty_provider_summary() for p in _USAGE_PROVIDERS}
     daily: dict[str, dict[str, dict[str, Any]]] = {p: {} for p in _USAGE_PROVIDERS}
@@ -2221,7 +2229,8 @@ def get_usage(
     per_query = (g_rates or {}).get("per_thousand_after", 14.0) / 1000.0
     grounding_block: Optional[dict[str, Any]] = None
     if g_rates is not None:
-        free = g_rates["free_requests_per_month"]
+        # One run is priced at list price: the free allowance belongs to the account and month.
+        free = 0 if run_id else g_rates["free_requests_per_month"]
         n_months = max(len(grounding_by_month), 1)
         billable_total = sum(max(c - free, 0) for c in grounding_by_month.values())
         grounding_block = {
@@ -2231,7 +2240,10 @@ def get_usage(
             "months_covered": len(grounding_by_month),
             "free_allowance_total": free * n_months,
             "billable_requests": billable_total,
-            "est_cost_usd": _cost.grounding_cost_by_month(grounding_by_month),
+            "est_cost_usd": round(gemini_grounding * per_query, 6),   # list price
+            # What the same searches would cost if the whole monthly allowance were still free. The
+            # allowance is the account's, so it says nothing about one run, and this is not the bill.
+            "after_allowance_usd": None if run_id else _cost.grounding_cost_by_month(grounding_by_month),
             "by_month": [
                 {"month": m, "requests": c, "billable": max(c - free, 0)}
                 for m, c in sorted(grounding_by_month.items())
@@ -2244,13 +2256,14 @@ def get_usage(
         "since": since,
         "until": until,
         "units": usage_insights.units(rows, per_query),
+        "history": usage_insights.history(rows),
         "alerts": usage_insights.alerts(rows, per_query),
         "filter_options": usage_insights.filter_options(rows),
         "cost_is_estimate": True,
         "pricing_version": _cost.pricing_version(),
         "dropped_records": usage_tracker.dropped_records(),
         "grounding": grounding_block,
-        "breakdown": _usage_breakdown(rows, group_by),
+        "breakdown": _usage_breakdown([r for r in rows if r.get("provider") == "gemini"], group_by),
         "group_by": group_by if group_by in _USAGE_GROUP_KEYS else None,
         "providers": {
             p: {
@@ -2263,6 +2276,19 @@ def get_usage(
             for p in _USAGE_PROVIDERS
         },
     }
+
+
+@app.get("/settings/usage/runs")
+def get_usage_runs() -> list[dict[str, Any]]:
+    """Every saved research run, for the usage panel's run filter."""
+    try:
+        conn = db.connect()
+        try:
+            return db.usage_runs(conn)
+        finally:
+            conn.close()
+    except db.SupabaseError:
+        return []
 
 
 @app.get("/settings/usage/log")
@@ -2294,6 +2320,8 @@ def get_usage_log(
             conn.close()
     except db.SupabaseError:
         rows = []
+    from . import usage_insights
+    rows = usage_insights.fill_costs(rows)
     next_before = rows[-1]["id"] if rows and "id" in rows[-1] else None
     return {
         "rows": rows,
@@ -2319,7 +2347,7 @@ def export_usage(
     run_id: Optional[str] = None,
     campaign_id: Optional[str] = None,
     success: Optional[bool] = None,
-) -> Response:
+ tz_offset: Optional[int] = None,) -> Response:
     """Download usage as CSV or Excel. `kind=log` (every/filtered row) or
     `kind=summary` (aggregated by `group_by`). Honours the same filters as the
     panel so 'export what I'm looking at' works. Cost columns are estimates."""
@@ -2334,8 +2362,9 @@ def export_usage(
 
     if kind == "summary":
         gb = group_by if group_by in _USAGE_GROUP_KEYS else "stage"
-        rows, _ = _usage_rows_for_window(since, until, hours)
+        rows, _ = _usage_rows_for_window(since, until, hours, run_id)
         from . import usage_insights
+        rows = usage_insights.to_local(usage_insights.fill_costs(rows), tz_offset)
         summary_rows = _usage_breakdown(usage_insights.filter_rows(rows, **filters), gb) or []
         content = (usage_export.summary_xlsx(summary_rows, gb) if fmt == "xlsx"
                    else usage_export.summary_csv(summary_rows, gb))
@@ -2344,8 +2373,8 @@ def export_usage(
         if since is None and hours is not None:
             from datetime import datetime, timedelta, timezone
             since = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
-        content = (usage_export.log_xlsx(since=since, until=until, **filters) if fmt == "xlsx"
-                   else usage_export.log_csv(since=since, until=until, **filters))
+        content = (usage_export.log_xlsx(since=since, until=until, tz_offset=tz_offset, **filters) if fmt == "xlsx"
+                   else usage_export.log_csv(since=since, until=until, tz_offset=tz_offset, **filters))
         base = "ai-usage-log"
 
     if fmt == "xlsx":

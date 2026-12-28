@@ -84,6 +84,27 @@ export function mergeBreakdown(
   return Array.from(map.values()).sort((a, b) => b.est_cost_usd - a.est_cost_usd);
 }
 
+/** A row's token cost plus its searches at list price. */
+export function withSearches(
+  row: { est_cost_usd?: number | null; grounding_requests?: number | null }, perThousand: number,
+): number {
+  return (row.est_cost_usd ?? 0) + (row.grounding_requests ?? 0) * (perThousand / 1000);
+}
+
+/** The viewer's calendar day (YYYY-MM-DD) of a stored UTC time. */
+export function localDay(time: string | null | undefined): string {
+  const at = new Date(time ?? "");
+  if (Number.isNaN(at.getTime())) return "";
+  const two = (n: number) => String(n).padStart(2, "0");
+  return `${at.getFullYear()}-${two(at.getMonth() + 1)}-${two(at.getDate())}`;
+}
+
+/** "GA Outreach 29 Dec · 2026-12-29": the date is the local day the date filters use. */
+export function runLabel(run: { run_id: string; label?: string | null; started_at?: string | null }): string {
+  const day = localDay(run.started_at);
+  return `${run.label || run.run_id}${day ? ` · ${day}` : ""}`;
+}
+
 /** Retry/repair overhead as a whole-number percentage of all attempts. */
 export function retryOverheadPct(totals: CombinedTotals): number {
   return totals.requests > 0 ? Math.round((totals.retry_attempts / totals.requests) * 100) : 0;
@@ -96,14 +117,18 @@ export interface CombinedGrounding {
   months_covered: number;
   free_allowance_total: number;
   billable_requests: number;
+  /** Every search at list price. */
   est_cost_usd: number;
+  /** The same if the whole monthly allowance were still free; null for one run. Not the bill. */
+  after_allowance_usd: number | null;
   full_month_window: boolean;
   /** True when a grounding price list was present on at least one agent, so the
    *  estimate is meaningful (vs. no grounding pricing configured at all). */
   priced: boolean;
 }
 
-/** Combine both agents' grounding into one estimate, applying the free monthly
+/** Combine both agents' grounding: every search at list price, and beside it the
+ *  cost if the whole free monthly allowance were left, applying that
  *  allowance PER CALENDAR MONTH and ONCE across both agents. Both agents share
  *  one account allowance, so their per-month request counts are summed before
  *  the allowance is subtracted (applying it per agent would double-count the
@@ -120,7 +145,7 @@ export function combineGrounding(
     return {
       requests: 0, free_requests_per_month: 0, per_thousand_after: 0,
       months_covered: 0, free_allowance_total: 0, billable_requests: 0,
-      est_cost_usd: 0, full_month_window: false, priced: false,
+      est_cost_usd: 0, after_allowance_usd: null, full_month_window: false, priced: false,
     };
   }
   // Shared account allowance/rate: both agents read the same pricing.yaml.
@@ -149,9 +174,21 @@ export function combineGrounding(
     months_covered: perMonth.size,
     free_allowance_total: free * perMonth.size,
     billable_requests: billable,
-    est_cost_usd: Math.round(cost * 1e6) / 1e6,
+    est_cost_usd: Math.round((requests / 1000) * rate * 1e6) / 1e6,
+    after_allowance_usd: free > 0 ? Math.round(cost * 1e6) / 1e6 : null,
     full_month_window: blocks.every((g) => g.full_month_window),
     priced: true,
+  };
+}
+
+/** Both agents' requests from before cost monitoring, so the panel can say what its totals rest on. */
+export function combineHistory(research?: UsageSummary | null, outreach?: UsageSummary | null) {
+  const found = [research?.history, outreach?.history];
+  return {
+    estimated: found.reduce((n, h) => n + (h?.estimated_requests ?? 0), 0),
+    estimatedUsd: found.reduce((n, h) => n + (h?.estimated_usd ?? 0), 0),
+    unpriced: found.reduce((n, h) => n + (h?.unpriced_requests ?? 0), 0),
+    until: found.map((h) => h?.until ?? "").sort().pop() || null,
   };
 }
 
@@ -170,7 +207,7 @@ const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 const iso = (ms: number) => new Date(ms).toISOString();
 
-/** Dates are UTC days. "Now" is rounded down to the hour so a re-render asks for the same range. */
+/** Picked dates are the viewer's local days. "Now" is rounded down to the hour so a re-render asks for the same range. */
 export function usageRange(
   window: UsageWindow,
   { from, to, latestRunStart, now = Date.now() }:
@@ -187,8 +224,8 @@ export function usageRange(
   }
   if (window === "latest_run") return latestRunStart ? { since: latestRunStart } : {};
   if (window === "custom") {
-    const start = from ? Date.parse(`${from}T00:00:00Z`) : NaN;
-    const end = to ? Date.parse(`${to}T00:00:00Z`) + DAY : NaN;
+    const start = from ? Date.parse(`${from}T00:00:00`) : NaN;
+    const end = to ? Date.parse(`${to}T00:00:00`) + DAY : NaN;
     if (!Number.isNaN(start) && !Number.isNaN(end) && end > start) return spanning(start, end - start, end);
     return {
       since: Number.isNaN(start) ? undefined : iso(start),
@@ -261,9 +298,9 @@ export function unitCosts(research?: UsageSummary | null, outreach?: UsageSummar
     companies: r?.researched_companies ?? 0,
     qualified: r?.qualified_prospects ?? 0,
     drafts: o?.drafts ?? 0,
-    perCompany: per(r?.total_usd, r?.researched_companies),
-    perQualified: per(r?.total_usd, r?.qualified_prospects),
-    perDraft: per(o?.drafting_usd, o?.drafts),
+    perCompany: per(r?.measured_usd ?? r?.total_usd, r?.researched_companies),
+    perQualified: per(r?.measured_usd ?? r?.total_usd, r?.qualified_prospects),
+    perDraft: per(o?.measured_drafting_usd ?? o?.drafting_usd, o?.drafts),
   };
 }
 
@@ -283,8 +320,8 @@ export function usageAlerts(research?: UsageSummary | null, outreach?: UsageSumm
   const spike = spendSpike(trend(research, outreach, "day"));
   if (spike) found.push(spike);
   const grounding = combineGrounding(research, outreach);
-  if (grounding.billable_requests > 0) {
-    found.push(`${num(grounding.billable_requests)} searches are beyond the free monthly allowance.`);
+  if (grounding.billable_requests > 0 && grounding.after_allowance_usd !== null) {
+    found.push(`${num(grounding.billable_requests)} searches in this range are beyond one free monthly allowance.`);
   }
   for (const [name, data] of [["Research", research], ["Outreach", outreach]] as const) {
     for (const alert of data?.alerts ?? []) found.push(`${name}: ${alert.message}`);
