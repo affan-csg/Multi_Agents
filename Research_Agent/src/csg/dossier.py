@@ -32,7 +32,7 @@ from datetime import datetime, timezone
 from .urls import safe_urlparse as urlparse
 from typing import Any, Iterable, Optional
 
-from . import consistency, found_values, hiring_signals, recency, references, research_fields, source_links, titles
+from . import evidence_strength, consistency, found_values, hiring_signals, recency, references, research_fields, source_links, titles
 from .models import size_text
 from .discovery import research
 from .models import Company
@@ -127,9 +127,10 @@ TIER_LABELS = {
 # A field in one of these states keeps its value in evidence when no outcome or
 # company attribute holds it.
 _STORED = {"accepted_and_mapped", "carried_forward", "stored_legacy"}
-# tone -> label. These three are the only states a reader sees.
+# tone -> label. These four are the only states a reader sees.
 _TONE_LABELS = {
     "verified": found_values.VERIFIED,
+    "unverified": found_values.UNVERIFIED,
     "unavailable": found_values.NOT_FOUND,
     "not_applicable": found_values.NOT_APPLICABLE,
 }
@@ -270,8 +271,10 @@ def _conflicts(outcome: dict[str, Any]) -> list[dict[str, Any]]:
     return rendered
 
 
-def _field_entry(company: Company, field: str) -> Optional[dict[str, Any]]:
+def _field_entry(company: Company, field: str,
+                 support: Optional[dict[str, bool]] = None) -> Optional[dict[str, Any]]:
     """One dossier fact, with the evidence that came with it."""
+    support = found_values.support(company) if support is None else support
     section, label = FIELD_CATALOG[field]
     outcome = company.research_outcomes.get(field)
     outcome = outcome if isinstance(outcome, dict) else {}
@@ -306,7 +309,7 @@ def _field_entry(company: Company, field: str) -> Optional[dict[str, Any]]:
     if status == "not_applicable":
         tone = "not_applicable"
     elif display:
-        tone = "verified"
+        tone = "verified" if support.get(field) else "unverified"
     elif status:
         tone = "unavailable"
     else:
@@ -500,25 +503,30 @@ def _practice_areas(postings: Iterable[Any]) -> list[dict[str, Any]]:
 
 
 def _section_entries(
-    company: Company, section: str, postings: Iterable[Any],
+    company: Company, section: str, postings: Iterable[Any], support: dict[str, bool],
 ) -> list[dict[str, Any]]:
     entries: list[dict[str, Any]] = []
     for field, (field_section, _label) in FIELD_CATALOG.items():
         if field_section != section or field == "leadership":
             continue
-        entry = _field_entry(company, field)
+        entry = _field_entry(company, field, support)
         if entry:
             entries.append(entry)
     if section == SECTION_LEADERSHIP:
         people = _people(company)
         if people:
+            # One list, one label: Verified only if the field is supported and
+            # nobody in it rests on a candidate or on the model's word.
+            sound = bool(support.get("leadership")) and all(p.get("retrieved_at") is not None
+                                                           and p.get("source_tier") is not None for p in people) \
+                and not any(evidence_strength.ungrounded(item) for item in _evidence_items(company, "leadership"))
             entries.insert(0, {
                 "field": "leadership_people",
                 "label": "Executives",
                 "section": SECTION_LEADERSHIP,
                 "status": "accepted_and_mapped",
-                "status_label": found_values.VERIFIED,
-                "tone": "verified",
+                "status_label": found_values.label(sound),
+                "tone": "verified" if sound else "unverified",
                 "value": people,
                 "display": f"{len(people)} named executive(s)",
                 "reason": None,
@@ -537,13 +545,15 @@ def _section_entries(
     if section == SECTION_HIRING:
         areas = _practice_areas(postings)
         if areas:
+            # A posting no employer page confirms is stored as source=web_search.
+            sound = all(getattr(p, "source", None) != "web_search" for p in postings)
             entries.append({
                 "field": "practice_areas",
                 "label": "Practice areas in open roles",
                 "section": SECTION_HIRING,
                 "status": "accepted_and_mapped",
-                "status_label": found_values.VERIFIED,
-                "tone": "verified",
+                "status_label": found_values.label(sound),
+                "tone": "verified" if sound else "unverified",
                 "value": areas,
                 "display": ", ".join(f"{item['area']} ({item['open_roles']})" for item in areas),
                 "reason": "counted from job postings already stored for this company",
@@ -563,12 +573,13 @@ def _coverage(entries: list[dict[str, Any]]) -> dict[str, int]:
     }
 
 
-def _quality_section(company: Company) -> dict[str, Any]:
+def _quality_section(company: Company, support: Optional[dict[str, bool]] = None) -> dict[str, Any]:
     """Every researched field, grouped, so nothing silently disappears."""
+    support = found_values.support(company) if support is None else support
     groups: dict[str, list[dict[str, Any]]] = {}
     entries: list[dict[str, Any]] = []
     for field in FIELD_CATALOG:
-        entry = _field_entry(company, field)
+        entry = _field_entry(company, field, support)
         if entry is None:
             continue
         entries.append(entry)
@@ -693,11 +704,12 @@ def build_dossier(
     """Assemble the dossier from persisted research only."""
     postings = list(postings or [])
     sections: list[dict[str, Any]] = []
+    support = found_values.support(company)
     for section_id, title, subtitle in _SECTIONS:
         if section_id == SECTION_QUALITY:
-            sections.append(_quality_section(company))
+            sections.append(_quality_section(company, support))
             continue
-        entries = _section_entries(company, section_id, postings)
+        entries = _section_entries(company, section_id, postings, support)
         sections.append({
             "id": section_id,
             "title": title,
@@ -744,6 +756,7 @@ def build_dossier(
             "sections": len(sections),
             "facts": sum(len(section.get("entries") or []) for section in sections),
             "verified": quality["coverage"]["verified"],
+            "unverified": quality["coverage"]["unverified"],
             "conflicting": len(conflicts),
             "sources": len(_sources(company)),
         },

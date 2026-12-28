@@ -124,6 +124,7 @@ class ExclusionCounts:
     settled: int = 0
     same_company_in_batch: int = 0   # a second record of a company this batch already holds
     unlocated_matches: int = 0   # eligible, but matched a company with no known state
+    out_of_region: int = 0       # discovery itself placed it in a state this run does not cover
 
     def add(self, decision: Decision) -> None:
         if decision.verdict == EXCLUDED_STATE:
@@ -140,14 +141,15 @@ class ExclusionCounts:
     @property
     def excluded(self) -> int:
         return (self.researched_in_state + self.same_search_unlocated + self.researched_in_region
-                + self.settled + self.same_company_in_batch)
+                + self.settled + self.same_company_in_batch + self.out_of_region)
 
     def as_dict(self) -> dict[str, int]:
         return {"researched_in_state": self.researched_in_state,
                 "same_search_unlocated": self.same_search_unlocated,
                 "researched_in_region": self.researched_in_region,
                 "same_company_in_batch": self.same_company_in_batch,
-                "settled": self.settled}
+                "settled": self.settled,
+                **({"out_of_region": self.out_of_region} if self.out_of_region else {})}
 
 
 def _row_aliases(row: dict[str, Any]) -> tuple[str, ...]:

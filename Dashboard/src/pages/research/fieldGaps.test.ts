@@ -2,20 +2,21 @@ import { describe, expect, it } from "vitest";
 import { acceptedDepthValue, candidateText, describeField } from "./fieldGaps";
 
 describe("describeField", () => {
-  it("shows a found value as Verified, whatever the reason it was not stored", () => {
+  it("never calls a value that was not accepted Verified", () => {
     for (const reason_code of ["grounding_unavailable", "financial_concept_mismatch", "conflicting_claims"]) {
       expect(describeField({
         status: "found_but_rejected",
         candidate: { value: { city: "Atlanta", state: "GA" }, reason_code },
-      })).toEqual({ label: "Verified", text: "Atlanta, GA" });
+      }, true)).toEqual({ label: "Unverified", text: "Atlanta, GA" });
     }
   });
 
-  it("shows stored values and discovery hints as Verified", () => {
-    expect(describeField({ status: "accepted_and_mapped" }).label).toBe("Verified");
-    expect(describeField({ status: "carried_forward" }).label).toBe("Verified");
+  it("calls a stored value Verified only when its evidence supports it", () => {
+    expect(describeField({ status: "accepted_and_mapped" }, true).label).toBe("Verified");
+    expect(describeField({ status: "carried_forward" }, true).label).toBe("Verified");
+    expect(describeField({ status: "accepted_and_mapped" }).label).toBe("Unverified");
     expect(describeField({ status: "discovery_hint_unverified", discovery_hint: "Fintech" }))
-      .toEqual({ label: "Verified", text: "Fintech" });
+      .toEqual({ label: "Unverified", text: "Fintech" });
   });
 
   it("says Not Found when there is no value, and invents none", () => {

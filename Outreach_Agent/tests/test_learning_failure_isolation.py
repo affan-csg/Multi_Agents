@@ -200,7 +200,7 @@ def test_draft_message_directly_survives_learning_context_none():
     from outreach.config import load_config
 
     prospect = ImportedProspect(
-        research_domain="acme.com", pain_summary="hiring urgently", contact_name="Jordan",
+        research_domain="acme.com", description="Builds route software.", contact_name="Jordan",
     )
     import outreach.personalize as personalize_module
     result_holder = {}

@@ -82,12 +82,14 @@ MESSAGES: dict[str, str] = {
     "unsupported_technology": "A technology is named that the company's research does not mention.",
     "unsupported_role": "A job title is mentioned that is not one of the company's recorded roles.",
     "unsupported_hiring_claim": "The email says the company is not hiring, which the research does not show.",
+    "irrelevant_role": "The email is about hiring CSG does not do (a role outside technology hiring).",
     "banned_claim": "The email makes a claim CSG has not approved.",
     "unconfirmed_service": "The email describes a CSG service that is not confirmed in the positioning guide.",
     "unknown_fact_id": "The draft cites a fact that is not in the company's fact sheet.",
     "unconfirmed_claim_id": "The draft cites a CSG claim that is not confirmed.",
     "internal_jargon": "Internal wording (such as Tier A, ICP or score) is in an email to a prospect.",
     "generic_language": "Stock phrases make the email read like a template.",
+    "generic_speculation": "The email claims hiring is hard or slow, which nothing about this company shows.",
     "internal_repetition": "A sentence is repeated inside the email.",
     "multiple_asks": "The email makes more than one ask.",
     "repetitive_body": "The wording closely matches another draft in this campaign.",
@@ -103,11 +105,13 @@ CATEGORY: dict[str, str] = {
                              "placeholder", "markdown", "list_formatting", "missing_body", "too_short", "too_long",
                              "signature_missing", "signature_repeated", "signature_not_last", "greeting_missing",
                              "greeting_mismatch")},
-    **{c: "personalization" for c in ("generic_template", "weak_personalization", "missing_context")},
+    **{c: "personalization" for c in ("generic_template", "weak_personalization", "missing_context",
+                                      "irrelevant_role")},
     **{c: "claims" for c in ("unsupported_number", "unsupported_technology", "unsupported_role",
                              "unsupported_hiring_claim", "banned_claim", "unconfirmed_service", "unknown_fact_id",
                              "unconfirmed_claim_id", "example_copied")},
-    **{c: "language" for c in ("internal_jargon", "generic_language", "internal_repetition", "multiple_asks")},
+    **{c: "language" for c in ("internal_jargon", "generic_language", "generic_speculation", "internal_repetition",
+                              "multiple_asks")},
     **{c: "repetition" for c in ("repetitive_body", "repetitive_opening", "repetitive_subject", "repetitive_cta")},
     "positioning_unavailable": "configuration",
 }
@@ -116,7 +120,7 @@ REPETITION_CODES = frozenset(c for c, k in CATEGORY.items() if k == "repetition"
 #: Warnings a person should never have to read past when they are the whole point of the email: it says little that is
 #: specific to this company, it opens or closes with stock wording, or it never touches the company's own facts. They do
 #: not claim anything false, so they are not errors, but a draft that still has one after its retries is NOT ready.
-IMPROVABLE = frozenset({"weak_personalization", "generic_language", "missing_context"})
+IMPROVABLE = frozenset({"weak_personalization", "generic_language", "generic_speculation", "missing_context"})
 
 
 def is_unresolved(severity: Optional[str], code: Optional[str]) -> bool:
@@ -280,7 +284,16 @@ _STOCK_OPENERS = (
     re.compile(r"\b(?:wanted|want|would like|'d like|'d love|would love|love|like) to reach out\b"),
     re.compile(r"\b(?:i|we)(?: am|'m|'re| are)? (?:just )?writing to (?:introduce|let you know|connect|share)\b"),
     re.compile(r"\b(?:i|we) (?:just )?wanted to (?:introduce|touch base|connect|follow up|say hi|check in)\b"),
+    # A truism about hiring in general, true of any company: "X searches often require ...".
+    re.compile(r"\b(?:searches|roles|hires|positions|teams) (?:often|typically|usually|generally|frequently) "
+               r"(?:require|need|call for|take|demand|involve)\b"),
+    re.compile(r"\bnot actively (?:reviewing|looking|applying|searching)\b|\bpassive candidates\b"),
 )
+# Hiring for a function CSG does not recruit for, however the opening is worded.
+_NON_TECH_HIRING = re.compile(
+    r"\b(?:sales|marketing|business development|customer (?:success|support))\s+"
+    r"(?:roles?|hires?|hiring|search(?:es)?|positions?|openings?|recruiting|recruitment)\b"
+    r"|\baccount executives?\b|\bsales (?:development )?representatives?\b", re.IGNORECASE)
 
 
 def _plain(text: str) -> str:
@@ -290,6 +303,28 @@ def _plain(text: str) -> str:
     t = t.replace("\u2019", "'").replace("\u2018", "'").replace("\u02bc", "'").replace("\u201c", '"').replace("\u201d", '"')
     t = t.replace("\u2010", "-").replace("\u2011", "-").replace("\u2013", "-").replace("\u2014", "-")
     return re.sub(r"\s+", " ", t)
+
+
+# A claim about how hiring goes that nothing in the company's research says: true of anyone, or of no one.
+_SPECULATION = tuple(re.compile(p) for p in (
+    r"\b(?:finding|hiring|sourcing|recruiting|filling|attracting|securing|landing)\b[^.]{0,120}?\b(?:can|often|may|might|"
+    r"tends? to|usually|typically|is|are)\b[^.]{0,40}?\b(?:time[- ]consuming|challenging|difficult|hard|competitive|slow|"
+    r"(?:require|take|demand|involve)s? [^.]{0,40}?(?:time|effort|resources))\b",
+    r"\b(?:can|often|may|might|usually|typically) (?:require|take|demand)s? (?:significant|considerable|substantial|a lot of|"
+    r"real) (?:sourcing |recruiting )?(?:time|effort|resources)\b",
+    r"\b(?:hard|difficult|challenging|slow|tough)(?:er)? to (?:find|hire|fill|source|land|recruit)\b",
+    r"\b(?:competitive|tight) (?:talent |hiring |job |labor |labour )?market\b",
+    r"\bas (?:you|your team|teams|companies) (?:scales?|grows?|expands?)\b",
+    r"\b(?:teams|companies) (?:often|typically|usually|generally|frequently) (?:find|face|struggle|need)\b",
+    r"\b(?:usually|often|typically) (?:runs? ahead of|outpaces?) [^.]{0,30}?(?:recruiting|hiring)\b",
+))
+
+
+def speculation(text: str) -> list[str]:
+    """Sentences' worth of unsupported generalities about hiring in ``text``."""
+    plain = _plain(text)
+    found = (m.group(0).strip() for p in _SPECULATION if (m := p.search(plain)))
+    return list(dict.fromkeys(found))
 
 
 def stock_phrases(text: str) -> list[str]:
@@ -545,8 +580,18 @@ def evaluate(
                                                               r"specialists?|consultants?|leads?|directors?", w)]
             if content and not all(w in support_words or w.rstrip("s") in support_words for w in content):
                 add("unsupported_role", WARNING, m.group(1))
-        if _HIRING_NEGATION.search(core) and (sheet.roles or sheet.hiring_signal != "confirmed"):
+        if _HIRING_NEGATION.search(core) and (sheet.roles or sheet.other_openings or sheet.hiring_signal != "confirmed"):
             add("unsupported_hiring_claim", ERROR)
+
+    if prospect is not None:
+        about = _plain(full_text)
+        allowed_titles = " ".join(r.title.lower() for r in sheet.roles) if sheet is not None else ""
+        for title in context_mod.irrelevant_titles(prospect):
+            if title in about:
+                add("irrelevant_role", ERROR, title)
+        for m in _NON_TECH_HIRING.finditer(full_text):
+            if m.group(0).lower() not in allowed_titles:
+                add("irrelevant_role", ERROR, m.group(0).lower())
 
     for rule, matched in guide.never_claimed(full_text):
         add("banned_claim", ERROR, f'"{matched}" -- {rule.reason}')
@@ -567,6 +612,10 @@ def evaluate(
     stock = stock_phrases(full_text)
     if stock:
         add("generic_language", WARNING, "; ".join(stock[:4]))
+    if not is_template:
+        claims = speculation(core)
+        if claims:
+            add("generic_speculation", WARNING, "; ".join(claims[:2])[:160])
     sents = [re.sub(r"\W+", " ", s).strip().lower() for s in _sentences(core)]
     long_sents = [s for s in sents if len(s.split()) >= 4]
     if len(long_sents) != len(set(long_sents)):
@@ -830,7 +879,7 @@ def check_unchecked(conn: Any, cfg: Config, campaign_id: str) -> dict[str, Any]:
 
 #: Bump when the deterministic checks change (a new or narrowed rule in this module, or in how the fact sheet they
 #: measure a draft against is built, ``context.py``), so results recorded by an older version are known to be out of date. The positioning guide's own content is fingerprinted separately.
-CHECKER_VERSION = 2
+CHECKER_VERSION = 5
 
 
 def rules_fingerprint(guide: Optional[positioning_mod.Positioning] = None) -> str:

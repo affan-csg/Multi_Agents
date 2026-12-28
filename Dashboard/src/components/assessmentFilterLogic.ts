@@ -46,9 +46,9 @@ export const ASSESSMENT_READINESS: Array<[ResearchReadiness, string]> = [
   ["rejected", "Rejected"],
 ];
 
-/** Stored values that read differently on screen: anything research found is "Verified". */
+/** Stored values that read differently on screen. An inference is never "Verified". */
 const VALUE_LABELS: Record<string, string> = {
-  inferred: "Verified",
+  inferred: "Inferred",
   validated: "Verified",
   not_validated: "Not Found",
   unavailable: "Not Found",
@@ -107,9 +107,7 @@ export function matchesAssessmentFilters(
       ...categories.map((row) => row.evidence_status),
       ...hiringModels.flatMap((row) => [row.regional_hiring_evidence_status, row.evidence_status]),
     ];
-    // "inferred" reads as Verified, so the Verified filter includes it.
-    const wanted = filters.evidenceStatus === "verified" ? ["verified", "inferred"] : [filters.evidenceStatus];
-    if (!statuses.some((status) => wanted.includes(status))) return false;
+    if (!statuses.some((status) => status === filters.evidenceStatus)) return false;
   }
   return true;
 }

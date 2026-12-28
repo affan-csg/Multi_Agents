@@ -1,5 +1,5 @@
-"""Role selection for the fact sheet: technical openings in CSG's confirmed US / LATAM pools come before marketing, sales and
-content openings, without raising the three-role limit and without ever inventing a role.
+"""Role selection for the fact sheet: only technology openings (CSG's own field) are ever offered to a draft, those in the
+confirmed US / LATAM pools first, without raising the three-role limit and without ever inventing a role.
 
 Offline and deterministic. The Fullstory fixture mirrors the cached order of its postings, in which three unrelated roles
 (marketing, sales, content) used to fill the whole sheet and push the Bogota backend role out.
@@ -74,8 +74,8 @@ def test_the_bogota_backend_role_is_in_the_sheet_although_unrelated_roles_come_f
 
 def test_the_limit_is_still_three_and_the_rest_are_not_added():
     sheet = context.build(fullstory_prospect(), now=NOW)
-    assert len(sheet.roles) == context.MAX_ROLES == 3
-    assert "Staff Software Engineer, Backend" in sheet.render() and "Account Executive, Growth (APAC)" not in sheet.render()
+    assert titles(sheet.roles) == ["Staff Software Engineer, Backend", "Data Engineer"]     # the only technology roles
+    assert "Account Executive" not in sheet.render()
 
 
 def test_a_customer_facing_engineer_and_a_developer_marketing_role_are_not_technical_searches():
@@ -95,7 +95,7 @@ def test_technical_roles_in_the_confirmed_pools_come_before_technical_roles_outs
         posting("Data Engineer", "Austin, TX", "US", "data_engineering", "2026-11-01T00:00:00Z"),
     ]
     assert titles(context.build_roles(postings, max_roles=5, now=NOW)) == [
-        "DevOps Engineer", "Data Engineer", "Backend Engineer", "Account Executive", "Brand Designer"]
+        "DevOps Engineer", "Data Engineer", "Backend Engineer"]
 
 
 def test_unrelated_roles_never_displace_relevant_ones_at_the_limit():
@@ -106,10 +106,11 @@ def test_unrelated_roles_never_displace_relevant_ones_at_the_limit():
     assert titles(context.build_roles(postings, now=NOW)) == ["Backend Engineer", "Platform Engineer", "Data Engineer"]
 
 
-def test_a_roles_own_page_still_beats_relevance_so_the_grounding_preference_holds():
+def test_a_roles_own_page_never_makes_a_role_outside_technology_eligible():
     postings = [posting("Backend Engineer", "Austin, TX", "US", "software_dev", "2026-11-01T00:00:00Z", url_kind="listing"),
-                posting("Account Executive", "Austin, TX", "US", None, "2026-11-01T00:00:00Z", url_kind="job")]
-    assert titles(context.build_roles(postings, now=NOW)) == ["Account Executive", "Backend Engineer"]
+                posting("Account Executive", "Austin, TX", "US", None, "2026-11-01T00:00:00Z", url_kind="job"),
+                posting("Data Engineer", "Lahore, Pakistan", "Pakistan", "data_engineering", "2026-11-01T00:00:00Z")]
+    assert titles(context.build_roles(postings, now=NOW)) == ["Data Engineer", "Backend Engineer"]
 
 
 def test_a_missing_delivery_fit_does_not_count_against_a_technical_role():
@@ -118,20 +119,17 @@ def test_a_missing_delivery_fit_does_not_count_against_a_technical_role():
     assert context._relevance({"title": "Backend Engineer", "delivery_fit": "Other"}) == 1
 
 
-# --- 4. no technical roles: nothing changes -------------------------------------------------------------------------
+# --- 4. no technical roles: none is offered -------------------------------------------------------------------------
 
-def test_without_technical_roles_the_order_is_the_old_one():
+def test_without_technology_roles_none_is_offered():
     postings = [posting("Office Manager", "Austin, TX", "US", None, "2026-11-01T00:00:00Z", url_kind="listing"),
                 posting("Account Executive", "Austin, TX", "US", "non_tech_ops", "2026-11-01T00:00:00Z", desc="Own a patch."),
                 posting("Senior Manager, Content", "Austin, TX", "US", None, "2026-11-01T00:00:00Z"),
                 posting("Controller", "Austin, TX", "US", "non_tech_ops", "2026-11-01T00:00:00Z")]
     assert {context._relevance(p) for p in postings} == {2}
-    assert titles(context.build_roles(postings, now=NOW)) == ["Account Executive", "Controller", "Senior Manager, Content"]
-
-
-def test_fewer_roles_than_the_limit_are_all_kept_and_nothing_is_dropped_for_relevance():
-    roles = context.build_roles([posting("Account Executive", "Austin, TX", "US", None, "2026-11-01T00:00:00Z")], now=NOW)
-    assert titles(roles) == ["Account Executive"]
+    assert context.build_roles(postings, now=NOW) == []
+    sheet = context.build(fullstory_prospect(open_reqs=postings), now=NOW)
+    assert "Account Executive" not in sheet.render() and "open role" not in sheet.support_text()
 
 
 # --- 5. nothing is invented --------------------------------------------------------------------------------------------
@@ -151,7 +149,7 @@ def test_a_search_lead_is_still_never_a_role_however_relevant_it_looks():
     leads = [posting("Staff Software Engineer, Backend", "Austin, TX", "US", "software_dev", "2026-11-01T00:00:00Z", source="web_search")]
     assert titles(context.build_roles(leads, now=NOW)) == []
     mixed = leads + [posting("Account Executive", "Austin, TX", "US", None, "2026-11-01T00:00:00Z")]
-    assert titles(context.build_roles(mixed, now=NOW)) == ["Account Executive"]
+    assert titles(context.build_roles(mixed, now=NOW)) == []
 
 
 def test_the_sheet_states_no_urgency_or_need_the_research_did_not_record():
@@ -253,7 +251,7 @@ def test_a_technical_role_research_placed_outside_the_pools_still_ranks_below_th
                                                   description="Pindrop delivers identity verification.", hiring_signal="confirmed",
                                                   open_reqs=PINDROP), now=NOW, max_roles=9).roles)
     assert order.index("Production Support Engineer (8 am - 5 pm ET)") > order.index("Senior Engineer, Cloud Operations (Contract Position)")
-    assert order.index("Production Support Engineer (8 am - 5 pm ET)") < order.index("Director of Demand Generation (EMEA)")
+    assert "Director of Demand Generation (EMEA)" not in order
 
 
 # --- the whole posting list, not only the first ten (found on the OneTrust campaign card) ----------------------------------
@@ -304,7 +302,8 @@ def test_the_full_list_is_used_only_when_it_extends_the_cached_one():
 
 
 def test_a_company_with_no_full_list_ranks_its_cached_roles_exactly_as_before():
-    cached = onetrust_like()[:10]
+    cached = [posting(f"{n} Platform Engineer", "Austin, TX", "US", "software_dev", "2026-12-01T00:00:00Z")
+              for n in ("Core", "Billing", "Cloud", "Search", "Mobile")]
     prospect = ImportedProspect(research_domain="onetrust.com", name="OneTrust", industry="Privacy software",
                                 description="OneTrust enables responsible innovation.", hiring_signal="confirmed", open_reqs=cached)
     assert titles(context.build(prospect, now=NOW).roles) == [p["title"] for p in cached[:3]]

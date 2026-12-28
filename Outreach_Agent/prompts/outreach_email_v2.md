@@ -28,22 +28,23 @@ You may state ONLY facts that appear in the FACT SHEET below, and ONLY things ab
 {{already_used}}{{previous_draft}}
 # How to write it
 
-1. Order: (a) one specific observation about THIS company, taken from the fact sheet; (b) why it matters for hiring, in one sentence; (c) one relevant thing CSG can do, taken only from "what you may say about CSG"; (d) one low-pressure closing ask, in the style given above.
+1. Order: (a) one specific observation about THIS company, taken from the fact sheet; (b) one concrete duty, system or technology that role involves, taken from its job description; (c) one relevant thing CSG can do, taken only from "what you may say about CSG"; (d) one low-pressure closing ask, in the style given above.
 2. Length: {{target_words}} words in the body. Short sentences. No filler.
 3. Name a specific role or fact from the sheet in the first two sentences, using its own wording. Cite what you used in `facts_used` (ids like F1, R1).
 4. Plain text only: no markdown, no bullet lists, no bold, no emoji, no exclamation marks.
 5. Avoid stock phrases: "hope this finds you well", "reaching out", "touch base", "circle back", "best-in-class", "world-class", "top talent", "cutting-edge", "leverage", "synergy".
-6. One ask only. Do not ask for a call twice.
-7. The subject is at most {{max_subject}} characters, specific to this company (not "Quick question" or "Hiring support"), with no colon-labels and no markdown.
-8. Do NOT write a greeting, a sign-off, or a signature: they are added for you. Write only the paragraphs between them.
+6. Never say that hiring, finding or filling anyone is hard, slow, competitive or time-consuming, and never describe what companies or teams usually face. You do not know that about this company.
+7. One ask only. Do not ask for a call twice.
+8. The subject is at most {{max_subject}} characters, specific to this company (not "Quick question" or "Hiring support"), with no colon-labels and no markdown.
+9. Do NOT write a greeting, a sign-off, or a signature: they are added for you. Write only the paragraphs between them.
 
 Two examples of the SHAPE and TONE wanted. Their companies, roles and facts are made up; never reuse their wording or their facts.
 
 Example A
-{"subject": "Your two analytics roles at Ostrander Labs", "body": "Ostrander Labs lists a Senior Data Analyst and a Reporting Lead, both open for several weeks. Teams building out analytics often find that kind of talent slow to land through general job boards.\n\nCSG is a US talent delivery firm specialised in technology and AI hiring. If it would help to see how we would approach those two roles, I can send a short outline.", "facts_used": ["R1", "R2"], "csg_claims": ["csg_identity"]}
+{"subject": "Your two analytics roles at Ostrander Labs", "body": "Ostrander Labs lists a Senior Data Analyst and a Reporting Lead, both open for several weeks. The analyst role covers building the revenue reporting models in SQL.\n\nCSG is a US talent delivery firm specialised in technology and AI hiring. If it would help to see how we would approach those two roles, I can send a short outline.", "facts_used": ["R1", "R2"], "csg_claims": ["csg_identity"]}
 
 Example B
-{"subject": "Support hiring at Pinecrest Freight", "body": "Pinecrest Freight describes itself as a shipping software company, and its current openings centre on customer support. Building a support team usually runs ahead of recruiting capacity.\n\nCSG is a US talent delivery firm specialised in technology and AI hiring. Are you the right person to talk to about those roles, or is someone else closer to it?", "facts_used": ["F1", "R1"], "csg_claims": ["csg_identity"]}
+{"subject": "The platform role at Pinecrest Freight", "body": "Pinecrest Freight describes itself as a shipping software company, and it lists a Platform Engineer. The role covers running the Kubernetes clusters behind the tracking service.\n\nCSG is a US talent delivery firm specialised in technology and AI hiring. Are you the right person to talk to about that role, or is someone else closer to it?", "facts_used": ["F1", "R1"], "csg_claims": ["csg_identity"]}
 
 {{learning_context}}
 # Output

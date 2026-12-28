@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import pytest
 
-from outreach import context, draft_quality as dq, personalize
+from outreach import verified, context, draft_quality as dq, personalize
 from outreach.config import load_config
 from outreach.models import ImportedProspect
 from test_drafting_v2 import MIDDLE, Model, answer
@@ -75,26 +75,22 @@ def test_a_region_still_appears_beside_a_real_fact():
 
 # --- a score explanation alone is ---------------------------------------------------------------------------
 
-def test_a_score_explanation_alone_gets_a_model_draft(monkeypatch):
+def test_a_score_explanation_alone_is_not_something_to_write_from(monkeypatch):
+    """Score reasons record no evidence, so they are not material for a draft."""
     m = Model(monkeypatch, generic())
     result = draft(with_reasons())
 
-    assert len(m.prompts) == 1 and result.personalized_from == "research_data" and result.failure is None
-    assert context.build(with_reasons()).has_substance
+    assert m.prompts == [] and result.personalized_from == "template_only"
+    assert not context.build(with_reasons()).has_substance
 
 
-def test_the_scoring_reasons_reach_the_model_only_as_a_stripped_do_not_quote_note(monkeypatch):
+def test_the_scoring_reasons_never_reach_the_model(monkeypatch):
     m = Model(monkeypatch, generic())
-    draft(with_reasons())
-    prompt = m.prompts[0]
+    draft(with_reasons().model_copy(update={"description": "Builds route software."}))
 
-    notes = prompt.split("ANALYST NOTES (")[1].split("\n\n")[0]
-    assert "Hiring: 14 open reqs, 9 posted in the last 30 days" in notes and "Geography: US presence in 3 states" in notes
-    assert "do NOT quote" in prompt
-    for internal in ("+12", "+6", "unavailable", "scaled", "Data Completeness", "unscorable", "Tier", "88"):
-        assert internal not in notes, internal
-    facts = prompt.split("COMPANY FACTS")[1].split("CURRENT OPEN ROLES")[0]
-    assert "14 open reqs" not in facts                                # an analyst note is never a company fact
+    assert "ANALYST NOTES" not in m.prompts[0].split("# FACT SHEET")[1].split("# WHAT")[0]
+    for said in ("14 open reqs", "US presence in 3 states"):
+        assert said not in m.prompts[0], said
 
 
 def test_scoring_mechanics_alone_are_not_something_to_write_from(monkeypatch):
@@ -111,29 +107,30 @@ def test_the_eligibility_matches_the_earlier_pipeline_for_every_combination():
         "tier and score only": (bare(tier="A", score=90), False),
         "description": (bare(description="Builds route software."), True),
         "industry": (bare(industry="Logistics"), True),
-        "score explanation": (with_reasons(), True),
+        "score explanation": (with_reasons(), False),
     }
     for label, (p, expected) in cases.items():
-        assert personalize._has_research_signal(p) is expected, label          # v1
+        assert personalize._has_research_signal(verified.view(p)) is expected, label   # v1
         assert context.build(p).has_substance is expected, label               # v2
 
 
 # --- the evidence rules are untouched -----------------------------------------------------------------------
 
-def test_a_draft_from_a_score_explanation_cannot_state_what_only_the_note_said(monkeypatch):
-    """The note says "14 open reqs"; it is not a company fact, so an email stating it is an unsupported claim, repaired once."""
+def test_a_draft_cannot_state_what_only_the_score_explanation_said(monkeypatch):
+    """"14 open reqs" is a score reason, not a company fact, so an email stating it is an unsupported claim."""
     claim = MIDDLE.replace("Northwind has a Senior Platform Engineer role open in Austin that has been listed since September, and it",
                            "Northwind has 14 open reqs, and they")
     m = Model(monkeypatch, answer(body=claim), answer(body=claim))
-    result = personalize.draft_message(load_config(), with_reasons())     # default settings: the first draft + 2 retries
+    result = personalize.draft_message(load_config(),
+                                       with_reasons().model_copy(update={"description": "Builds route software."}))
 
     assert len(m.prompts) == 3                                       # the retries the pipeline allows, never more
     assert any(i.code == "unsupported_number" and "14" in i.detail for i in result.quality.issues)
     assert result.quality.errors
 
 
-def test_a_draft_with_no_company_fact_is_flagged_as_weakly_personalized(monkeypatch):
+def test_a_draft_that_uses_no_company_fact_is_flagged_as_weakly_personalized(monkeypatch):
     Model(monkeypatch, generic())
-    result = draft(with_reasons())
+    result = draft(with_reasons().model_copy(update={"description": "Builds route software."}))
     assert "weak_personalization" in {i.code for i in result.quality.issues}
     assert result.quality.errors == []                                # weak, not wrong: information for the reviewer

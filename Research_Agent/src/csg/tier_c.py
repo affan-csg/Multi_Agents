@@ -26,7 +26,7 @@ import hashlib
 from datetime import datetime, timezone
 from typing import Any, Optional
 
-from . import db, handoff, jobs, snapshots
+from . import db, geo_scope, handoff, jobs, snapshots
 
 TIER = "C"
 # Tier C companies a person decided must NOT be added to this run (``exclude``): a third append-only record kind
@@ -97,6 +97,8 @@ def plan(conn: Any, run_id: str) -> dict[str, Any]:
             skipped.append({**entry, "reason": "suppressed"})
         elif (company := db.get_company(conn, domain)) is None:
             skipped.append({**entry, "reason": "company_missing"})
+        elif geo_scope.marked_outside(company, run_id):
+            skipped.append({**entry, "reason": "out_of_region"})
         else:
             candidates.append({**entry, "name": company.name})
     return {"eligible": True, "reason": None, "run_id": run_id, "candidates": candidates,

@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from typing import Any, Iterable, Optional
 
-from . import db, draft_quality, draft_review, recipients
+from . import db, draft_quality, draft_review, recipients, verified
 from .config import Config
 from .models import OutreachItem
 
@@ -96,7 +96,7 @@ def settle_campaign(conn: Any, cfg: Config, campaign_id: str, *, item_ids: Optio
             changed = recorded is None or recorded.get("stale") or \
                 draft_quality.summarize(recorded) != draft_quality.summarize(report.as_dict())
             if changed or redrafted:
-                draft_quality.record(conn, item.item_id, report, source=SOURCE, repaired=redrafted)
+                draft_quality.record(conn, item.item_id, report, source=SOURCE, evidence=verified.EVIDENCE_MARK, repaired=redrafted)
                 out["recorded"] += 1
             if report.unresolved():
                 out["unresolved"] += 1

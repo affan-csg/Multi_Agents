@@ -175,12 +175,12 @@ def test_role_technologies_come_from_its_own_text():
 
 # --- analyst notes, hiring signal, contact -----------------------------------------------------------------
 
-def test_analyst_notes_are_labelled_and_never_count_as_support():
+def test_research_interpretation_is_left_out_of_the_sheet():
+    """pain_summary / recommended_angle record no evidence, so a draft never sees them."""
     sheet = context.build(_prospect(pain_summary="They are scaling fast with Rust.", recommended_angle="Lead with speed."),
                           now=NOW)
-    assert len(sheet.analyst_notes) == 2
-    assert "do NOT quote" in sheet.render() and "scaling fast with Rust" in sheet.render()
-    assert "Rust" not in sheet.support_text() and "scaling" not in sheet.support_text()
+    assert sheet.analyst_notes == []
+    assert "scaling fast with Rust" not in sheet.render() and "Lead with speed" not in sheet.render()
 
 
 def test_unknown_hiring_signal_never_reads_as_not_hiring():

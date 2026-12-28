@@ -35,12 +35,13 @@ from ..gemini_queue import (
 from ..models import Company, ProvenanceValue
 from ..normalization import normalize_company_type
 from ..diagnostics import log_event
-from ..usage_tracker import gemini_token_details, track
+from ..usage_tracker import gemini_token_details, operation, repeating, retry_in_place, track
 from .. import headcount, source_authority
 from ..aliases import resolve_identity, stored_aliases
-from . import grounding_trace, reply_journal
+from . import grounding_trace, pipeline_v2, rendered_pages, reply_journal
 from .. import claim_quality, evidence_strength, reconciliation
 from .. import research_fields
+from .. import cost_controls
 from .. import consistency, coverage, recency, source_links, titles
 from .. import model_guard
 
@@ -3840,6 +3841,11 @@ def _gemini_fallback_required(
     ))
 
 
+# How pipeline_v2 shapes one request. Empty (the default) is today's request.
+_call_policy: "contextvars.ContextVar[dict[str, Any]]" = contextvars.ContextVar(
+    "research_call_policy", default={})
+
+
 def _request_config() -> dict[str, Any]:
     """The one request shape every research call uses.
 
@@ -3851,8 +3857,22 @@ def _request_config() -> dict[str, Any]:
       11-20k thinking tokens before answering, which is most of a call's 150 s.
     * ``RESEARCH_COMPACT_ANSWERS``: see ``_render_prompt``.
     """
+    policy = _call_policy.get()
     config: dict[str, Any] = {"temperature": 0.1, "tools": [{"google_search": {}}]}
+    if not policy.get("search", True):
+        del config["tools"]
+    if policy.get("json"):
+        config["response_mime_type"] = "application/json"
+    if os.environ.get("RESEARCH_GEMINI_FLEX", "").strip().lower() in {"1", "true", "yes"}:
+        config["http_options"] = {"headers": {"X-Vertex-AI-LLM-Shared-Request-Type": "flex"}}
     level = os.environ.get("RESEARCH_GEMINI_THINKING_LEVEL", "").strip().lower()
+    level = level or policy.get("thinking", "")
+    if not level and cost_controls.enabled(cost_controls.LOW_THINKING):
+        level = "low"
+    if cap := cost_controls.max_output_tokens():
+        config["max_output_tokens"] = cap
+    if policy.get("max_output_tokens"):
+        config["max_output_tokens"] = policy["max_output_tokens"]
     if level in {"low", "medium", "high"}:
         config["thinking_config"] = {"thinking_level": level.upper()}
     return config
@@ -4069,7 +4089,7 @@ async def _fetch_stage(
                         return response
                     except Exception as exc:
                         if is_connection_error(exc) and connection_retries < _CONNECTION_ERROR_RETRIES:
-                            u.retry_count += 1
+                            retry_in_place(exc, "connection_error")
                             print(f"  [WARN] transient connection error reaching Gemini for "
                                   f"{company.domain} ({type(exc).__name__}), retrying once")
                             connection_retries += 1
@@ -4082,6 +4102,7 @@ async def _fetch_stage(
 
         response = None
         first_response = None   # the ungrounded answer a grounded retry improved on
+        own_site_fields: tuple[str, ...] = ()   # set when a re-ask was not needed
         last_exc: Exception | None = None
         for attempt in pool.attempts():
             attempts_used += 1
@@ -4093,8 +4114,15 @@ async def _fetch_stage(
                     raise
                 break
             empty_grounding_retries = 0
+            if (_grounding_retryable(response) and _EMPTY_GROUNDING_RETRIES > 0
+                    and PAGE_RECOVERY and cost_controls.enabled(cost_controls.SKIP_REASK)):
+                own_site_fields = await _stated_by_own_site(
+                    company, stage, stage_fields, response, run_id=run_id)
             while (
-                _grounding_retryable(response)
+                not own_site_fields
+                and _call_policy.get().get("reask", True)
+                and cost_controls.reask_allowed(stage)
+                and _grounding_retryable(response)
                 and empty_grounding_retries < _EMPTY_GROUNDING_RETRIES
             ):
                 empty_grounding_retries += 1
@@ -4105,6 +4133,7 @@ async def _fetch_stage(
                 )
                 await asyncio.sleep(_EMPTY_GROUNDING_RETRY_DELAY)
                 attempts_used += 1
+                repeating("empty_grounding")
                 # The pre-retry response already succeeded (it has text and a
                 # candidate; it just lacks grounding evidence) -- a retry
                 # request that itself errors is not treated as this stage's
@@ -4154,7 +4183,10 @@ async def _fetch_stage(
             )
 
         if first_response is None:
-            return await _interpret(response)
+            interpreted = await _interpret(response)
+            if own_site_fields and not interpreted["failed"]:
+                interpreted["confirm_on_own_site"] = own_site_fields
+            return interpreted
         try:
             retried = await _interpret(response)
         except json.JSONDecodeError:
@@ -4196,6 +4228,26 @@ async def _fetch_stage(
                 attempts_used, set(),
             ),
         }
+
+
+async def _stated_by_own_site(
+    company: Company, stage: str, stage_fields: tuple[str, ...], response: Any, *,
+    run_id: Optional[str],
+) -> tuple[str, ...]:
+    """See ``cost_controls.own_site_states_answer``. Any doubt or fault means "ask again"."""
+    try:
+        data = _extract_json_object((getattr(response, "text", "") or "").strip())
+        fields = await asyncio.to_thread(
+            cost_controls.own_site_states_answer, company, stage, stage_fields, data, {},
+            _site_pages_read.get())
+    except Exception as exc:
+        log_event("gemini_reask_check_failed", domain=company.domain, run_id=run_id, stage=stage,
+                  error=type(exc).__name__)
+        return ()
+    if fields:
+        log_event("gemini_reask_skipped", domain=company.domain, run_id=run_id, stage=stage,
+                  fields=list(fields))
+    return fields
 
 
 def _reply_summary(response: Any, *, replayed: bool) -> dict[str, Any]:
@@ -4284,7 +4336,7 @@ def _apply_fetched(
 
         data = fetched["data"]
         changes = None
-        if stage in _FOLLOW_UP_STAGES and coverage.ENABLED and isinstance(data, dict):
+        if stage in (*_FOLLOW_UP_STAGES, *pipeline_v2.STAGES) and coverage.ENABLED and isinstance(data, dict):
             changes = data.get("recent_changes")
             data = _without_settled_fields(
                 company, {k: v for k, v in data.items() if k != "recent_changes"}, stage_fields)
@@ -4381,7 +4433,11 @@ def _apply_fetched(
         )
         # A value the model reported with a source URL is kept on the first
         # answer, labelled model_reported, instead of being asked about again.
-        recovery.accept_model_reported(company, data, stage_fields, grounding_redirects)
+        # Fields the company's own pages state (a skipped re-ask) stay candidates here,
+        # so page recovery accepts them as page_verified rather than on the model's word.
+        on_own_site = set(fetched.get("confirm_on_own_site") or ())
+        recovery.accept_model_reported(
+            company, data, tuple(f for f in stage_fields if f not in on_own_site), grounding_redirects)
         # The same rule one level down: a person grounding did not cover is kept
         # on the model's word when others in the same list were grounded.
         recovery.accept_unsupported_people(company, data, stage_fields, grounding_redirects)
@@ -4475,6 +4531,13 @@ def _keep_first_answer(
         recovery.accept_model_reported(company, original, tuple(open_fields), redirects)
         for field, retried in open_fields.items():
             if retried is None or is_accepted(company.research_outcomes.get(field)):
+                continue
+            if recovery.holding():
+                # Not decided yet: the first answer's value goes to the page check, and the
+                # retry's refused one is stored beside it.
+                held = recovery.registry(company).get(field)
+                if isinstance(held, dict) and isinstance(retried.get("candidate"), dict):
+                    held.setdefault("second_attempts", []).append(retried["candidate"])
                 continue
             # The first answer fared no better: the retry's own answer stays on record.
             company.research_outcomes[field] = retried
@@ -4708,6 +4771,8 @@ def _stage_scope_text(fields: tuple[str, ...]) -> str:
 _site_context: contextvars.ContextVar[str] = contextvars.ContextVar("research_site_context", default="")
 # Whether that read worked: a blocked site changes where the model should look.
 _site_status: contextvars.ContextVar[str] = contextvars.ContextVar("research_site_status", default="")
+# The pages themselves, for deciding whether a reply needs buying again (csg/cost_controls.py).
+_site_pages_read: contextvars.ContextVar[tuple] = contextvars.ContextVar("research_site_pages", default=())
 # Earlier findings a later stage can build its searches on.
 _CARRIED_FACTS = ("trading_name", "parent_company", "founded_year", "founders", "total_funding", "funding_rounds",
                   "valuation", "products")
@@ -4734,10 +4799,10 @@ def _carried_findings(company: Company) -> list[str]:
 def _stage_context(company: Company, stage: str, known: Optional[str] = None) -> str:
     """This stage's search instructions, then what is already known."""
     known = _known_facts_text(company) if known is None else known
-    if not coverage.ENABLED:
-        return known
-    rules = coverage.search_rules(company, stage, site_status=_site_status.get())
-    return "\n".join(part for part in (rules, known) if part)
+    rules = (coverage.search_rules(company, stage, site_status=_site_status.get())
+             if coverage.ENABLED else "")
+    budget = cost_controls.search_budget_rule(stage)
+    return "\n".join(part for part in (rules, budget, known) if part)
 
 
 def _known_facts_text(company: Company) -> str:
@@ -5333,6 +5398,13 @@ async def _read_own_site(company: Company) -> list[Any]:
         if read is None:
             return []
         _site_status.set(str(read.metadata.get("status") or ""))
+        if pipeline_v2.enabled():
+            try:
+                report = await rendered_pages.complete(read)
+            except Exception as exc:  # a browser fault never costs the pages already read
+                print(f"  [WARN] pages of {company.domain} could not be drawn: {type(exc).__name__}: {exc}")
+            else:
+                company.research_outcomes["_site_render"] = report
         site_profile.stash_read(company.domain, read)
         context = site_profile.prompt_context(company, read)
         if context:
@@ -5382,8 +5454,11 @@ async def enrich_company_firmographics(
     _site_context.set("")
     _site_status.set("")
     site_documents: list[Any] = []
-    if SITE_FIRST:
+    if SITE_FIRST or pipeline_v2.enabled():
         site_documents = await _read_own_site(company)
+    _site_pages_read.set(tuple(site_documents))
+    from .. import recovery as _recovery
+    _recovery.hold_model_reported(PAGE_RECOVERY and cost_controls.enabled(cost_controls.PAGE_FIRST))
     # Response-schema gaps are diagnostics of *this* run: a previous run's list
     # must not be inherited (it may predate stage-scoped key accounting).
     company.research_outcomes.pop("_missing_response_fields", None)
@@ -5398,8 +5473,11 @@ async def enrich_company_firmographics(
     failures: dict[str, str] = {}
     first_failure: Optional[str] = None
     name = company.name or company.domain.split(".")[0]
-    order = (*_STAGE_ORDER, *_FOLLOW_UP_STAGES)
+    v2 = pipeline_v2.enabled()
+    order = (*_STAGE_ORDER, *_FOLLOW_UP_STAGES, *(pipeline_v2.STAGES if v2 else ()))
     resumed = {stage for stage in (resume_stages or ()) if stage in order}
+    if v2:
+        resumed = set()   # this path keeps its own record of finished requests
     # Metrics of the attempt being resumed: a reused stage keeps the calls and
     # time it actually spent then, so the record still adds up.
     previous_stage_metrics = {
@@ -5447,12 +5525,15 @@ async def enrich_company_firmographics(
         """Confirm what the last reply found but could not ground, on its own pages."""
         if not PAGE_RECOVERY:
             return
+        from .. import recovery
         try:
             from .. import recovery
             await recovery.recover_candidates(
                 company, run_id=run_id, stage=stage, documents=site_documents)
         except Exception as exc:  # a page that cannot be read never costs the stage
             print(f"  [WARN] page verification for {company.domain} stopped: {type(exc).__name__}: {exc}")
+        finally:
+            recovery.release_model_reported(company)
 
     async def run_stage(stage: str, fields: tuple[str, ...]) -> bool:
         stage_started = _time.monotonic()
@@ -5477,19 +5558,21 @@ async def enrich_company_firmographics(
         stage: str, ask: Callable[[], Awaitable[dict[str, Any]]],
     ) -> dict[str, Any]:
         """Ask, and ask once more when the answer was lost in passing."""
-        result = await ask()
-        for _retry in range(STAGE_RETRIES):
-            if result["reason"] not in _RETRYABLE_STAGE_REASONS:
-                break
-            journal = reply_journal.current()
-            if journal:
-                journal.settle(stage)  # an unusable saved reply must not be read again
-            log_event("research_stage_retry", domain=company.domain, run_id=run_id,
-                      stage=stage, reason=result["reason"])
-            print(f"  [WARN] {stage} research for {company.domain} got {result['reason']}; asking once more")
-            again = await ask()
-            result = {**again, "calls": result["calls"] + again["calls"]}
-        return result
+        with operation():   # re-asks share one request id and count up
+            result = await ask()
+            for _retry in range(STAGE_RETRIES):
+                if result["reason"] not in _RETRYABLE_STAGE_REASONS:
+                    break
+                journal = reply_journal.current()
+                if journal:
+                    journal.settle(stage)  # an unusable saved reply must not be read again
+                log_event("research_stage_retry", domain=company.domain, run_id=run_id,
+                          stage=stage, reason=result["reason"])
+                print(f"  [WARN] {stage} research for {company.domain} got {result['reason']}; asking once more")
+                repeating("stage_retry")
+                again = await ask()
+                result = {**again, "calls": result["calls"] + again["calls"]}
+            return result
 
     async def _await_batch_cancelling_on_failure(tasks: list[asyncio.Task]) -> None:
         """Await a batch of concurrent stage fetches, but stop early once the
@@ -5798,7 +5881,19 @@ async def enrich_company_firmographics(
             }
             stage_metrics.append({**previous, "reason": None, "reused": True})
             stages_run.append(stage)
-    if SAFE_PARALLEL_STAGES and len(pending_stages) > 1:
+    if v2:
+        earlier = company.research_outcomes.get("_v2") or {}
+        for stage in (earlier.get("done") or []) if earlier.get("in_progress") else []:
+            stage_metrics.append({**(previous_stage_metrics.get(stage) or {"stage": stage, "calls": 0}),
+                                  "reason": None, "reused": True})
+            stages_run.append(stage)
+        _recovery.hold_model_reported(True)
+        await pipeline_v2.run(pipeline_v2.Context(
+            company=company, name=name, documents=site_documents, pool=pool, run_id=run_id,
+            timeout_seconds=timeout_seconds, late_grace_seconds=late_grace_seconds,
+            record=_record_stage_result, ask_with_retry=ask_with_retry))
+        pending_stages = []
+    elif SAFE_PARALLEL_STAGES and len(pending_stages) > 1:
         await run_safe_parallel_stages(pending_stages)
     elif PARALLEL_STAGES and len(pending_stages) > 1:
         await run_identity_financials_profile_in_parallel(pending_stages)
@@ -5808,10 +5903,11 @@ async def enrich_company_firmographics(
 
     # Stages fetched together are applied together; confirm their candidates
     # before deciding what is still worth asking.
-    await recover("stages")
-    await reground_ungrounded_stages()
-    gap_calls = 0 if gap_done else RESEARCH_GAP_CALL_BUDGET + RESEARCH_GAP_RECOVERY_CALLS
-    if coverage.ENABLED:
+    if not v2:
+        await recover("stages")
+        await reground_ungrounded_stages()
+    gap_calls = 0 if gap_done or v2 else RESEARCH_GAP_CALL_BUDGET + RESEARCH_GAP_RECOVERY_CALLS
+    if coverage.ENABLED and not v2:
         # Planned follow-ups for what is missing, old or contradictory: one about
         # people, one about the business. Not worth asking when no stage got an
         # answer at all.
@@ -5848,6 +5944,8 @@ async def enrich_company_firmographics(
             break
 
     from .. import recovery
+    recovery.release_model_reported(company)
+    recovery.hold_model_reported(False)
     recovery.release(company)
     try:
         await recovery.confirm_held_people(company, run_id=run_id, documents=site_documents)

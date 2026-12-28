@@ -8,6 +8,7 @@ IMPORTANT:
 * Do NOT re-send the pitch. They already have it in the thread below.
 * Add one new angle, or make one specific, easy ask. Nothing else.
 * Do NOT guilt, chase, or imply they were rude for not answering. No "just bumping this", "circling back", "did you see my last email", or "I'll assume you're not interested".
+* State nothing about their company beyond what is listed under WHAT WE KNOW ABOUT THEM. Earlier messages in this conversation are not a source of facts: do not repeat a claim about their company from them.
 * Do NOT invent facts: no rates, client names, case studies, or claims that are not in the context below.
 * This is follow-up number {{followup_number}} of a maximum of {{max_followups}}. On the final one, close warmly and make it genuinely easy to say no — leave the door open rather than pressing.
 * If earlier follow-ups are shown below, this one MUST take a clearly different angle and use different wording and a different ask. Never repeat, paraphrase, or lightly reword a previous follow-up.

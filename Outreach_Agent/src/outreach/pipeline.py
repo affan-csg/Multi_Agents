@@ -12,7 +12,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
-from . import db, draft_quality, draft_review, recipients
+from . import db, draft_quality, draft_review, recipients, verified
 from .channels import SendError, send as send_via_channel, sender_identity
 from .config import Config
 from .db import SupabaseConn
@@ -71,10 +71,10 @@ def _draft_for_review(conn: SupabaseConn, cfg: Config, item, prospect) -> str:
     report = getattr(draft, "quality", None)
     if report is not None:
         styles = getattr(draft, "styles", None)
-        draft_quality.record(conn, item.item_id, report, source="send_time", repaired=bool(getattr(draft, "repaired", False)),
+        draft_quality.record(conn, item.item_id, report, source="send_time", evidence=verified.EVIDENCE_MARK, repaired=bool(getattr(draft, "repaired", False)),
                              **({"opening_style": styles[0], "cta_style": styles[1]} if styles else {}))
     else:
-        draft_quality.check_and_record(conn, cfg, stored, prospect, draft.subject, draft.body, source="send_time")
+        draft_quality.check_and_record(conn, cfg, stored, prospect, draft.subject, draft.body, source="send_time", evidence=verified.EVIDENCE_MARK)
     _hold_unseen_or_unchecked(conn, item, "this card had no stored email: it was written just now and checked; read it, then "
                                           "approve it again", "no_stored_draft")
     return "no stored email: drafted and checked now, returned to review for a person to read"
@@ -142,6 +142,16 @@ def send_campaign(
             stats.held[item.research_domain] = message
             continue
         subject, body = item.subject, item.body
+
+        # An email written before drafts were limited to verified facts goes back to a person once.
+        if verified.omitted(prospect) and verified.predates_rule(
+                prospect, item.personalized_from, db.events_by_item(conn, [item.item_id]).get(item.item_id, [])):
+            reason = ("this email was written before drafts were limited to verified facts, and some of what Research "
+                      "holds about this company is unverified: check it or redraft it, then approve it again")
+            _hold_unseen_or_unchecked(conn, item, reason, verified.HOLD_CODE)
+            stats.skipped += 1
+            stats.held[item.research_domain] = reason
+            continue
 
         # Never send a text that has no current check: one with no recorded result, or recorded under older rules, is checked
         # now (deterministic, no model). The result is information for the person and does not stop an approved email; if the

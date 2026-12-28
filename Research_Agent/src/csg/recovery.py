@@ -29,6 +29,8 @@ No model call and no paid provider is involved.
 from __future__ import annotations
 
 import asyncio
+import contextvars
+import copy
 import os
 import re
 import time
@@ -231,6 +233,62 @@ def _cited_urls(data: dict[str, Any]) -> set[str]:
     return urls
 
 
+# Page check first (RESEARCH_OPT_PAGE_FIRST): while this holds a list, a value is not taken on
+# the model's word until the cited page and the company's own pages have been read for it.
+_held: "contextvars.ContextVar[Optional[list]]" = contextvars.ContextVar("research_held_words", default=None)
+
+
+def hold_model_reported(on: bool) -> None:
+    """Start (or clear) holding for one company's research."""
+    _held.set([] if on else None)
+
+
+def holding() -> bool:
+    return _held.get() is not None
+
+
+def release_model_reported(company: Any) -> list[str]:
+    """After the page check: what no page confirmed is kept on the model's word, as
+    before. Each answer is judged with the value it gave: only a value a page
+    contradicts stays a candidate, never an earlier answer's different value."""
+    held = _held.get()
+    if not held:
+        return []
+    accepted: list[str] = []
+    token = _held.set(None)
+    try:
+        for data, fields, redirects, given in held:
+            pool = registry(company)
+            restored: dict[str, tuple[Any, Any]] = {}
+            for field, candidate in given.items():
+                if (company.research_outcomes.get(field) or {}).get("status") in (research_fields.ACCEPTED,
+                                                                                  "accepted_and_mapped"):
+                    continue    # a page or an earlier answer already settled it
+                latest = pool.get(field) if isinstance(pool.get(field), dict) else {}
+                check = latest.get("verification")
+                if (isinstance(check, dict) and check.get("result") == cm.CONTRADICTED
+                        and latest.get("value") == candidate.get("value")):
+                    continue
+                pool[field] = copy.deepcopy(candidate)
+                restored[field] = (latest, check)
+            attach(company)
+            accepted += accept_model_reported(company, data, fields, redirects)
+            pool = registry(company)
+            for field, (latest, check) in restored.items():
+                entry = pool.get(field)
+                if not isinstance(entry, dict):
+                    continue
+                if latest.get("value") != entry.get("value") and field not in accepted:
+                    pool[field] = latest        # the newer candidate is the one still open
+                elif isinstance(check, dict) and latest.get("value") == entry.get("value"):
+                    entry["verification"] = check       # already checked: not read again
+            attach(company)
+    finally:
+        _held.reset(token)
+    held.clear()
+    return accepted
+
+
 def accept_model_reported(
     company: Any, data: Optional[dict[str, Any]], fields: Any, redirects: Optional[dict[str, str]] = None,
 ) -> list[str]:
@@ -250,6 +308,11 @@ def accept_model_reported(
     No model call and no page fetch is made.
     """
     if not isinstance(data, dict) or not MODEL_REPORTED_ENABLED:
+        return []
+    if (held := _held.get()) is not None:
+        seen = registry(company)
+        held.append((data, tuple(fields), redirects,
+                     {f: copy.deepcopy(seen[f]) for f in fields if isinstance(seen.get(f), dict)}))
         return []
     pool = registry(company)
     promote = {
@@ -848,6 +911,17 @@ def _confirm(
     return best, miss
 
 
+def _states_all(units: list[Any], hits: list[tuple[Any, str, str, Any]]) -> bool:
+    """Every proposed item, and every part of a structured one, was stated."""
+    if len(hits) < len(units):
+        return False
+    for unit, hit in zip(units, hits):
+        if isinstance(unit, dict) and isinstance(hit[0], dict):
+            if {k for k, v in unit.items() if v} - set(hit[0]):
+                return False
+    return True
+
+
 async def recover_candidates(
     company: Any, *, run_id: Optional[str] = None, stage: str = "", reader: Any = None,
     documents: Any = None, max_pages: int = MAX_PAGES, time_budget: float = TIME_BUDGET_SECONDS,
@@ -912,6 +986,10 @@ async def recover_candidates(
                 cited = [pages[u] for u in dict.fromkeys(
                     [cand.get("source_url")] if cand.get("source_url") else []) if u in pages]
                 hits, miss = _confirm(field, units, [*site, *cited], subject_for, now)
+            # Checking first, a page must state the whole value: upgrading a part would
+            # drop the rest, which the model-reported route would have kept.
+            if hits and holding() and not _states_all(units, hits):
+                hits, miss = [], (cm.NOT_STATED, f"the pages state only part of the value ({len(hits)} of {len(units)})")
             if hits:
                 confirmed[field] = hits
             else:

@@ -654,7 +654,12 @@ def match_website(document: Document, subject: Subject, value: str) -> Verdict:
         shown = document.heading + " " + " ".join(
             str(n.get("name") or "") for n in _structured_nodes(document.structured))
         if subject.named_in(shown):
-            return _confirmed(document.heading or landed, "the site identifies itself as the company")
+            # The acceptance rules require the supporting text to carry the address
+            # itself. It may only when this very page is on the claimed host.
+            passage = document.heading or landed
+            if claimed == landed:
+                passage = f"{passage} -- {value}"
+            return _confirmed(passage, "the site identifies itself as the company")
         return Verdict(INCONCLUSIVE, "the site does not identify itself by the company name")
     if claimed in document.text.lower() and subject.named_in(document.heading):
         return _confirmed(f"{document.heading} -- {claimed}")

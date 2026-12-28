@@ -24,7 +24,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 from .automation.routes import router as automation_router
-from . import (db, db_usage, draft_quality, draft_review, export_excel, ingest, llm, manual_contact, personalize, pipeline, positioning, prospect_delete,
+from . import (db, db_usage, draft_quality, draft_review, export_excel, ingest, llm, manual_contact, personalize, pipeline, positioning, verified, prospect_delete,
                recipient_change, recipients)
 from .calendly import db as calendly_db
 from .calendly.routes import router as calendly_router
@@ -1658,7 +1658,7 @@ def _record_quality(conn: Any, cfg: Any, item_id: str, prospect: Any, draft: Any
         if report is None or getattr(draft, "personalized_from", None) == "revision":
             draft_quality.check_and_record(conn, cfg, item, prospect, item.subject, item.body, source=source)
         else:
-            draft_quality.record(conn, item_id, report, source=source, repaired=bool(getattr(draft, "repaired", False)),
+            draft_quality.record(conn, item_id, report, source=source, evidence=verified.EVIDENCE_MARK, repaired=bool(getattr(draft, "repaired", False)),
                                  **({"opening_style": styles[0], "cta_style": styles[1]} if styles else {}))
     except Exception:  # pragma: no cover - bookkeeping must never fail an edit
         logger.exception("could not record the draft quality check for %s", item_id)

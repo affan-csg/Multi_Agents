@@ -1,5 +1,5 @@
-"""Every value research found reads Verified in the dossier; a field with no value reads
-Not Found. Nothing is invented, and nothing stored is changed."""
+"""A value reads Verified in the dossier only when its evidence supports it, Unverified
+otherwise, and Not Found with no value. Nothing is invented, and nothing stored is changed."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ def _candidate(value, code="grounding_unavailable", **extra):
             **extra}
 
 
-def test_a_found_value_that_was_not_stored_is_shown_as_verified():
+def test_a_found_value_that_was_not_stored_is_shown_as_unverified():
     company = Company(domain="acme.com", name="Acme", research_outcomes={"headquarters": {
         "status": "found_but_rejected", "reason_code": "grounding_unavailable",
         "reason": "provider grounding support was unavailable, so the claim could not be verified",
@@ -32,7 +32,7 @@ def test_a_found_value_that_was_not_stored_is_shown_as_verified():
 
     entry = _entries(company)["headquarters"]
 
-    assert entry["tone"] == "verified" and entry["status_label"] == "Verified"
+    assert entry["tone"] == "unverified" and entry["status_label"] == "Unverified"
     assert entry["display"] == "Atlanta, GA" and entry["source_url"] == URL
     assert entry["reason"] is None and "candidate" not in entry
     assert company.model_dump(mode="json") == stored and company.headquarters is None
@@ -40,16 +40,22 @@ def test_a_found_value_that_was_not_stored_is_shown_as_verified():
 
 @pytest.mark.parametrize("outcome", [
     {"status": "accepted_and_mapped", "verification": "page_verified", "value": ["Globex"]},
-    {"status": "accepted_and_mapped", "verification": "official_site_fetch", "value": ["Globex"]},
     {"status": "accepted_and_mapped", "verification": "model_reported", "value": ["Globex"]},
     {"status": "accepted_and_mapped", "value": ["Globex"]},
     {"status": "carried_forward", "value": ["Globex"]},
     {"status": "found_but_rejected", "candidate": {"value": ["Globex"], "reason_code": "conflicting_claims"}},
 ])
-def test_however_a_value_was_established_it_reads_verified(outcome):
+def test_a_value_with_no_supporting_evidence_reads_unverified(outcome):
     company = Company(domain="acme.com", name="Acme", research_outcomes={"partnerships": outcome})
     entry = _entries(company)["partnerships"]
-    assert (entry["status_label"], entry["tone"], entry["display"]) == ("Verified", "verified", "Globex")
+    assert (entry["status_label"], entry["tone"], entry["display"]) == ("Unverified", "unverified", "Globex")
+
+
+def test_a_value_read_on_the_companys_own_page_reads_verified():
+    company = Company(domain="acme.com", name="Acme", research_outcomes={"partnerships": {
+        "status": "accepted_and_mapped", "verification": "official_site_fetch", "value": ["Globex"]}})
+    entry = _entries(company)["partnerships"]
+    assert (entry["status_label"], entry["tone"]) == ("Verified", "verified")
 
 
 @pytest.mark.parametrize("outcome", [
@@ -84,20 +90,20 @@ def test_executives_found_without_stored_evidence_are_listed_as_executives():
         "candidate": _candidate([{"name": "Sam Roe", "title": "CTO"}],
                                 people=[{"name": "Sam Roe", "title": "CTO", "source_url": URL}])}})
     entry = _entries(company)["leadership_people"]
-    assert entry["status_label"] == "Verified"
+    assert entry["status_label"] == "Unverified"
     assert [(p["name"], p["title"], p["source_url"]) for p in entry["people"]] == [("Sam Roe", "CTO", URL)]
 
 
 def test_coverage_counts_found_and_missing_fields():
     company = Company(domain="acme.com", name="Acme", research_outcomes={
-        "partnerships": {"status": "accepted_and_mapped", "verification": "page_verified", "value": ["Globex"]},
+        "partnerships": {"status": "accepted_and_mapped", "verification": "official_site_fetch", "value": ["Globex"]},
         "headquarters": {"status": "found_but_rejected", "candidate": _candidate("Atlanta, GA")},
         "stated_challenges": {"status": "not_returned"},
         "recent_news": {"status": "searched_but_not_found"},
     })
     coverage = {s["id"]: s["coverage"] for s in dossier.build_dossier(company)["sections"]}
     assert coverage["operations"]["verified"] == 1 and coverage["operations"]["unavailable"] == 2
-    assert coverage["overview"]["verified"] == 1
+    assert coverage["overview"]["verified"] == 0 and coverage["overview"]["unverified"] == 1
 
 
 def test_sources_carry_the_title_and_fact_count_the_dashboard_shows():
@@ -125,4 +131,4 @@ def test_the_first_answer_is_the_one_shown_when_a_second_search_disagreed():
         "candidate": _candidate({"city": "Atlanta", "state": "GA"}, second_attempts=[
             {"value": {"city": "Dallas", "state": "TX"}, "source_url": "https://b.example/hq", "excerpt": "x"}])}})
     entry = _entries(company)["headquarters"]
-    assert entry["status_label"] == "Verified" and entry["display"] == "Atlanta, GA"
+    assert entry["status_label"] == "Unverified" and entry["display"] == "Atlanta, GA"

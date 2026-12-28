@@ -14,6 +14,19 @@ def disable_external_gemini_scheduler(monkeypatch, request):
     monkeypatch.setattr(gemini_queue, "_record", lambda *_args, **_kwargs: {"current_rpm": 0.5})
 
 
+# --- Moved-domain screen -------------------------------------------------------
+# The free pre-research check reads a home page. Offline tests only run it with a fetcher of their own.
+@pytest.fixture(autouse=True)
+def offline_site_screen(monkeypatch):
+    from csg import site_screen
+    real = site_screen.screen
+
+    async def screen(candidates, fetcher=None):
+        return await real(candidates, fetcher) if fetcher is not None else {}
+
+    monkeypatch.setattr(site_screen, "screen", screen)
+
+
 # --- ATS detection retry delay -----------------------------------------------
 # A board check that failed on a throttle or an outage is asked once more after a pause
 # (csg.ats.diagnostics). Tests answer 429/5xx from fakes, so they never wait for it.

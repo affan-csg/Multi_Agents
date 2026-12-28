@@ -175,7 +175,7 @@ The worker requires only the Research Supabase URL/key, `GEMINI_API_KEY`, and `R
 
 The API settings above are request-based CPU, minimum 0 / maximum 5 instances, concurrency 10, and a 300-second timeout. CPU 2 and memory 2Gi are example sizing values and must be adjusted to the verified current service or load test; the production configuration should not be assumed from this example. The worker uses instance-based billing / always-allocated CPU, minimum 1 / maximum 3 instances, and HTTP concurrency 1. The deploy commands configure startup/liveness probes on `GET /healthz` and worker readiness on `GET /readyz`, port 8080. While enabled, `/readyz` reports `ready`; while intentionally disabled, it remains HTTP 200 with `paused` so Cloud Run can route to the idle revision; it returns 503 only if the lifespan is not active or is stopping. `/healthz` includes the enabled flag, worker identity, active job ID, and last scan timestamp. Multiple worker instances are safe because database claims are conditional; a stale recoverable-row scan cannot itself claim work.
 
-Deploy in this order: apply any migration the release adds (the worker needs Research 010-013; current code expects Research 001-019 and Outreach 001-010, 014, 015, 016, 018 — 018 is documentation-only, no DDL to run; see Database setup), deploy the API revision, then deploy the worker from the same immutable image tag. The "Release checklist" below is the full sequence. Verify API `/healthz`, worker `/healthz` and `/readyz`, `worker_started` diagnostic events, and a test job's `worker_id`, `lease_until`, checkpoint rows, and terminal status. An enabled worker without the shared Supabase scheduler configuration remains unready. On SIGTERM the worker stops scanning for additional jobs. A synchronous provider call cannot be safely interrupted; Cloud Run's shutdown grace period is finite, so an active call may be terminated, leaving the job running until its lease expires (10 minutes) and a replacement worker reclaims it. Completed checkpointed work is reused; a provider call interrupted before its result is checkpointed can repeat. Do not delete old `agent_jobs` rows as part of deployment.
+Deploy in this order: apply any migration the release adds (the worker needs Research 010-013; current code expects Research 001-020 and Outreach 001-010 and 014-019 — 018 is documentation-only, no DDL to run; see Database setup), deploy the API revision, then deploy the worker from the same immutable image tag. The "Release checklist" below is the full sequence. Verify API `/healthz`, worker `/healthz` and `/readyz`, `worker_started` diagnostic events, and a test job's `worker_id`, `lease_until`, checkpoint rows, and terminal status. An enabled worker without the shared Supabase scheduler configuration remains unready. On SIGTERM the worker stops scanning for additional jobs. A synchronous provider call cannot be safely interrupted; Cloud Run's shutdown grace period is finite, so an active call may be terminated, leaving the job running until its lease expires (10 minutes) and a replacement worker reclaims it. Completed checkpointed work is reused; a provider call interrupted before its result is checkpointed can repeat. Do not delete old `agent_jobs` rows as part of deployment.
 
 **Independent rollback**: keep migration 010 applied; it is additive and the previous API does not depend on it. Roll the API back without changing the worker using `gcloud run services update-traffic multi-agents --region asia-northeast1 --to-revisions=KNOWN_GOOD_API_REVISION=100`. Roll the worker back independently with `gcloud run services update-traffic multi-agents-research-worker --region asia-northeast1 --to-revisions=KNOWN_GOOD_WORKER_REVISION=100`. If rolling the API back to a revision that executes jobs in-process, first deploy a worker revision with `RESEARCH_WORKER_ENABLED=false`, route 100% worker traffic to that paused revision (`gcloud run services update-traffic multi-agents-research-worker --region asia-northeast1 --to-latest`), and verify the active revision reports `/readyz` `{"status":"paused"}`, `/healthz` reports `worker_enabled:false`, and `worker_disabled` is logged. Confirm prior worker revisions have 0% traffic and inspect active `agent_jobs` leases before shifting API traffic. To resume worker processing, deploy/update with `RESEARCH_WORKER_ENABLED=true` and verify the enabled revision is receiving traffic. If migration rollback is later required, first roll both services to versions that do not call the RPC and verify no checkpoint reads are in flight; only then should a database owner remove the function/table. Do not drop the migration as part of routine application rollback.
 
@@ -253,7 +253,7 @@ cd Dashboard && npm test               # Windows: start from an upper-case drive
 CI's Dashboard typecheck step is `continue-on-error` and CI does not run Vitest, so these two Dashboard commands are the only guard. Tests that need a real Postgres are skipped locally; a change to a database function or trigger needs its migration reviewed by hand (step 3).
 
 ### 3. Database and configuration
-- [ ] **Migrations.** A release that adds one ships a new `migrations/NNN_*.sql` and the same change in `schema.sql`. Deployment never runs migrations: a database owner reviews the SQL and applies it in the Supabase SQL editor **before** the push, unless the release notes say the code works in either order (Research migration 015 does). Research is at 019 (`Research_Agent/docs/advancement/verify_019_readonly.sql` is a read-only check that 019 and its guard are in place); Outreach is at 018 (`014b` only after confirming every past send used the default account). **Outreach 018 (`bounced` stage) is documentation-only — there is no DDL to run**, because `outreach_items.stage` is plain TEXT with no CHECK/ENUM and validity lives in the Python layer (same as 007); the code works against the existing schema with nothing applied.
+- [ ] **Migrations.** A release that adds one ships a new `migrations/NNN_*.sql` and the same change in `schema.sql`. Deployment never runs migrations: a database owner reviews the SQL and applies it in the Supabase SQL editor **before** the push, unless the release notes say the code works in either order (Research migration 015 does). Research is at 020 (`Research_Agent/docs/advancement/verify_019_readonly.sql` is a read-only check that 019 and its guard are in place); Outreach is at 019 (`014b` only after confirming every past send used the default account). **Outreach 018 (`bounced` stage) is documentation-only — there is no DDL to run**, because `outreach_items.stage` is plain TEXT with no CHECK/ENUM and validity lives in the Python layer (same as 007); the code works against the existing schema with nothing applied.
 - [ ] **Variables and secrets.** A new one is created in Secret Manager, granted to the runtime service account (`roles/secretmanager.secretAccessor`) and attached to the service that reads it (the worker never gets Outreach or mail credentials). The orchestrator compares the new revision's service account, port, environment-variable names and command/args with the previous revision, so read `scripts/deployment_orchestrator.py` before relying on a push to introduce a new name. Never put a secret in the repository, the Dashboard bundle or a commit message.
 - [ ] `VITE_API_URL` is baked into the Dashboard at build time; changing it needs a new Dashboard build.
 
@@ -288,7 +288,7 @@ Each agent uses its own Supabase project. For each project:
    - Research Agent: [Research_Agent/schema.sql](Research_Agent/schema.sql)
    - Outreach Agent: [Outreach_Agent/schema.sql](Outreach_Agent/schema.sql)
 3. Copy the project's URL and service-role key (Settings → API) to your `.env`.
-4. Apply every migration newer than the existing project's recorded state. Research currently has migrations `001` through `019` (including both `006` files; `019` makes a run's recorded Top-N selection write-once, and `Research_Agent/docs/advancement/verify_019_readonly.sql` checks it read-only); Outreach has `001` through `010`, `014`, `015`, `016` (durable `agent_jobs`) and `018` (the `bounced` stage — documentation-only, no DDL to run, same as `007`). Apply `014b_backfill_sender_email.sql` only after confirming every past send used the default `OUTREACH_FROM_EMAIL` account. Do not run migrations blindly against production; review them in the Supabase SQL editor first. The complete `schema.sql` files are idempotent and include the current assessment, evidence, durable jobs/checkpoints, Calendly, follow-up, learning, optimization, and automation tables.
+4. Apply every migration newer than the existing project's recorded state. Research currently has migrations `001` through `020` (including both `006` files; `019` makes a run's recorded Top-N selection write-once, and `Research_Agent/docs/advancement/verify_019_readonly.sql` checks it read-only); Outreach has `001` through `010`, `014`, `015`, `016` (durable `agent_jobs`), `017` (learning snapshots), `018` (the `bounced` stage — documentation-only, no DDL to run, same as `007`) and `019` (`api_usage`). Apply `014b_backfill_sender_email.sql` only after confirming every past send used the default `OUTREACH_FROM_EMAIL` account. Do not run migrations blindly against production; review them in the Supabase SQL editor first. The complete `schema.sql` files are idempotent and include the current assessment, evidence, durable jobs/checkpoints, Calendly, follow-up, learning, optimization, and automation tables.
 
 ## Monitoring & logs
 
@@ -323,6 +323,66 @@ A run started while the worker is idle begins up to 30 seconds later than before
 **After a deploy that touches database code**, compare one full day in Supabase's usage charts with the day before. An idle day should stay under about 50 MB of egress and 10,000 requests.
 
 `research_diagnostic_events` holds old `job_status_read` rows written by earlier versions. Nothing writes them any more and nothing reads them; they are kept until a person decides otherwise.
+
+## Gemini cost controls (optional, off by default)
+
+Research worker variables `RESEARCH_OPT_SKIP_REASK`, `_LOW_THINKING`, `_SEARCH_BUDGET`, `_DISCOVERY_ON_DEMAND`, `_OUTPUT_LIMIT`, `_REASK_STAGES` (they aim at Gemini spend) and `_PAGE_FIRST` (stronger evidence, no saving). None is set by a deploy. The one live test of the first five together lost evidence; leave `_LOW_THINKING` off. See `Research_Agent/docs/cost_controls.md` for what each does, its quality risk and the A/B check to run first.
+
+**Verified-facts rule (Outreach).** Research's company record carries `field_support`, and Outreach uses only
+claims flagged there. Deploy Research and Outreach together, then import each active run again
+(`POST /outreach/import`); until then those companies' claims are left out of new wording, and approved unsent
+emails return to review once. See the Outreach README, "Verified facts only".
+
+## Research pipeline V2 (off by default)
+
+`RESEARCH_PIPELINE=v2` replaces the searching stages with one request that reads the company's own pages without search, then searches only for what is still open. Unset, the original pipeline runs. A deploy never sets it, and neither direction needs a migration.
+
+### What the release changes even with V2 off
+
+Turning V2 off does not undo these. The only way back is to roll the revision back.
+
+- **Outreach verified facts.** Drafts, replies and follow-ups use only company claims Research marks as supported (`field_support`). Prospects cached earlier have no marks, so those claims are left out until the run is imported again (`POST /outreach/import`). An approved, unsent, model-written email that may rest on an omitted claim returns to review once.
+- **Outreach role selection and draft checks.** Hybrid titles are judged by the job description. Stored quality results show as stale until refreshed.
+- **Research labels.** A value reads Verified only when its evidence supports it; qualification notes use only such values.
+- **Research eligibility.** A company that research or discovery places outside the run's states is not selected, qualified or handed over. A company's own page that states its headquarters counts as evidence, and renamed companies are recognised.
+
+### Settings
+
+| Variable | Service | Default | Meaning |
+|---|---|---|---|
+| `RESEARCH_PIPELINE` | worker and API | unset | `v2` enables the pipeline |
+| `RESEARCH_MAX_USD_PER_COMPANY` | worker and API | 1.00 | estimated research spend allowed per company |
+| `RESEARCH_RUN_MAX_USD` | worker and API | unset | limit for one run, both pipelines; unset under V2 means companies × the per-company limit + $1 |
+| `RESEARCH_V2_DISCOVERY_QUERIES` | worker and API | 12 | search queries asked of discovery |
+| `OUTREACH_GEMINI_DAILY_MAX_USD` | API | unset | daily limit for drafting and replies; independent of V2 |
+
+The amounts are estimates at list price, not the bill. A reply larger than expected can pass a limit by the difference. Other tuning variables are listed in `Research_Agent/.env.example`.
+
+### Enable for a controlled rollout
+
+Traffic is pinned to named revisions, so a changed variable creates a revision that serves nothing until traffic is moved to it. Note the revision serving now, then, with no research job running:
+
+```bash
+gcloud run services update multi-agents-research-worker --region asia-northeast1 --update-env-vars RESEARCH_PIPELINE=v2,RESEARCH_RUN_MAX_USD=4
+gcloud run services update-traffic multi-agents-research-worker --region asia-northeast1 --to-latest
+```
+
+`--to-latest` leaves the service following new revisions until the next deploy pins it again. Repeat both commands for `multi-agents`. Start with one run of 3 companies (`$4` is that run's default limit) and check, before a larger one: cost on the AI Usage tab, how many companies are Tier A/B, missing fields, job sources, and that every draft states only supported facts. Approve and send nothing as part of the check.
+
+### Disable
+
+Remove the variable; do not only move traffic back, because the next deploy inherits the service's latest variables.
+
+```bash
+gcloud run services update multi-agents-research-worker --region asia-northeast1 --remove-env-vars RESEARCH_PIPELINE
+gcloud run services update-traffic multi-agents-research-worker --region asia-northeast1 --to-latest
+```
+
+Repeat for `multi-agents`. Companies already researched by V2 stay as stored.
+
+### Evidence so far
+
+The last end-to-end test (3 Georgia companies) cost an estimated $2.81, $0.94 per company, above the $0.80 target; discovery was $1.01 of it. One company reached Tier B with a draft and two were Tier D (one behind a 403, one since renamed). The fixes made after that test (discovery query budget, rename detection, role classification, message checks, run limits) are covered by offline tests only. See `Research_Agent/docs/cost_architecture_v2.md`.
 
 ## AI usage monitoring (Gemini tokens & cost)
 

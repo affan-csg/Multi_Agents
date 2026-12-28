@@ -33,7 +33,7 @@ import re
 from dataclasses import dataclass
 from typing import Any, Iterable, Optional
 
-from . import context, draft_quality, llm, personalize, positioning
+from . import context, draft_quality, llm, personalize, positioning, verified
 from .config import Config, asset_path
 from .models import ImportedProspect
 
@@ -250,14 +250,6 @@ def _guard_examples(report: draft_quality.QualityReport, subject: str, body: str
 
 
 
-def _source(prospect: ImportedProspect) -> str:
-    if prospect.pain_summary:
-        return "pain_summary"
-    if prospect.recommended_angle:
-        return "recommended_angle"
-    return "research_data"
-
-
 def _template(prospect: ImportedProspect, signature: str, failure: llm.LlmFailure) -> personalize.DraftedMessage:
     template = personalize._fallback_template(prospect, signature)
     template.failure = failure
@@ -271,6 +263,7 @@ def draft(
 ) -> personalize.DraftedMessage:
     """One draft through the v2 pipeline. Never raises for a provider problem: the static template comes back with
     the reason in ``failure``."""
+    prospect = verified.view(prospect)
     signature = personalize._sender_signature(cfg)
     sibling_list = list(siblings)
     sheet = context.sheet_for(cfg, prospect)
@@ -320,7 +313,7 @@ def draft(
         if retry_report.score < report.score:
             (subject, body, parsed), report, chosen_styles, repaired = retry, retry_report, next_styles, True
     return personalize.DraftedMessage(
-        subject=subject, body=body, personalized_from=_source(prospect), quality=report,
+        subject=subject, body=body, personalized_from="research_data", quality=report,
         styles=chosen_styles, facts_used=parsed.facts_used, repaired=repaired)
 
 
@@ -382,6 +375,7 @@ def revise(
     known issues. Raises ``RuntimeError`` (with the reason) when the model cannot answer, as before. A revision that
     would ADD an unsupported claim is never applied: the result then has ``applied=False``, the text unchanged and a
     ``note`` saying what could not be added."""
+    prospect = verified.view(prospect)
     signature = personalize._sender_signature(cfg)
     sheet = context.sheet_for(cfg, prospect)
     guide = guide if guide is not None else positioning.load_or_empty()

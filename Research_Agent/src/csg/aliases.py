@@ -70,7 +70,7 @@ _TAGS = re.compile(r"(?s)<[^>]+>")
 def _flexible(name: str) -> str:
     """The name as a pattern that tolerates spacing and hyphens."""
     words = re.findall(r"[A-Za-z0-9&]+", name)
-    return r"[\s\-]*".join(re.escape(word) for word in words)
+    return r"[\s\-.]*".join(re.escape(word) for word in words)
 
 
 def _old_names(domain: str, name: Optional[str]) -> list[str]:
@@ -98,6 +98,7 @@ def rename_statement(domain: str, name: Optional[str], new_label: str, body: str
             rf"|(?:is\s+|has\s+been\s+|was\s+)?renamed(?:\s+(?:to|as))?|(?:has\s+)?changed\s+(?:its|our)\s+name\s+to)"
             rf"\s+(?:called\s+|known\s+as\s+)?(?P<new>{new}){end}",
             rf"{start}from\s+{old}\s+to\s+(?P<new>{new}){end}",
+            rf"{start}renamed\s+{old}\s+(?:to|as)\s+(?P<new>{new}){end}",
         )
         for pattern in patterns:
             found = re.search(pattern, text, re.I)
@@ -142,7 +143,38 @@ async def renamed_to(fetcher: Any, domain: str, name: Optional[str], page: Any) 
             said = rename_statement(domain, name, label, read.body)
             if said:
                 return {"domain": target, "new_name": said[0], "statement": said[1], "url": read.url}
+    # An announcement is often a post of its own, on neither the front nor the About page.
+    for url in await _announcements(fetcher, domain, target):
+        try:
+            read = await fetcher.fetch(url)
+        except Exception:
+            continue
+        if getattr(read, "status", None) != 200 or bare_host(read.url) != target:
+            continue
+        said = rename_statement(domain, name, label, read.body)
+        if said:
+            return {"domain": target, "new_name": said[0], "statement": said[1], "url": read.url}
     return None
+
+
+_MAX_ANNOUNCEMENTS = 3
+
+
+async def _announcements(fetcher: Any, domain: str, target: str) -> list[str]:
+    """Pages of the new site's sitemap whose address names both names. Never raises."""
+    old, new = _squash(domain.split(".")[0]), _squash(target.split(".")[0])
+    try:
+        from .discovery import site_profile
+
+        listed = await site_profile._sitemap_urls(fetcher, f"https://{target}", target, {})
+        found = []
+        for url in listed:
+            path = _squash(urlparse(url).path)
+            if old in path and (new in path.replace(old, "", 1) or "rebrand" in path or "rename" in path):
+                found.append(url)
+        return found[:_MAX_ANNOUNCEMENTS]
+    except Exception:
+        return []
 
 
 async def official_aliases(fetcher: Any, domain: str, name: Optional[str]) -> list[str]:

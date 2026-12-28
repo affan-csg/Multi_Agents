@@ -21,16 +21,15 @@ import inspect
 import random
 import sys
 import time
-import uuid
 from typing import Any, Optional, Protocol
 
 from pydantic import BaseModel
 
-from . import db, snapshots, handoff, model_guard
+from . import found_values, db, geo_scope, run_budget, snapshots, handoff, model_guard
 from .config import asset_path
 from .db import SupabaseConn
 from .gemini_queue import GeminiQuotaBlocked, GeminiRetryLater, generate_content
-from .usage_tracker import classify_error, gemini_token_details, track
+from .usage_tracker import operation, repeating, classify_error, gemini_token_details, track
 
 PROMPT_PATH = asset_path("prompts", "qualify.md")
 GEMINI_MODEL = model_guard.GEMINI_MODEL  # central guard; never drifts
@@ -76,14 +75,34 @@ def _build_context(row: dict[str, Any], postings: list[dict[str, Any]],
     }
 
 
-def _research_context(conn: SupabaseConn, domain: str) -> dict[str, Any] | None:
-    """Strongly evidenced research for the prompt. Optional: if it cannot be
-    read, the qualification runs on the scoring data alone."""
+def _research_context(company: Any) -> dict[str, Any] | None:
+    """Strongly evidenced research for the prompt."""
+    return handoff.citable_facts(company)
+
+
+def _read_company(conn: SupabaseConn, domain: str) -> Any:
+    """Optional: if it cannot be read, the qualification runs on the job data alone."""
     try:
-        return handoff.citable_facts(db.get_company(conn, domain))
+        return db.get_company(conn, domain)
     except Exception as exc:
         print(f"[qualify] {domain}: research context unavailable ({classify_error(exc)})")
         return None
+
+
+def _verified_row(row: dict[str, Any], company: Any) -> dict[str, Any]:
+    """The scoring row as the notes may read it: an industry or headcount Research could not verify is left
+    out, along with any score line that repeats it. The score itself is not touched."""
+    support = found_values.support(company) if company is not None else {}
+    out, hidden = dict(row), []
+    for key, field in (("industry", "industry"), ("employee_count", "employee_range")):
+        value = out.get(key)
+        if value and not support.get(field):
+            hidden += [str(value).lower()] + ([f"{value:,}"] if isinstance(value, int) else [])
+            out[key] = None
+    if hidden:
+        out["explanation"] = [line for line in (out.get("explanation") or [])
+                              if not any(h in str(line).lower() for h in hidden)]
+    return out
 
 
 def _load_prompt_template() -> str:
@@ -134,15 +153,11 @@ class _GeminiBackend:
         )
 
         last_exc: Exception | None = None
-        _request_id = uuid.uuid4().hex
-        _attempt_no = 0
         for attempt in self._pool.attempts():
             client = self._make_client(attempt.key)
-            _attempt_no += 1
             try:
                 with track("gemini", "qualify", run_id=run_id, domain=domain,
-                           model=self.model, stage="qualify", prompt=prompt,
-                           request_id=_request_id, attempt_no=_attempt_no) as u:
+                           model=self.model, stage="qualify", prompt=prompt) as u:
                     model_guard.enforce(self.model, where="qualify")
                     response = await asyncio.to_thread(
                         generate_content,
@@ -242,6 +257,13 @@ async def _complete_with_retry(
     occasionally returns 503 under load -- both are expected transient
     conditions, not bugs, and must not be swallowed as silent permanent
     failures."""
+    with operation():   # every retry is another attempt of the same request
+        return await _retrying(backend, prompt, run_id=run_id, domain=domain)
+
+
+async def _retrying(
+    backend: _Backend, prompt: str, *, run_id: str | None, domain: str | None,
+) -> _Qualification:
     last_exc: Optional[Exception] = None
     for attempt in range(MAX_RETRIES):
         try:
@@ -263,6 +285,7 @@ async def _complete_with_retry(
             print(f"[qualify] {type(exc).__name__}, retrying in {delay:.1f}s "
                   f"(attempt {attempt + 1}/{MAX_RETRIES})", file=sys.stderr)
             await asyncio.sleep(delay)
+            repeating("rate_limit_or_server_error")
     assert last_exc is not None
     raise last_exc
 
@@ -381,9 +404,14 @@ async def qualify_run(
                 for p in postings
             ]
             try:
-                research = _research_context(conn, row["domain"])
-                prompt = (_render_prompt(row, postings_ctx, research) if research
-                          else _render_prompt(row, postings_ctx))
+                company = _read_company(conn, row["domain"])
+                if geo_scope.marked_outside(company, run_id):      # outside the run: nothing is bought for it
+                    stats.setdefault("skipped_out_of_region", []).append(row["domain"])
+                    return
+                research = _research_context(company)
+                evidenced = _verified_row(row, company)
+                prompt = (_render_prompt(evidenced, postings_ctx, research) if research
+                          else _render_prompt(evidenced, postings_ctx))
                 qual = await _complete_with_retry(
                     backend, prompt, run_id=run_id, domain=row["domain"],
                 )
@@ -426,7 +454,9 @@ async def qualify_run(
             if on_progress:
                 on_progress(done, len(rows), row["domain"])
 
-    await asyncio.gather(*(worker(r) for r in rows))
+    # A run already under a limit keeps it; a command of its own gets one for these companies.
+    with run_budget.scope(conn, run_id, len(rows), resumes=False):
+        await asyncio.gather(*(worker(r) for r in rows))
     await backend.close()
     return stats
 

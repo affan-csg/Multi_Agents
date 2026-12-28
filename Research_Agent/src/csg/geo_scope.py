@@ -152,6 +152,34 @@ class RunScope:
         return location.kind == "unlocated" and bool(self.key) and location.region == self.key
 
 
+# Where a run records that a company it researched is outside the states it covers,
+# per run id, in the company's research_outcomes. Nothing is written for any other company.
+OUTSIDE_KEY = "_geography"
+
+
+def outside_reason(scope: RunScope, row: dict[str, Any]) -> Optional[str]:
+    """Why research places this company outside the run, or None.
+
+    Only an accepted headquarters says so. A company with no usable state stays
+    eligible (nothing is claimed about where it is), and a run that covers no
+    states excludes nothing."""
+    if not scope.states:
+        return None
+    where = row_location(row, scope.resolve)
+    if where.kind == "elsewhere":
+        return "headquartered outside the United States"
+    if where.kind == "state" and where.state not in scope.states:
+        return f"headquartered in {US_STATES[where.state]}, outside the states this run covers"
+    return None
+
+
+def marked_outside(company: Any, run_id: Optional[str]) -> Optional[str]:
+    """The reason recorded for this company in this run, if any."""
+    outcomes = getattr(company, "research_outcomes", None) or {}
+    marks = outcomes.get(OUTSIDE_KEY)
+    return marks.get(run_id) if run_id and isinstance(marks, dict) else None
+
+
 def run_scope(cfg: Any, region: Optional[str]) -> RunScope:
     """The scope of a run in `region`, read from the live config.
 

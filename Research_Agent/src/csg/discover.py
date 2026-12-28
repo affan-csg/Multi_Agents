@@ -31,10 +31,11 @@ import os
 import uuid
 from types import SimpleNamespace
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Optional
 
-from . import contacts as contacts_mod, db, export, geo_scope, job_search, pipeline, qualify as qualify_mod, snapshots, handoff
+from . import contacts as contacts_mod, db, export, geo_scope, job_search, pipeline, qualify as qualify_mod, snapshots, handoff, run_budget, site_screen
+from .discovery import pipeline_v2
 from .dedupe import Match, normalize_domain
 from .config import Config
 from .db import SupabaseConn
@@ -433,6 +434,11 @@ class DiscoveryStats:
     found nothing new), round_limit, provider_error, no_results or single_pass."""
     discovery_exhausted: bool = False
     discovery_error: Optional[str] = None
+    moved_domains: list[dict[str, str]] = field(default_factory=list)
+    """Companies left out before research because their domain now leads to another
+    organisation and nothing states a change of name (site_screen)."""
+    discovery_surplus: list[dict[str, Any]] = field(default_factory=list)
+    """Eligible companies a search returned beyond the request (V2), reused by a later run."""
     excluded_before_discovery: dict[str, int] = field(default_factory=dict)
     """Candidates left out before research, by reason: researched_in_state,
     same_search_unlocated (an unlocated company this region's search already
@@ -1002,6 +1008,7 @@ def _discovery_stats_snapshot(stats: DiscoveryStats) -> dict[str, Any]:
         "discovery_error": stats.discovery_error,
         "excluded_before_discovery": stats.excluded_before_discovery,
         "unlocated_matches": stats.unlocated_matches,
+        "moved_domains": stats.moved_domains,
     }
 
 
@@ -1070,6 +1077,29 @@ def _same_company_in_pairs(
     return kept, outcomes
 
 
+_SURPLUS_KEPT = 30
+_SURPLUS_DAYS = 45
+
+
+def _saved_surplus(conn: Any, region: str) -> list[CompanyCandidate]:
+    """What the newest discovery of this region left over. Nothing when it cannot be read."""
+    since = (datetime.now(timezone.utc) - timedelta(days=_SURPLUS_DAYS)).isoformat()
+    try:
+        rows = conn.select("agent_job_checkpoints", checkpoint_key="eq.discovery", status="eq.done",
+                           updated_at=f"gte.{since}", select="payload", order="updated_at.desc", limit=10)
+    except Exception:
+        return []
+    for row in rows:
+        payload = row.get("payload") or {}
+        if payload.get("region") != region:
+            continue
+        try:
+            return [CompanyCandidate.model_validate(c) for c in payload.get("surplus") or []]
+        except Exception:
+            return []
+    return []
+
+
 async def _discover_candidates(
     provider: Any, conn: SupabaseConn, cfg: Config, region: str, limit: int, run_id: str,
     stats: DiscoveryStats, on_progress: Optional[ProgressFn],
@@ -1092,7 +1122,7 @@ async def _discover_candidates(
     stats.discovery_target = limit
     if not exclusion.enabled():
         stats.discovery_rounds, stats.discovery_stop_reason = 1, "single_pass"
-        return deduplicate_and_resolve(await provider.discover(region=region, limit=limit))
+        return deduplicate_and_resolve(await provider.discover(region=region, limit=limit))[:limit]
 
     scope = geo_scope.run_scope(cfg, region)
     # What this run already saved is its own, scored or not: a rerun that searches again (no
@@ -1124,6 +1154,20 @@ async def _discover_candidates(
     cap = exclusion.prompt_exclude_max()
     last_returned = last_added = 0
     stop: Optional[str] = None
+
+    # Companies an earlier search of this region returned and did not need: judged like
+    # any other candidate, so anything researched since is left out, and free.
+    reused = _saved_surplus(conn, region) if pipeline_v2.enabled() and not partial else []
+    for candidate, decision in zip(reused, index.classify(conn, reused)):
+        state = geo_scope.normalize_state(candidate.location)
+        if state and scope.states and state not in scope.states:
+            continue
+        if len(eligible) >= limit:
+            stats.discovery_surplus.append(candidate.model_dump(mode="json"))
+        elif decision.eligible and same_batch.claim(candidate.domain, candidate.name) is None:
+            eligible.append(candidate)
+            eligible_keys.add(normalize_domain(decision.domain))
+            seen.add(candidate.domain)
 
     def _report() -> None:
         stats.discovery_rounds = rounds
@@ -1170,19 +1214,46 @@ async def _discover_candidates(
         batch = [c for c in returned if c.domain not in seen]
         seen.update(c.domain for c in batch)
         added = 0
+        moved = await site_screen.screen(batch) if pipeline_v2.enabled() else {}
         for candidate, decision in zip(batch, index.classify(conn, batch)):
+            move = moved.get(candidate.domain)
+            if move and decision.eligible:
+                # A company that moved may already be stored, or held, under its new domain.
+                known = index.match(move.target)
+                if ((known and known.stored.domain != decision.domain)
+                        or same_batch.check(move.target) is not None):
+                    counts.same_company_in_batch += 1
+                    rejected.append((candidate.name or candidate.domain, candidate.domain))
+                    continue
+                if not move.renamed:
+                    stats.moved_domains.append({"domain": candidate.domain, "moved_to": move.target})
+                    rejected.append((candidate.name or candidate.domain, candidate.domain))
+                    continue
             counts.add(decision)
             if not decision.eligible:
                 rejected.append((candidate.name or candidate.domain, candidate.domain))
                 continue
             key = normalize_domain(decision.domain)
-            if key in eligible_keys or len(eligible) >= limit:
+            if key in eligible_keys:
+                continue
+            if len(eligible) >= limit:
+                if pipeline_v2.enabled() and len(stats.discovery_surplus) < _SURPLUS_KEPT:
+                    stats.discovery_surplus.append(candidate.model_dump(mode="json"))
+                continue
+            # A state outside the run, named by discovery itself, is not worth researching.
+            # A city alone or no location says nothing, and research decides later.
+            state = geo_scope.normalize_state(candidate.location)
+            if scope.states and state and state not in scope.states:
+                counts.out_of_region += 1
+                rejected.append((candidate.name or candidate.domain, candidate.domain))
                 continue
             # One company is researched once per batch, whichever of its domains or names came back.
             if same_batch.claim(candidate.domain, candidate.name) is not None:
                 counts.same_company_in_batch += 1
                 rejected.append((candidate.name or candidate.domain, candidate.domain))
                 continue
+            if move:
+                same_batch.hold(candidate.domain, aliases=[move.target])
             eligible_keys.add(key)
             eligible.append(candidate)
             added += 1
@@ -1261,6 +1332,9 @@ async def run_discovery(
 
     owns_conn = conn is None
     conn = conn or db.connect()
+    # One spending limit for every Gemini request this run makes (run_budget).
+    budget = run_budget.scope(conn, rid, limit)
+    budget.__enter__()
     try:
         if ensure_owned:
             ensure_owned()
@@ -1295,6 +1369,7 @@ async def run_discovery(
                 "provider_name": provider_name,
                 "candidates": [candidate.model_dump(mode="json") for candidate in candidates],
                 "discovery_stats": _discovery_stats_snapshot(stats),
+                "region": region, "surplus": stats.discovery_surplus,
             }):
                 raise asyncio.CancelledError()
         stats.discovered = len(candidates)
@@ -1418,9 +1493,17 @@ async def run_discovery(
         # and treat it as an existing match instead of overwriting it.
         rows = []
         claimed_pairs = []
+        run_states = geo_scope.run_scope(cfg, region)
         for candidate, company in pairs:
             if ensure_owned:
                 ensure_owned()
+            # Research may place a company outside the run. It is stored and scored as ever;
+            # the mark keeps it out of this run's selection, qualification and contact search.
+            outside = geo_scope.outside_reason(run_states, company.model_dump(mode="json"))
+            if outside:
+                marks = company.research_outcomes.get(geo_scope.OUTSIDE_KEY)
+                company.research_outcomes[geo_scope.OUTSIDE_KEY] = {
+                    **(marks if isinstance(marks, dict) else {}), rid: outside}
             # The run's name goes on the company as it is saved, in the same write, so a stop
             # after this point still leaves a record of whose company it is (see db.RUN_CLAIMS_KEY).
             company.research_outcomes = db.with_run_claim(company.research_outcomes, rid)
@@ -1544,6 +1627,7 @@ async def run_discovery(
 
         return stats
     finally:
+        budget.__exit__(None, None, None)
         if owns_conn:
             conn.close()
 

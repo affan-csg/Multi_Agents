@@ -6003,6 +6003,7 @@ button.ghost:hover:not(:disabled) {
 }
 .dossier-tone-verified { border-left-color: var(--mint-deep); }
 .dossier-tone-page-verified { border-left-color: var(--accent); }
+.dossier-tone-unverified { border-left-style: dashed; }
 .dossier-tone-page-verified .dossier-status-chip { background: var(--accent-soft); color: var(--accent); }
 .dossier-tone-candidate { border-left-color: var(--amber); background: var(--amber-soft); }
 .dossier-tone-candidate .dossier-status-chip { background: var(--amber-border); color: var(--text); }

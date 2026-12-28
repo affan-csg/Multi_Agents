@@ -296,6 +296,19 @@ mailboxes) is exempt. The rate limit, the draft that is sent and auto-send are u
    [005_learning_agent.sql](migrations/005_learning_agent.sql) for the new
    Learning Agent tables).
 
+## Verified facts only
+
+Every draft, revision, quality check, reply and follow-up reads the company through `outreach/verified.py`.
+
+- A company claim (description, industry, business category, headquarters, headcount, region) is used only
+  when Research marked its field supported (`field_support` in the company record). No flag means not used.
+- `pain_summary`, `recommended_angle` and score explanations are never put in a prompt. Open roles are.
+- A company imported before Research sent the flag has no usable claims until it is **imported again**.
+- A stored model-written email from before this rule returns to review once, at send time, when its company
+  holds an unverified claim. A later approval stands.
+- An automatic reply or follow-up that states an unverified value word for word is kept as a draft.
+  A paraphrase is not detected.
+
 ## Draft quality, research context and CSG positioning
 
 Drafting runs through **pipeline v2** (`personalization.pipeline: v2`, the default; `v1` restores the earlier prompts
@@ -1432,3 +1445,23 @@ stays in Bookings.
   association only — other differences between campaigns (timing, ICP mix,
   sender, follow-up cadence) are not accounted for. Every such response
   includes an explicit `causality_note` saying so.
+
+## Which openings a draft may be about
+
+Only technology openings are offered to a draft, the fallback template or a reply (`context.is_relevant`):
+
+* a clear technical title (following the technical practice areas in Research's `icp.yaml`) counts, unless its job
+  description asks for selling and no technical work;
+* a mixed or unclear title (Revenue Systems Manager, GTM Engineer, Salesforce Administrator, Solutions Consultant)
+  counts only when the description asks for at least three kinds of technical work, more than it asks for selling.
+  Without a description it does not count;
+* sales, recruiting, marketing, legal, finance and non-software engineering titles never count.
+
+The opening named in Research's qualification leads the list. A draft about hiring outside technology fails the
+quality check (`irrelevant_role`), and one that claims hiring is hard or slow fails `generic_speculation`; both are
+held in Manual Review.
+
+## Spending limit
+
+`OUTREACH_GEMINI_DAILY_MAX_USD` (unset: none) stops drafting, repair and reply requests for the rest of the UTC day
+once the estimated spend reaches it. The draft falls back to the template with the reason `budget_exhausted`.

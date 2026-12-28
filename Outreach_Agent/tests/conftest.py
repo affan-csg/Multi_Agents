@@ -284,3 +284,23 @@ def _hermetic_llm(monkeypatch):
         monkeypatch.setattr(genai, "Client", _live_gemini_blocked)
     except ImportError:  # pragma: no cover
         pass
+
+
+@pytest.fixture(autouse=True)
+def _fixtures_are_verified(request, monkeypatch):
+    """Most tests are about drafting, review and sending, not about evidence: a fixture that says
+    nothing about ``field_support`` is taken as verified. A fixture that sets it, and every test
+    marked ``strict_evidence`` (tests/test_verified_facts.py), gets the production rule: no flag,
+    nothing verified."""
+    if request.node.get_closest_marker("strict_evidence"):
+        return
+    from outreach import verified
+
+    real = verified.supported
+
+    def supported(prospect):
+        if "field_support" in (prospect.raw_prospect or {}):
+            return real(prospect)
+        return frozenset(verified._PROFILE.values())
+
+    monkeypatch.setattr(verified, "supported", supported)

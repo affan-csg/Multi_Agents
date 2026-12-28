@@ -109,9 +109,9 @@ def test_pdf_contains_company_overview(stub):
     assert "greenhouse" in text
 
 
-def test_pdf_marks_found_facts_verified(stub):
+def test_pdf_never_calls_an_unsupported_fact_verified(stub):
     text = " ".join(_extract_text(export_pdf.render_company_pdf(stub, "t1", "acme.com")).split())
-    assert "(Verified" in text
+    assert "(Unverified" in text and "(Verified" not in text
     assert "confidence," not in text and "estimated" not in text
 
 
@@ -120,7 +120,7 @@ def test_pdf_shows_a_found_value_that_was_not_stored(stub, monkeypatch):
         "revenue": {"status": "found_but_rejected", "candidate": {"value": "$30M"}}})
     monkeypatch.setattr(db, "get_company", lambda c, d: company)
     text = " ".join(_extract_text(export_pdf.render_company_pdf(stub, "t1", "bare.com")).split())
-    assert "$30M (Verified)" in text
+    assert "$30M (Unverified)" in text
     assert "Not Found" in text          # the fields with no value at all
 
 

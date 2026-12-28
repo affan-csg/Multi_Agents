@@ -263,7 +263,7 @@ def draft_reply(item_id: str) -> dict[str, Any]:
         outcome = responder.store_and_maybe_send(
             conn, cfg, item, settings,
             subject=subject, body=body, to_email=to_email,
-            in_reply_to=latest.provider_message_id,
+            in_reply_to=latest.provider_message_id, prospect=prospect,
         )
         if outcome.error:
             raise HTTPException(502, outcome.error)

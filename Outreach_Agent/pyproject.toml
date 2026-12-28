@@ -34,3 +34,4 @@ packages = ["src/outreach"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]
+markers = ["strict_evidence: no field_support means nothing is verified (the production rule)"]

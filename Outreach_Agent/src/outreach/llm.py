@@ -58,7 +58,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Iterator, Optional
 
-from . import model_guard
+from . import model_guard, spend_limit
 
 log = logging.getLogger("outreach.llm")
 
@@ -96,6 +96,7 @@ _DESCRIPTIONS = {
     "error": "Gemini call failed with an unexpected error",
     "unparseable": "the model answered, but not in the expected SUBJECT/BODY format",
     "no_research_data": "no research data on file to personalize from, so no model call was made",
+    "budget_exhausted": "today's Gemini spending limit is reached, so no model call was made",
 }
 
 
@@ -400,6 +401,12 @@ def generate(
     import uuid as _uuid
     from . import usage_tracker
 
+    if not spend_limit.allows_request():
+        failure = LlmFailure(code="budget_exhausted", purpose=label)
+        _last_failure.set(failure)
+        _log_failure(failure)
+        return LlmResult(failure=failure)
+
     stage = stage or label
     # Fall back to the ambient usage context (set via `context()`) for attribution
     # the caller did not pass explicitly. Label only -- never affects the call.
@@ -426,6 +433,7 @@ def generate(
                 resp = client.models.generate_content(
                     model=GEMINI_MODEL, contents=prompt, config=_request_config())
                 _u.record_response_meta(resp)
+                spend_limit.add(resp, GEMINI_MODEL)
                 text = getattr(resp, "text", None)
                 if isinstance(text, str) and text.strip():
                     log.debug("llm_ok purpose=%s attempts=%s model=%s", label or "-", attempts, GEMINI_MODEL)

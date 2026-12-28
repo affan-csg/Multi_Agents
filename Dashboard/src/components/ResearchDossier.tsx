@@ -4,6 +4,7 @@ import { EmptyState, Icon } from "./ui";
 
 function statusTone(entry: ResearchDossierEntry): string {
   if (entry.tone === "verified") return "dossier-tone-verified";
+  if (entry.tone === "unverified") return "dossier-tone-unverified";
   if (entry.tone === "not_applicable") return "dossier-tone-na";
   if (entry.tone === "unavailable") return "dossier-tone-unavailable";
   return "dossier-tone-neutral";
@@ -147,6 +148,7 @@ function Entry({ entry }: { entry: ResearchDossierEntry }) {
 export function coverageSummary(coverage: NonNullable<ResearchDossierSection["coverage"]>): string {
   return [
     `${coverage.verified} verified`,
+    coverage.unverified ? `${coverage.unverified} unverified` : "",
     `${coverage.unavailable} not found`,
     coverage.conflicting ? `${coverage.conflicting} conflicting` : "",
   ].filter(Boolean).join(" · ");

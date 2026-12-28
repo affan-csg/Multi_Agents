@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Optional
 
-from .. import db, llm, personalize
+from .. import context, db, llm, personalize, verified
 from ..channels import SendError, send as send_via_channel, sender_identity
 from ..config import Config, asset_path
 from ..db import SupabaseConn, utcnow
@@ -76,6 +76,7 @@ def _research_context(prospect: Optional[ImportedProspect]) -> str:
     than hedged."""
     if prospect is None:
         return "not available"
+    prospect = verified.view(prospect)
 
     lines: list[str] = []
     if prospect.name:
@@ -86,12 +87,9 @@ def _research_context(prospect: Optional[ImportedProspect]) -> str:
         lines.append(f"Region: {prospect.region}")
     if prospect.description:
         lines.append(f"About: {prospect.description}")
-    if prospect.pain_summary:
-        lines.append(f"Likely pain: {prospect.pain_summary}")
-    if prospect.recommended_angle:
-        lines.append(f"Recommended angle: {prospect.recommended_angle}")
 
-    titles = [r.get("title") for r in (prospect.open_reqs or []) if r.get("title")][:3]
+    titles = [r.get("title") for r in (prospect.open_reqs or [])
+              if r.get("title") and context.is_relevant(r)][:3]
     if titles:
         lines.append(f"Open roles: {', '.join(titles)}")
 
@@ -330,6 +328,7 @@ def store_and_maybe_send(
     in_reply_to: Optional[str] = None,
     now: Optional[datetime] = None,
     keep_draft_on_error: bool = True,
+    prospect: Optional[ImportedProspect] = None,
 ) -> ComposedReply:
     """Record an outbound message, then send it only if auto_reply is on.
 
@@ -357,7 +356,8 @@ def store_and_maybe_send(
     # address stored on the message and used to send it.
     sender = sender_identity(cfg, item.sender_email)
 
-    if not settings.auto_reply:
+    # A message that states something Research could not verify is never sent on its own.
+    if not settings.auto_reply or verified.mentions(prospect, body):
         # Composed, stored, and deliberately not sent. A person approves it.
         db.add_conversation_message(conn, ConversationMessage(
             message_id=message_id,

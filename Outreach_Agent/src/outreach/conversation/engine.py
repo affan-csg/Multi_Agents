@@ -290,8 +290,9 @@ def _process_inbound(
         result.errors[item.research_domain] = "no recipient address to reply to"
         return
 
+    prospect = recipients.for_item(db.get_prospect(conn, item.research_domain), item)
     composed = responder.compose_reply(
-        cfg, item, recipients.for_item(db.get_prospect(conn, item.research_domain), item),
+        cfg, item, prospect,
         thread + [message], message, intent,
     )
     if composed is None:
@@ -309,7 +310,7 @@ def _process_inbound(
     outcome = responder.store_and_maybe_send(
         conn, cfg, item, settings,
         subject=subject, body=body, to_email=to_email,
-        in_reply_to=email_in.message_id, now=now,
+        in_reply_to=email_in.message_id, now=now, prospect=prospect,
     )
     if outcome.error:
         result.errors[item.research_domain] = outcome.error
@@ -586,8 +587,9 @@ def _run_followup(
             if m and m.body:
                 previous.append(m.body)
 
+    prospect = recipients.for_item(db.get_prospect(conn, fresh.research_domain), fresh)
     composed = responder.compose_followup(
-        cfg, fresh, recipients.for_item(db.get_prospect(conn, fresh.research_domain), fresh),
+        cfg, fresh, prospect,
         followup_number=number, max_followups=followup.total_followups(fresh_settings),
         previous_followups=previous, conversation_history=_history_text(thread),
     )
@@ -627,8 +629,14 @@ def _run_followup(
         # Threads against the ORIGINAL outreach send so it lands in the same
         # conversation instead of starting a new one.
         in_reply_to=fresh.provider_message_id,
-        keep_draft_on_error=False,
+        keep_draft_on_error=False, prospect=prospect,
     )
+    if outcome.draft_pending and not outcome.error:     # held: it states something unverified
+        db.update_followup_attempt(
+            conn, fresh.item_id, number, status="drafted", message_id=outcome.message_id,
+        )
+        result.followups_drafted += 1
+        return
     if outcome.error:
         db.update_followup_attempt(
             conn, fresh.item_id, number, status="failed",

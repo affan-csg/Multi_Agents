@@ -37,6 +37,7 @@ from .config import load_config, update_icp_basics
 from .discovery import DiscoveryError
 from .discovery.research import present_discover_result, present_stored_enrichment_summary
 from .dossier import build_dossier, dossier_summary
+from . import found_values
 from . import jobs
 from .diagnostics import log_event, log_only
 from .gemini_queue import GeminiQuotaBlocked, GeminiRetryLater, resume_global_quota, scheduler_status
@@ -1423,6 +1424,8 @@ def company_detail(run_id: str, domain: str) -> dict[str, Any]:
             "company": company_payload,
             "job_source_status": source_state,
             "research_dossier": dossier_summary(dossier),
+            # Which accepted fields their stored evidence supports; only those are labelled Verified.
+            "field_support": found_values.support(company),
             "score": scores[0] if scores else None,
             "postings": [{**p.model_dump(mode="json"), **job_display.describe_posting(p)} for p in postings],
             "qualification": qual,

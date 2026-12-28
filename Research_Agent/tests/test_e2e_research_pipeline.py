@@ -169,9 +169,9 @@ def _full_values(domain: str, name: str) -> tuple[dict, str]:
         "official_website": f"https://{domain}",
         "official_website_source_url": url,
         "official_website_excerpt": f"{name} official website is https://{domain}",
-        "headquarters": {"city": "Austin", "state": "TX", "country": "United States"},
+        "headquarters": {"city": "Atlanta", "state": "GA", "country": "United States"},
         "headquarters_source_url": url,
-        "headquarters_excerpt": f"{name} is headquartered in Austin, TX, United States",
+        "headquarters_excerpt": f"{name} is headquartered in Atlanta, GA, United States",
         "company_type": "small business", "company_type_source_url": url,
         "company_type_excerpt": f"{name} is a small business",
         "business_category": "SaaS", "business_category_source_url": url,
@@ -250,7 +250,7 @@ async def _fake_profile(company: Company):
         }
     if not company.headquarters:
         company.headquarters = ProvenanceValue(
-            value={"city": "Austin", "state": "TX", "country": "United States"},
+            value={"city": "Atlanta", "state": "GA", "country": "United States"},
             source="official_site", url=f"https://{company.domain}/about",
             method="reported", confidence="high",
         )

@@ -65,19 +65,21 @@ def _esc(v: Any) -> str:
     return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
-def _fmt_provenance(pv: Optional[dict[str, Any]] | ProvenanceValue, found: str = "") -> str:
-    """A researched fact: the value marked Verified, with where and when it was
-    found. ``found`` is a value research returned that is not stored on the
-    company (``found_values``). No value at all reads Not Found."""
+def _fmt_provenance(pv: Optional[dict[str, Any]] | ProvenanceValue, found: str = "",
+                    supported: bool = False) -> str:
+    """A researched fact: the value, whether its evidence supports it, and where
+    and when it was found. ``found`` is a value research returned that is not
+    stored on the company (``found_values``), so it is never Verified. No value
+    at all reads Not Found."""
     if isinstance(pv, ProvenanceValue):
         pv = pv.model_dump(mode="json")
     if pv is not None and not isinstance(pv, dict):
-        return f"{_esc(pv)} ({found_values.VERIFIED})"
+        return f"{_esc(pv)} ({found_values.label(supported)})"
     value = (pv or {}).get("value")
     if value is None:
-        return f"{_esc(found)} ({found_values.VERIFIED})" if found else found_values.NOT_FOUND
+        return f"{_esc(found)} ({found_values.UNVERIFIED})" if found else found_values.NOT_FOUND
     shown = size_text(pv) if pv.get("range") else value
-    bits = [found_values.VERIFIED]
+    bits = [found_values.label(supported)]
     if pv.get("range"):
         bits.append("stated band, not a counted headcount")
     if pv.get("url"):
@@ -156,6 +158,7 @@ def _build_story(detail: dict[str, Any], run_id: str) -> list:
 
     # --- Company overview / firmographics -----------------------------
     story.append(Paragraph("Company Overview", _H2))
+    support = found_values.support(company)
     description = company.description or found_values.text(company, "description")
     if description:
         story.append(Paragraph(_esc(description), _BODY))
@@ -165,9 +168,12 @@ def _build_story(detail: dict[str, Any], run_id: str) -> list:
         ("Industry", _esc(company.industry or found_values.text(company, "industry")) or found_values.NOT_FOUND),
         ("Region", _esc(company.region) or found_values.NOT_FOUND),
         ("HQ State", _esc(company.hq_state or found_values.hq_state(company)) or found_values.NOT_FOUND),
-        ("Employee Count", _fmt_provenance(company.employee_count, found_values.text(company, "employee_range"))),
-        ("Revenue", _fmt_provenance(company.revenue, found_values.text(company, "revenue"))),
-        ("Funding", _fmt_provenance(company.funding, found_values.text(company, "funding"))),
+        ("Employee Count", _fmt_provenance(company.employee_count, found_values.text(company, "employee_range"),
+                                           support.get("employee_range", False))),
+        ("Revenue", _fmt_provenance(company.revenue, found_values.text(company, "revenue"),
+                                           support.get("revenue", False))),
+        ("Funding", _fmt_provenance(company.funding, found_values.text(company, "funding"),
+                                           support.get("funding", False))),
         ("ATS Provider", _esc(company.ats_provider) or "Not detected"),
         ("ATS Detected By", _esc(company.ats_detected_by) or "—"),
         ("Careers Page", _esc(company.careers_url) or "—"),

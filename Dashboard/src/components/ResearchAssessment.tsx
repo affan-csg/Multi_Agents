@@ -115,11 +115,12 @@ const STAGE_LABEL: Record<string, string> = {
   gap_fill: "Gap fill",
 };
 
-function fieldCounts(outcomes: ResearchOutcomes): string {
+function fieldCounts(outcomes: ResearchOutcomes, support: Record<string, boolean>): string {
   const fields = Object.entries(outcomes).filter(([field]) => !field.startsWith("_"));
-  const count = (label: string) => fields.filter(([, outcome]) => describeField(outcome).label === label).length;
+  const count = (label: string) =>
+    fields.filter(([field, outcome]) => describeField(outcome, support[field]).label === label).length;
   const failures = fields.filter(([, outcome]) => outcome?.status === "not_returned").length;
-  return `Verified: ${count("Verified")} · Not Found: ${count("Not Found")}`
+  return `Verified: ${count("Verified")} · Unverified: ${count("Unverified")} · Not Found: ${count("Not Found")}`
     + (failures ? ` · Provider failures: ${failures}` : "");
 }
 
@@ -212,9 +213,11 @@ export function OfficialSiteProfile({
 export function FieldResearchOutcomes({
   outcomes,
   researchEvidence,
+  support = {},
 }: {
   outcomes?: ResearchOutcomes;
   researchEvidence?: CompanyResearchEvidence[];
+  support?: Record<string, boolean>;
 }) {
   if ((!outcomes || Object.keys(outcomes).length === 0) && !researchEvidence?.length) return null;
   const detail = [
@@ -236,7 +239,7 @@ export function FieldResearchOutcomes({
         Firmographic research: {ENRICHMENT_STATUS_LABEL[overallStatus] || formatAssessmentValue(overallStatus)}
         {overallReason ? ` (${OPERATIONAL_REASON_LABEL[overallReason] || "enrichment did not finish"})` : ""}
       </p>}
-      {outcomes && <p className="assessment-muted">{fieldCounts(outcomes)}</p>}
+      {outcomes && <p className="assessment-muted">{fieldCounts(outcomes, support)}</p>}
       {stageRows.length > 0 && (
         <div className="assessment-block">
           <h4>Research progress</h4>
@@ -259,10 +262,11 @@ export function FieldResearchOutcomes({
           const outcome = outcomes?.[field];
           const evidence = researchEvidence?.filter((item) => item.field === field) || [];
           if (!outcome && evidence.length === 0) return null;
-          const shown = describeField(outcome);
+          const shown = describeField(outcome, support[field]);
           return <li key={field}>
             <span>{label}</span>
-            <strong>{evidence.length > 0 ? "Verified" : shown.label}</strong>
+            {/* Evidence with no usable outcome is not by itself support. */}
+            <strong>{!outcome && evidence.length > 0 ? "Unverified" : shown.label}</strong>
             {shown.text && (
               <small>
                 {shown.text}
@@ -296,8 +300,10 @@ export function ResearchAssessmentPanel({
   assessment,
   outcomes,
   researchEvidence,
+  support,
 }: {
   assessment: CompanyResearchAssessment | null | undefined;
+  support?: Record<string, boolean>;
   outcomes?: ResearchOutcomes;
   researchEvidence?: CompanyResearchEvidence[];
 }) {
@@ -306,7 +312,7 @@ export function ResearchAssessmentPanel({
       <section className="card research-assessment" aria-label="Company research assessment">
         <h3 className="card-title">Company targeting & research assessment</h3>
         <p className="assessment-muted">No research assessment is available. This may be a legacy company record or an assessment has not been recorded.</p>
-        <FieldResearchOutcomes outcomes={outcomes} researchEvidence={researchEvidence} />
+        <FieldResearchOutcomes outcomes={outcomes} researchEvidence={researchEvidence} support={support} />
       </section>
     );
   }
@@ -388,7 +394,7 @@ export function ResearchAssessmentPanel({
         </ul>
       </div>
 
-      <FieldResearchOutcomes outcomes={outcomes} researchEvidence={researchEvidence} />
+      <FieldResearchOutcomes outcomes={outcomes} researchEvidence={researchEvidence} support={support} />
 
       <div className="assessment-block">
         <h4>Evidence records</h4>

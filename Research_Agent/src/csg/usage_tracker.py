@@ -16,15 +16,18 @@ are exactly what they were before instrumentation.
 from __future__ import annotations
 
 import asyncio
+import copy
 import threading
 import time
 import uuid
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Iterator, Optional
 
 from . import cost as _cost
+from . import run_budget
 from .diagnostics import log_event, worker_version
 
 AGENT_NAME = "research"
@@ -161,6 +164,109 @@ def _detail_map(counts: "_cost.TokenCounts") -> Optional[dict[str, int]]:
     return kept or None
 
 
+@dataclass
+class _Operation:
+    """One question put to a provider, however many times it has to be sent."""
+    request_id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    attempts: int = 0
+    reason: Optional[str] = None   # why the next attempt is being made
+
+
+_OPERATION: "ContextVar[Optional[_Operation]]" = ContextVar("usage_operation", default=None)
+_CURRENT: "ContextVar[Optional[_Usage]]" = ContextVar("usage_current", default=None)
+
+
+@contextmanager
+def operation() -> Iterator[_Operation]:
+    """Group every ``track()`` inside the block as attempts of one request: same
+    ``request_id``, ``attempt_no`` 1, 2, 3 ... Nesting reuses the outer one."""
+    active = _OPERATION.get()
+    if active is not None:
+        yield active
+        return
+    op = _Operation()
+    token = _OPERATION.set(op)
+    try:
+        yield op
+    finally:
+        _OPERATION.reset(token)
+
+
+@dataclass
+class Spend:
+    """What the requests made inside one ``spend_meter()`` block cost: an estimate
+    at list price (tokens, plus every search query), from each reply's usage data."""
+    usd: float = 0.0
+    queries: int = 0
+    requests: int = 0
+
+
+_METER: "ContextVar[Optional[Spend]]" = ContextVar("usage_meter", default=None)
+
+
+@contextmanager
+def spend_meter() -> Iterator[Spend]:
+    spend = Spend()
+    token = _METER.set(spend)
+    try:
+        yield spend
+    finally:
+        _METER.reset(token)
+
+
+def _meter(usage: "_Usage") -> None:
+    rates = _cost.grounding_rates() or {}
+    queries = usage.grounding_requests or 0
+    usd = (usage.est_cost_usd or 0.0) + queries * rates.get("per_thousand_after", 14.0) / 1000.0
+    run_budget.add(usd)
+    spend = _METER.get()
+    if spend is None:
+        return
+    spend.requests += 1
+    spend.queries += queries
+    spend.usd += usd
+
+
+def repeating(reason: str) -> None:
+    """Say why the next attempt of the current operation is being made."""
+    op = _OPERATION.get()
+    if op is not None:
+        op.reason = reason
+
+
+def _note_reason(usage: _Usage, reason: Optional[str]) -> None:
+    if reason and usage.attempt_no > 1:
+        usage.error_details = {**(usage.error_details or {}), "retry_reason": reason}
+
+
+def retry_in_place(exc: Exception, reason: str) -> None:
+    """A physical attempt inside the current ``track()`` block failed and is about
+    to be sent again: record it as its own row and carry on as the next attempt.
+    Never raises."""
+    try:
+        usage = _CURRENT.get()
+        if usage is None:
+            return
+        failed = copy.copy(usage)
+        failed.mark_failure(
+            status_code=_guess_status_code(exc), error_kind=classify_error(exc),
+            error_details=_provider_error_details(exc, usage.provider),
+        )
+        _note_reason(failed, (usage.error_details or {}).get("retry_reason"))
+        _record_async(failed, int((time.monotonic() - usage._start) * 1000))
+        op = _OPERATION.get()
+        if op is not None:
+            op.attempts += 1
+            usage.attempt_no = op.attempts
+        else:
+            usage.attempt_no += 1
+        usage.retry_count = 1
+        usage.error_details = {"retry_reason": reason}
+        usage._start = time.monotonic()
+    except Exception:
+        pass
+
+
 @contextmanager
 def track(
     provider: str,
@@ -197,7 +303,14 @@ def track(
     )
     if request_id:
         usage.request_id = request_id
+    op = _OPERATION.get()
+    if op is not None:
+        op.attempts += 1
+        usage.request_id, usage.attempt_no = op.request_id, op.attempts
+        _note_reason(usage, op.reason)
+        op.reason = None
     usage.record_prompt(prompt)
+    token = _CURRENT.set(usage)
     try:
         yield usage
     except asyncio.CancelledError:
@@ -223,6 +336,7 @@ def track(
             )
         raise
     finally:
+        _CURRENT.reset(token)
         latency_ms = int((time.monotonic() - usage._start) * 1000)
         _record_async(usage, latency_ms)
 
@@ -273,6 +387,8 @@ def _provider_error_details(exc: Exception, provider: str) -> dict[str, Any]:
 
 
 def classify_error(exc: Exception) -> str:
+    if isinstance(exc, run_budget.BudgetExceeded):
+        return "budget_exhausted"
     """Best-guess classification of any provider exception into one of:
     'timeout', 'connection_error', 'quota_exhausted', 'rate_limited',
     'parse_error', 'other'. Shared by usage_tracker's own recording and by
@@ -365,6 +481,10 @@ def _row_from_usage(usage: _Usage, latency_ms: int) -> dict[str, Any]:
 
 
 def _record_async(usage: _Usage, latency_ms: int) -> None:
+    try:
+        _meter(usage)
+    except Exception:  # accounting never interrupts a request
+        pass
     row = _row_from_usage(usage, latency_ms)
     log_event(
         "provider_call",

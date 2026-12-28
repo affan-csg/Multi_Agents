@@ -59,7 +59,7 @@ describe("ResearchAssessmentPanel", () => {
     expect(html).toContain("Startup</strong><span class=\"assessment-state state-match\">Match");
     expect(html).toContain("System Integrator</strong><span class=\"assessment-state state-conflicted\">Conflicted");
     expect(html).toContain("Verified");
-    expect(html).not.toContain("Inferred");
+    expect(html).toContain("Inferred");          // an inference is not shown as Verified
     expect(html).not.toContain("Unavailable");
     expect(html).toContain("India-only evidence does not establish Pakistan hiring.");
     expect(html).toContain("does not establish openness to external staffing");
@@ -76,6 +76,7 @@ describe("ResearchAssessmentPanel", () => {
     const html = renderToStaticMarkup(
       <ResearchAssessmentPanel
         assessment={null}
+        support={{ employee_range: true }}
         outcomes={{
           employee_range: { status: "accepted_and_mapped", criterion: "automatic_company_size" },
           funding: { status: "searched_but_not_found", reason: "No reliable information was returned" },
@@ -96,10 +97,11 @@ describe("ResearchAssessmentPanel", () => {
     expect(html).not.toContain("incomplete result");
   });
 
-  it("shows every found value as Verified and a missing one as Not Found", () => {
+  it("shows only supported values as Verified, the others as Unverified", () => {
     const html = renderToStaticMarkup(
       <ResearchAssessmentPanel
         assessment={null}
+        support={{ services: true, leadership: false }}
         outcomes={{
           headquarters: {
             status: "found_but_rejected",
@@ -123,9 +125,10 @@ describe("ResearchAssessmentPanel", () => {
 
     expect(html).toContain("Atlanta, GA");
     expect(html).toContain("https://www.example.com/contact");
-    expect(html).toContain("Verified: 3 · Not Found: 2 · Provider failures: 1");
+    expect(html).toContain("Verified: 1 · Unverified: 2 · Not Found: 2 · Provider failures: 1");
     expect(html).toContain("Completed with unavailable fields");
-    expect(html).not.toMatch(/unverified|not verified|not yet verified|needs review|no supported|could not be verified/i);
+    expect(html).toContain("<span>Leadership</span><strong>Unverified</strong>");
+    expect(html).not.toMatch(/not verified|not yet verified|needs review|no supported|could not be verified/i);
   });
 
   it("keeps a quota failure visible and separate from readiness", () => {
@@ -164,7 +167,7 @@ describe("ResearchAssessmentPanel", () => {
     expect(controls).toContain("value=\"unknown\"");
     expect(controls).toContain("In Pipeline");
     expect(controls).not.toContain("Unverified");
-    expect(controls).not.toContain("value=\"inferred\"");
+    expect(controls).toContain("value=\"inferred\"");
     expect(controls).toContain("Fully Researched");
     expect(controls).toContain("Filter by evidence status");
   });
@@ -207,7 +210,7 @@ describe("ResearchAssessmentPanel", () => {
     it("shows openness, its evidence and its confidence together once they were assessed, and no note", () => {
       const block = renderToStaticMarkup(<ResearchAssessmentPanel assessment={assessment} />)
         .split("<h4>Hiring models</h4>")[1].split("assessment-readiness")[0];
-      expect(block).toContain("External staffing openness: Open · Evidence: Verified · Confidence: Low");
+      expect(block).toContain("External staffing openness: Open · Evidence: Inferred · Confidence: Low");
       expect(block).not.toContain("has not been assessed for this company");
       expect(block.match(/External staffing openness:/g)).toHaveLength(1);   // only the model that has it
     });
@@ -224,7 +227,7 @@ describe("ResearchAssessmentPanel", () => {
 
     expect(html).toContain("Onshore — US talent: Regional Open (Verified) · Staffing not assessed");
     expect(html).toContain("Nearshore — LATAM talent: Regional Open (Verified) · Staffing not assessed");
-    expect(html).toContain("Offshore — Pakistan talent: Regional Open (Verified) · Staffing Open (Verified)");
+    expect(html).toContain("Offshore — Pakistan talent: Regional Open (Inferred) · Staffing Open (Inferred)");
   });
 
   it("renders additive official-site and grounding evidence without changing legacy outcomes", () => {
@@ -264,13 +267,14 @@ describe("ResearchAssessmentPanel", () => {
 });
 
 describe("matchesAssessmentFilters", () => {
-  it("counts inferred evidence under the Verified filter", () => {
+  it("never counts inferred evidence under the Verified filter", () => {
     const inferredOnly = {
       ...assessment,
       category_assessments: [assessment.category_assessments[1]],
       hiring_model_assessments: [assessment.hiring_model_assessments[2]],
     };
-    expect(matchesAssessmentFilters(inferredOnly, { ...EMPTY_ASSESSMENT_FILTERS, evidenceStatus: "verified" })).toBe(true);
+    expect(matchesAssessmentFilters(inferredOnly, { ...EMPTY_ASSESSMENT_FILTERS, evidenceStatus: "verified" })).toBe(false);
+    expect(matchesAssessmentFilters(inferredOnly, { ...EMPTY_ASSESSMENT_FILTERS, evidenceStatus: "inferred" })).toBe(true);
     expect(matchesAssessmentFilters(inferredOnly, { ...EMPTY_ASSESSMENT_FILTERS, evidenceStatus: "unavailable" })).toBe(false);
   });
 

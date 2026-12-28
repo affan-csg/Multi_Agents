@@ -20,8 +20,9 @@ from .base import DiscoveryProvider, CompanyCandidate
 from .gemini_keys import GeminiKeyPool, is_connection_error
 from ..gemini_queue import GeminiQuotaBlocked, GeminiRetryLater, generate_content
 from ..http import Fetcher
-from ..usage_tracker import gemini_token_details, track
-from .. import model_guard
+from ..usage_tracker import gemini_token_details, operation, repeating, track
+from .. import cost_controls, model_guard
+from . import pipeline_v2
 
 # Domains we never want to discover (job boards, social media, etc.)
 _BLACKLIST_DOMAINS = {
@@ -97,7 +98,7 @@ def build_discovery_prompts(cfg, region: str, target: int, *, round_index: int =
     money = (f" Prefer companies with roughly ${revenue_min / 1e6:,.0f}M+ in revenue "
              f"or meaningful venture funding." if revenue_min else "")
 
-    per_query = max(target // 2 + 5, 10)
+    per_query = cost_controls.discovery_query_size(target, max(target // 2 + 5, 10))
     shape = ('\n\nReturn ONLY a valid JSON array, no prose: '
              '[{"name": "CompanyName", "domain": "company.com", "industry": "..."}]')
 
@@ -200,7 +201,13 @@ class WebSearchProvider(DiscoveryProvider):
 
         contents = (prompt + '\n\nReturn ONLY a valid JSON array like: '
                     '[{"name": "CompanyName", "domain": "company.com"}, ...]')
+        if pipeline_v2.enabled():
+            contents += "\n\n" + pipeline_v2.discovery_rule()
+        elif budget := cost_controls.search_budget_rule("discovery"):
+            contents += "\n\n" + budget
         config = {"temperature": 0.3, "tools": [{"google_search": {}}]}
+        if cap := cost_controls.max_output_tokens():
+            config["max_output_tokens"] = cap
 
         def call(key: str):
             client = make_gemini_client(key)
@@ -217,6 +224,10 @@ class WebSearchProvider(DiscoveryProvider):
                 return response
 
         def call_with_network_retry(key: str):
+            with operation():
+                return _with_network_retry(key)
+
+        def _with_network_retry(key: str):
             for i in range(self._NETWORK_RETRIES + 1):
                 try:
                     return call(key)
@@ -225,6 +236,7 @@ class WebSearchProvider(DiscoveryProvider):
                         print(f"  [WebSearchProvider] transient network error "
                               f"({type(exc).__name__}), retrying ({i + 1}/{self._NETWORK_RETRIES})")
                         time.sleep(self._NETWORK_RETRY_DELAY)
+                        repeating("connection_error")
                         continue
                     raise
 
@@ -336,7 +348,8 @@ class WebSearchProvider(DiscoveryProvider):
                 f"{region!r}: " + "; ".join(failures[:3]))
 
         print(f"[WebSearchProvider] Discovered {len(candidates)} unique domains total.")
-        return candidates[:limit]
+        # V2 keeps what was found beyond the request, for a later run (discovery_surplus).
+        return candidates if pipeline_v2.enabled() else candidates[:limit]
 
 
 def _fallback_parse(text: str, seen: set, candidates: list, region: str, source: str) -> None:

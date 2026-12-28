@@ -1,9 +1,11 @@
-"""What a reader is told about a researched field: Verified, or Not Found.
+"""What a reader is told about a researched field: Verified, Unverified or Not Found.
 
-A value research returned is shown as **Verified**, however it was established.
-That includes a value stored only as a ``candidate`` on its field outcome
-(``csg/recovery.py``). A field with no value is **Not Found**; nothing is filled
-in for it.
+**Verified** means an accepted value whose stored evidence supports it
+(``evidence_strength.SUPPORTED_CLASSES``, the classes the research summary and
+the qualification gate count). Every other value is shown as **Unverified**: one
+kept on the model's word, a ``candidate`` on its field outcome, a discovery hint,
+a single source that cannot settle the claim, or a value stored before outcomes
+were recorded. A field with no value is **Not Found**; nothing is filled in.
 
 This is a display rule only. It reads stored research and never writes it, so
 scoring, qualification and the Outreach hand-off see exactly what they saw before.
@@ -13,9 +15,11 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
+from . import evidence_strength
 from .models import Company
 
 VERIFIED = "Verified"
+UNVERIFIED = "Unverified"
 NOT_FOUND = "Not Found"
 NOT_APPLICABLE = "Not applicable"
 
@@ -36,6 +40,23 @@ def candidate(outcome: Any) -> Optional[dict[str, Any]]:
     if not isinstance(found, dict) or found.get("shape_valid") is False or found.get("value") in _EMPTY:
         return None
     return found
+
+
+def support(company: Any) -> dict[str, bool]:
+    """For each field holding an accepted value: does its evidence support it?"""
+    if company is None:
+        return {}
+    stored = company.model_dump(mode="json") if isinstance(company, Company) else company
+    return {
+        field: evidence_strength.accepted_field_strength(stored, field) in evidence_strength.SUPPORTED_CLASSES
+        for field, outcome in (stored.get("research_outcomes") or {}).items()
+        if not field.startswith("_") and isinstance(outcome, dict)
+        and outcome.get("status") in ("accepted_and_mapped", "carried_forward")
+    }
+
+
+def label(supported: bool) -> str:
+    return VERIFIED if supported else UNVERIFIED
 
 
 def _found(company: Optional[Company], field: str) -> Any:

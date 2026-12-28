@@ -278,8 +278,8 @@ def test_quality_section_groups_every_researched_field():
     result = dossier.build_dossier(company)
 
     groups = {group["status"]: group for group in result["sections"][5]["groups"]}
-    assert [g["label"] for g in groups.values()] == ["Verified", "Not Found", "Not applicable"]
-    assert "legal_name" in [field["field"] for field in groups["verified"]["fields"]]
+    assert [g["label"] for g in groups.values()] == ["Unverified", "Not Found", "Not applicable"]
+    assert "legal_name" in [field["field"] for field in groups["unverified"]["fields"]]
     assert result["quality"]["evidence_items"] == len(company.research_evidence)
     assert result["quality"]["site_status"] == "ok"
 
@@ -300,7 +300,7 @@ def test_a_company_with_no_research_yields_no_invented_facts():
             assert entry["status"]
 
 
-def test_stored_values_without_outcome_rows_are_shown_as_verified():
+def test_stored_values_without_outcome_rows_are_shown_as_unverified():
     company = Company(
         domain="legacy.example", name="Legacy",
         revenue=ProvenanceValue(value="$5M", source="manual_entry", method="reported"),
@@ -311,7 +311,7 @@ def test_stored_values_without_outcome_rows_are_shown_as_verified():
     financials = {entry["field"]: entry for entry in result["sections"][3]["entries"]}
     assert financials["revenue"]["status"] == "stored_legacy"
     assert financials["revenue"]["display"] == "$5M"
-    assert financials["revenue"]["status_label"] == "Verified"
+    assert financials["revenue"]["status_label"] == "Unverified"
 
 
 def test_limitations_come_only_from_recorded_conditions():

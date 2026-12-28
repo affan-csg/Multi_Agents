@@ -36,7 +36,7 @@ def test_falls_back_to_template_when_no_llm_key_even_with_pain_summary():
     cfg = load_config()
     prospect = ImportedProspect(
         research_domain="acme.com", name="Acme", contact_name="Jane",
-        pain_summary="hiring urgently for ML roles",
+        industry="Software", pain_summary="hiring urgently for ML roles",
         recommended_angle="lead with nearshore delivery speed",
     )
     draft = draft_message(cfg, prospect)
@@ -87,12 +87,10 @@ def test_falls_back_to_template_when_research_data_llm_call_fails(monkeypatch):
     assert draft.body
 
 
-def test_research_data_path_not_used_when_pain_summary_already_succeeds(monkeypatch):
-    """When qualify data IS present and the LLM call succeeds, the research-
-    data prompt must never even be tried -- pain_summary/recommended_angle is
-    the richer, preferred source."""
+def test_qualify_notes_never_reach_the_v1_prompt(monkeypatch):
+    """Even with the earlier prompts, only verified research is shown; the qualify notes are not."""
     cfg = load_config()
-    cfg.personalization["quality"] = {"repair_attempts": 0}      # this is about WHICH prompt tier runs, not retries
+    cfg.personalization["pipeline"] = "v1"
     prospect = ImportedProspect(
         research_domain="acme.com", name="Acme", contact_name="Jane",
         pain_summary="hiring urgently for ML roles",
@@ -102,18 +100,12 @@ def test_research_data_path_not_used_when_pain_summary_already_succeeds(monkeypa
 
     def fake_call_llm(prompt):
         calls.append(prompt)
-        return (
-            "SUBJECT: Software hiring at Acme\n\nBODY: Hi Jane,\n\nAcme is a software company, and hiring for engineering "
-            "roles is the kind of work that usually outruns a small recruiting team. CSG is a US talent "
-            "delivery firm specialised in technology and AI hiring. Would it be worth a short conversation about how "
-            "you are covering that hiring right now?\n\nBest,\nAffan Jan\nCareer Source Group LLC\nAlpharetta, "
-            "Georgia\nhttps://careersourcegroup.com/"
-        )
+        return "SUBJECT: Hiring at Acme\n\nBODY: Hi Jane,\n\nText.\n\nBest,\nAffan Jan"
 
     monkeypatch.setattr("outreach.personalize._call_llm", fake_call_llm)
     draft = draft_message(cfg, prospect)
-    assert draft.personalized_from == "pain_summary"
-    assert len(calls) == 1  # only the qualify-data prompt was ever rendered/called
+    assert draft.personalized_from == "research_data"
+    assert len(calls) == 1 and "hiring urgently" not in calls[0]
 
 
 def test_there_is_no_web_search_tier():

@@ -102,3 +102,14 @@ def test_retry_honors_retry_after_and_recovers(monkeypatch):
 
 def test_malformed_qualification_is_parse_error():
     assert classify_error(ValueError("invalid JSON response")) == "parse_error"
+
+
+def test_unverified_industry_and_headcount_never_reach_the_notes():
+    from csg.qualify import _verified_row
+
+    row = _row(industry="Freight Logistics", employee_count=4200,
+               explanation=["+5 Size: 4,200 employees", "+8 Hiring: 14 open reqs", "+4 Industry: Freight Logistics"])
+    shown = _verified_row(row, None)
+    assert shown["industry"] is None and shown["employee_count"] is None
+    assert shown["explanation"] == ["+8 Hiring: 14 open reqs"]
+    assert row["industry"] == "Freight Logistics" and len(row["explanation"]) == 3

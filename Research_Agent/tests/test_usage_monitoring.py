@@ -147,3 +147,52 @@ def test_grounding_requests_recorded(captured_rows, pricing_file):
         u.record_response_meta(resp)
     _settle()
     assert captured_rows[0]["grounding_requests"] == 2
+
+
+# --- every repeat of one question is a later attempt, never a second first --------
+
+def test_re_asks_in_one_operation_share_a_request_and_count_up(captured_rows):
+    rows = captured_rows
+    with usage_tracker.operation():
+        with usage_tracker.track("gemini", "enrich_firmographics", stage="enrich_identity"):
+            pass
+        usage_tracker.repeating("empty_grounding")
+        with usage_tracker.track("gemini", "enrich_firmographics", stage="enrich_identity"):
+            pass
+    with usage_tracker.track("gemini", "enrich_firmographics", stage="enrich_profile"):
+        pass
+    _settle()
+    assert [r["attempt_no"] for r in rows] == [1, 2, 1]
+    assert rows[0]["request_id"] == rows[1]["request_id"] != rows[2]["request_id"]
+    assert rows[1]["error_details"] == {"retry_reason": "empty_grounding"}
+
+
+def test_a_retry_inside_one_call_is_its_own_row(captured_rows):
+    rows = captured_rows
+    with usage_tracker.track("gemini", "qualify"):
+        usage_tracker.retry_in_place(ConnectionError("reset"), "connection_error")
+    _settle()
+    assert [(r["attempt_no"], r["success"], r["retry_count"]) for r in rows] == [(1, False, 0), (2, True, 1)]
+    assert rows[0]["request_id"] == rows[1]["request_id"]
+
+
+def test_queue_rate_limit_retry_records_both_attempts(captured_rows, monkeypatch):
+    from csg import gemini_queue
+
+    rows = captured_rows
+    monkeypatch.setattr(gemini_queue, "_reserve", lambda: {"wait_seconds": 0})
+    monkeypatch.setattr(gemini_queue, "_record", lambda *a, **k: {})
+    monkeypatch.setattr(gemini_queue.time, "sleep", lambda s: None)
+    replies = [RuntimeError("429 rate limit"), object()]
+
+    def request():
+        reply = replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    monkeypatch.setattr("csg.discovery.gemini_keys.classify_gemini_error", lambda exc: "rpm")
+    with usage_tracker.track("gemini", "qualify"):
+        gemini_queue.generate_content(request, call_kind="qualify")
+    _settle()
+    assert [(r["attempt_no"], r["success"]) for r in rows] == [(1, False), (2, True)]

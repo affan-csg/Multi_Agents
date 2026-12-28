@@ -30,7 +30,8 @@ def test_no_provider_key_survives_into_a_test_even_though_the_agents_load_dotenv
 
 
 def test_an_unstubbed_outreach_draft_makes_no_call_at_all():
-    prospect = ImportedProspect(research_domain="acme.com", name="Acme", industry="SaaS", contact_name="Dana")
+    prospect = ImportedProspect(research_domain="acme.com", name="Acme", industry="SaaS", contact_name="Dana",
+                                raw_prospect={"field_support": {"industry": True}})
     draft = draft_message(load_config(), prospect)           # no key -> no_key, no client is ever built
     assert draft.personalized_from == "template_only" and draft.failure.code == "no_key"
 
@@ -39,7 +40,8 @@ def test_a_stray_key_plus_an_unstubbed_client_fails_the_test_loudly(monkeypatch)
     monkeypatch.setenv("GEMINI_API_KEY", "a-key-set-by-a-careless-test")
     with pytest.raises(pytest.fail.Exception, match=GUARD):
         llm.generate("hello")                                 # not swallowed into an `error` result
-    prospect = ImportedProspect(research_domain="acme.com", name="Acme", industry="SaaS", contact_name="Dana")
+    prospect = ImportedProspect(research_domain="acme.com", name="Acme", industry="SaaS", contact_name="Dana",
+                                raw_prospect={"field_support": {"industry": True}})
     with pytest.raises(pytest.fail.Exception, match=GUARD):
         draft_message(load_config(), prospect)
 

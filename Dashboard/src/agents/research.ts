@@ -429,7 +429,7 @@ export interface ResearchDossierSection {
   subtitle?: string;
   entries: ResearchDossierEntry[];
   coverage?: {
-    considered: number; verified: number; unavailable: number;
+    considered: number; verified: number; unverified?: number; unavailable: number;
     not_applicable: number; conflicting: number;
   };
 }
@@ -583,6 +583,8 @@ export interface ContactDiscovery {
 }
 
 export interface CompanyDetail {
+  /** Accepted fields and whether their evidence supports them. Absent from an older Research. */
+  field_support?: Record<string, boolean>;
   /** Absent from an older Research. */
   job_source_status?: JobSourceStatus;
   company: {

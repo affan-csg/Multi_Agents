@@ -13,7 +13,7 @@ from datetime import date, datetime, timezone
 from typing import Any, Iterable, Optional
 from .urls import safe_urlparse as urlparse
 
-from . import claim_quality, freshness, headcount, source_authority
+from . import claim_quality, freshness, geo_scope, headcount, source_authority
 from .aliases import stored_aliases
 from .nav_labels import is_navigation_label, normalize_label as _norm_label
 
@@ -374,6 +374,35 @@ def _standing(company: dict[str, Any], field_name: str, outcome: dict[str, Any],
     return values, evidence
 
 
+def _place(item: dict[str, Any]) -> Optional[tuple[str, str]]:
+    """(city, state code) of a headquarters claim, or None without both."""
+    claim = item.get("claim")
+    hq = claim.get("headquarters") if isinstance(claim, dict) else None
+    if not isinstance(hq, dict):
+        return None
+    city, state = _norm_label(str(hq.get("city") or "")), geo_scope.normalize_state(hq.get("state"))
+    return (city, state) if city and state else None
+
+
+def _own_page_states(company: dict[str, Any], field_name: str, atom: str,
+                     asserting: list[dict[str, Any]], evidence: list[dict[str, Any]]) -> bool:
+    """The company's own page, read by code, states this headquarters.
+
+    Without this, the one URL the value was stored with decides alone: a press release
+    that does not repeat the address outweighed the structured address on the company's
+    own "about" page. The city and the state must both match; a page that contradicts
+    the value is still decisive (checked first)."""
+    if field_name != "headquarters":
+        return False
+    wanted = {place for e in asserting if (place := _place(e))}
+    owned = [d for d in (str(company.get("domain") or "").lower(), *stored_aliases(company)) if d]
+    return any(
+        e.get("verification_method") == "official_site_fetch"
+        and any((host := _host(e.get("source_url"))) == d or host.endswith("." + d) for d in owned)
+        and not item_stale(e, field_name) and _place(e) in wanted
+        for e in evidence)
+
+
 def claim_grades(company: dict[str, Any], field_name: str, outcome: dict[str, Any],
                  evidence: list[dict[str, Any]]) -> dict[str, str]:
     """Grade of every standing value of one accepted field (CLAIM_GRADES)."""
@@ -391,7 +420,7 @@ def claim_grades(company: dict[str, Any], field_name: str, outcome: dict[str, An
         }
         if PAGE_CONTRADICTED_RESULT in results:
             grades[atom] = "contradicted"
-        elif PAGE_CONFIRMED_RESULT in results:
+        elif PAGE_CONFIRMED_RESULT in results or _own_page_states(company, field_name, atom, asserting, evidence):
             grades[atom] = "page_confirmed"
         elif len(publishers) >= 2:
             grades[atom] = "corroborated"

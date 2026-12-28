@@ -30,7 +30,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Optional
 
-from . import db, personalize, recipients
+from . import db, personalize, recipients, verified
 from .config import Config
 from .models import ImportedProspect, OutreachEvent
 
@@ -150,6 +150,7 @@ def _name_words(prospect: ImportedProspect) -> set[str]:
 
 def _research_text(prospect: ImportedProspect) -> str:
     """What Research knows about the company, as text: nothing here comes from the message under check."""
+    prospect = verified.view(prospect)
     score = (prospect.raw_prospect or {}).get("score") or {}
     explanation = score.get("explanation") if isinstance(score, dict) else None
     parts = [prospect.industry, prospect.region, prospect.description, prospect.pain_summary,

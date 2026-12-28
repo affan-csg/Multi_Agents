@@ -24,6 +24,7 @@ from typing import Any, Optional
 
 from . import context, db, draft_review
 from . import manual_contact
+from . import verified
 from . import recipients
 from .config import Config, eligible_tiers, load_config
 from .db import SupabaseConn
@@ -624,12 +625,12 @@ def _create_items(
         # so they are checked here. Information for the card; it changes no stage and approves nothing.
         report = getattr(draft, "quality", None)
         if report is not None:
-            draft_quality.record(conn, item.item_id, report, source="campaign_creation",
+            draft_quality.record(conn, item.item_id, report, source="campaign_creation", evidence=verified.EVIDENCE_MARK,
                                  repaired=bool(getattr(draft, "repaired", False)),
                                  **_style_fields(getattr(draft, "styles", None)))
         else:
             try:
-                draft_quality.check_and_record(conn, cfg, item, p, draft.subject, draft.body, source="campaign_creation")
+                draft_quality.check_and_record(conn, cfg, item, p, draft.subject, draft.body, source="campaign_creation", evidence=verified.EVIDENCE_MARK)
             except Exception:  # pragma: no cover - a check must never block a campaign or lose a draft
                 pass
         if draft.personalized_from != "template_only":

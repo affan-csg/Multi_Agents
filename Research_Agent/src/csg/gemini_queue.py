@@ -9,6 +9,7 @@ import random
 import time
 from typing import Any, Awaitable, Callable
 
+from . import run_budget, usage_tracker
 from .diagnostics import log_event
 
 START_RPM = float(os.environ.get("GEMINI_QUEUE_START_RPM", "2.0"))
@@ -168,7 +169,17 @@ def generate_content(
     request: Callable[[], Any], *, call_kind: str, run_id: str | None = None,
     domain: str | None = None,
 ) -> Any:
-    """Pace and execute one Gemini call, sharing rate feedback across workers."""
+    """Pace and execute one Gemini call, sharing rate feedback across workers.
+    A run past its spending limit sends nothing (``run_budget``)."""
+    with run_budget.reserve(call_kind):
+        return _generate_content(request, call_kind=call_kind, run_id=run_id, domain=domain)
+
+
+def _generate_content(
+    request: Callable[[], Any], *, call_kind: str, run_id: str | None = None,
+    domain: str | None = None,
+) -> Any:
+    resending = None   # the refused attempt, recorded once the next one is really sent
     for attempt in range(MAX_RETRIES + 1):
         try:
             admission = _reserve()
@@ -204,6 +215,9 @@ def generate_content(
                   queue_depth=admission.get("queue_depth", 0),
                   queue_backend="shared_supabase" if uses_shared_scheduler() else "process_local")
         started = time.monotonic()
+        if resending:
+            usage_tracker.retry_in_place(*resending)
+            resending = None
         try:
             response = request()
         except Exception as exc:
@@ -235,6 +249,7 @@ def generate_content(
                 if attempt >= MAX_RETRIES:
                     raise GeminiRetryLater(classification, delay or 0.0, status) from exc
                 time.sleep(delay or 0.0)
+                resending = (exc, classification)
                 continue
             raise
         meta = getattr(response, "usage_metadata", None)
@@ -322,6 +337,7 @@ async def _generate_content_async_impl(
     run).
     """
     state = _state if _state is not None else {}
+    resending = None
     for attempt in range(MAX_RETRIES + 1):
         try:
             admission = await asyncio.to_thread(_reserve)
@@ -363,6 +379,9 @@ async def _generate_content_async_impl(
         if _PRE_REQUEST_HOOK is not None:
             _PRE_REQUEST_HOOK()
         started = time.monotonic()
+        if resending:
+            usage_tracker.retry_in_place(*resending)
+            resending = None
         try:
             response, late_ms = await _await_request_with_grace(
                 request, timeout_seconds=timeout_seconds,
@@ -414,6 +433,7 @@ async def _generate_content_async_impl(
                 if attempt >= MAX_RETRIES:
                     raise GeminiRetryLater(classification, delay or 0.0, status) from exc
                 await asyncio.sleep(delay or 0.0)
+                resending = (exc, classification)
                 continue
             raise
         meta = getattr(response, "usage_metadata", None)
@@ -449,6 +469,17 @@ async def generate_content_async(
     releases the shared lease instead of leaving the next worker blocked until
     expiry.
     """
+    with run_budget.reserve(call_kind):
+        return await _generate_content_async(
+            request, call_kind=call_kind, run_id=run_id, domain=domain,
+            timeout_seconds=timeout_seconds, late_grace_seconds=late_grace_seconds)
+
+
+async def _generate_content_async(
+    request: Callable[[], Awaitable[Any]], *, call_kind: str,
+    run_id: str | None, domain: str | None,
+    timeout_seconds: float, late_grace_seconds: float,
+) -> Any:
     state = {"reserved": False, "recorded": False}
     try:
         return await _generate_content_async_impl(

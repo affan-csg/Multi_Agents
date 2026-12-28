@@ -33,7 +33,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Optional
 
-from . import db, evidence_strength, recipients, snapshots
+from . import db, evidence_strength, geo_scope, recipients, snapshots
 from .job_outcomes import readable_notes
 from .models import Company, JobPosting
 from .nav_labels import is_navigation_label
@@ -153,6 +153,9 @@ def hold_reasons(conn: Any, company: Company, score_row: Optional[dict[str, Any]
     reasons = []
     if snapshots.lineage_missing(score_row):
         reasons.append(_reason("score_lineage_missing", "the score's input snapshot was not recorded"))
+    outside = geo_scope.marked_outside(company, run_id)
+    if outside:
+        reasons.append(_reason("out_of_region", outside))
     reasons += research_reasons(company)
     reasons += job_data_reasons(company, db.get_validated_postings(conn, company.domain, run_id=run_id))
     return reasons
@@ -457,8 +460,13 @@ def select_run(conn: Any, run_id: str, top_n: int, *, rows: Optional[list[dict[s
     missing: dict[str, Any] = {}
 
     def has_company(row: dict[str, Any]) -> bool:
-        if db.get_company(conn, row["domain"]) is None:
+        company = db.get_company(conn, row["domain"])
+        if company is None:
             missing[row["domain"]] = [{"code": "company_missing", "detail": "no stored company record"}]
+            return False
+        outside = geo_scope.marked_outside(company, run_id)
+        if outside:          # takes no place in the selection, so nothing is spent on it
+            missing[row["domain"]] = [{"code": "out_of_region", "detail": outside}]
             return False
         return True
 

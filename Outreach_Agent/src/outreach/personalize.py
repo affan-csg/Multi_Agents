@@ -30,7 +30,7 @@ import re
 from dataclasses import dataclass
 from typing import Any, Optional
 
-from . import llm
+from . import context, llm, verified
 from .config import Config, asset_path
 from .models import ImportedProspect
 
@@ -113,23 +113,23 @@ def _fallback_template(prospect: ImportedProspect, signature: str) -> DraftedMes
     roles) rather than a one-size-fits-all pitch -- but this is the one path
     that leaves an item in needs_review (see
     ingest.create_campaign_from_prospects)."""
+    prospect = verified.view(prospect)
     name = prospect.contact_name or "there"
     company = prospect.name or prospect.research_domain
-    industry = prospect.industry or "your industry"
+    industry = prospect.industry
 
-    role_titles = [r.get("title") for r in (prospect.open_reqs or []) if r.get("title")][:2]
+    role_titles = [r.get("title") for r in (prospect.open_reqs or [])
+                   if r.get("title") and context.is_relevant(r)][:2]
     if role_titles:
         hook = f"I noticed {company} has open roles like {', '.join(role_titles)}"
     else:
-        hook = f"I came across {company} and your work in {industry}"
+        hook = f"I came across {company}" + (f" and your work in {industry}" if industry else "")
 
     subject = f"Hiring support for {company}"
     body = (
         f"Hi {name},\n\n"
-        f"{hook}. CSG works with {industry} companies to fill technical roles "
-        f"faster, matching whichever engagement model fits best -- direct "
-        f"staffing, an embedded delivery team, or recruiting support -- rather "
-        f"than a one-size-fits-all approach.\n\n"
+        f"{hook}. CSG (Career Source Group) is a US talent delivery firm specialised in technology and AI "
+        f"hiring, offering direct-hire, contract and contract-to-hire recruitment.\n\n"
         f"Worth a quick 15-minute call to see if there's a fit for {company}?\n\n"
         f"Best,\n{signature}"
     )
@@ -330,6 +330,7 @@ def draft_message(
     ``previous`` (its subject and body) are used by pipeline v2 only -- see drafting.py. With
     ``personalization.pipeline: v1`` they are ignored and the earlier prompts below run unchanged.
     """
+    prospect = verified.view(prospect)
     if _pipeline(cfg) == "v2":
         from . import drafting
         return drafting.draft(cfg, prospect, learning_context=learning_context, siblings=siblings, avoid=avoid,
@@ -380,6 +381,7 @@ def revise_message(
     Pipeline v2 (the default) edits with the company's fact sheet, the confirmed CSG claims and the draft's known
     quality issues, never adds an unsupported claim (``DraftedMessage.applied`` is then False and ``note`` says why)
     and may explain in ``note`` what it could not do; see drafting.revise."""
+    prospect = verified.view(prospect)
     if _pipeline(cfg) == "v2":
         from . import drafting
         return drafting.revise(cfg, prospect, current_subject=current_subject, current_body=current_body,

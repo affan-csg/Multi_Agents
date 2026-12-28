@@ -23,7 +23,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from . import contacts as contacts_mod
-from . import db, handoff, jobs, recipients
+from . import db, geo_scope, handoff, jobs, recipients
 
 # Hunter's free plan allows 25 searches a month. ``HUNTER_MONTHLY_SEARCHES`` says otherwise for a paid plan.
 DEFAULT_MONTHLY_SEARCHES = 25
@@ -112,8 +112,10 @@ def plan(conn: Any, run_id: str) -> dict[str, Any]:
                  "tier": row.get("tier")}
         if domain in suppressed:
             out["skipped"].append({**entry, "reason": "on the do-not-contact list"})
-        elif db.get_company(conn, domain) is None:
+        elif (company := db.get_company(conn, domain)) is None:
             out["skipped"].append({**entry, "reason": "no stored company record"})
+        elif (outside := geo_scope.marked_outside(company, run_id)):
+            out["skipped"].append({**entry, "reason": outside})
         elif recipients.has_usable(stored_rest.get(domain, [])):
             out["candidates"].append({**entry, "contact": "has_email", "max_searches": 0,
                                       "note": "A usable email is already stored; no Hunter search is needed."})

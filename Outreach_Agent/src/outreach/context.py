@@ -33,7 +33,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Optional
 
-from . import recipients
+from . import recipients, verified
 from .models import ImportedProspect
 
 MAX_ROLES = 3
@@ -117,6 +117,7 @@ class FactSheet:
     analyst_notes: list[str] = field(default_factory=list)
     technologies: tuple[str, ...] = ()
     weak_research: bool = False
+    other_openings: bool = False           # it has openings, none of them in technology
 
     @property
     def fact_ids(self) -> list[str]:
@@ -158,6 +159,9 @@ class FactSheet:
                 lines.append(f"{r.id}. {r.title}" + (f" ({'; '.join(bits)})" if bits else ""))
                 if r.excerpt:
                     lines.append(f"    From the job description: {r.excerpt}")
+        elif self.other_openings:
+            lines.append("(their current openings are outside technology hiring: do not mention openings, and do not say "
+                         "or imply they are not hiring)")
         elif self.hiring_signal == "unknown":
             lines.append("(no job posting data is available for this company -- this does NOT mean they are not hiring; "
                          "do not say or imply they have no open roles)")
@@ -237,41 +241,138 @@ def _usable_posting(posting: Any) -> bool:
 
 
 # Which openings fit what CSG has confirmed it does (see ``config/csg_positioning.yaml``): technology hiring, from the US
-# onshore and LATAM nearshore pools. Judged from the opening's OWN title and the delivery fit Research already stamped on it
-# (derived from its location) -- nothing is inferred beyond those, and a role is never dropped, only ordered later.
+# onshore and LATAM nearshore pools. Judged from the opening's own title and its
+# delivery fit -- nothing is inferred beyond those. An opening outside technology hiring is never put in a draft; one
+# outside the confirmed pools is only ordered later.
+# Follows the technical practice areas of Research's ICP (Research_Agent/config/icp.yaml: AI/ML, MLOps, data, DevOps,
+# DevSecOps/platform, cloud, software, product/PM/BA/QA, security/GRC), judged on the title alone: Research's own tag
+# can come from words in the job description, so an office role that mentions "cloud" may carry one.
 _TECHNICAL_TITLE = re.compile(
-    r"\b(?:engineers?|engineering|developers?|programmers?|architects?|devops|devsecops|sre|site reliability|"
-    r"scientists?|machine learning|mlops|cyber\s?security|security analysts?|sdet)\b", re.IGNORECASE)
+    r"\b(?:engineers?|engineering|developers?|programmers?|architects?|devops|devsecops|sre|site reliability|sdet|swe|"
+    r"full[- ]?stack|back[- ]?end|front[- ]?end|infrastructure|scientists?|machine learning|mlops|llm|nlp|computer vision|"
+    r"(?:data|business(?: systems?)?|security|risk|grc) analysts?|(?:database|network|cloud|systems?) administrators?|"
+    r"head of (?:data|ai|it)|director of (?:data|ai|it)|"
+    r"qa|quality assurance|product (?:manager|owner)|(?:project|program|delivery) manager|scrum master|agile coach|"
+    r"cyber\s?security|information security|compliance|grc|penetration tester|incident response|ciso|"
+    r"chief technology officer|cto)\b", re.IGNORECASE)
 # A title that names a technical word but is a go-to-market or customer-facing job ("Developer Marketing Manager",
 # "Customer Solutions Engineer", "GTM Engineer, Revenue Operations") is not what a technology search is about.
 _NON_TECHNICAL_TITLE = re.compile(
     r"\b(?:marketing|sales|account (?:executive|manager)|business development|sdr|content|brand|customer|recruit(?:er|ing)|"
-    r"talent|partnerships?|communications|public relations|gtm|go[- ]to[- ]market|revenue|pre-?sales)\b", re.IGNORECASE)
+    r"talent|partnerships?|communications|public relations|gtm|go[- ]to[- ]market|revenue|pre-?sales|"
+    r"mechanical|civil|chemical|structural|electrical|manufacturing|construction)\b", re.IGNORECASE)
 _OUTSIDE_CONFIRMED_POOLS = frozenset({"pakistan", "other"})
 
 
-def _relevance(posting: dict[str, Any]) -> int:
-    """0: a technical opening in (or not known to be outside) the confirmed US / LATAM pools; 1: a technical opening that
-    Research placed outside them; 2: anything else. Only used to order roles that tie on the opening's own page."""
+# A title that mixes technology with a business function, or names neither clearly ("Revenue Systems Manager",
+# "Solutions Consultant", "GTM Engineer"): the responsibilities decide, not the title.
+_HYBRID_TITLE = re.compile(
+    r"\b(?:engineers?|developers?|architects?|systems?|platform|solutions?|technical|technology|data|analytics|automation|"
+    r"integrations?|implementation|salesforce|crm|erp|it|product|operations)\b", re.IGNORECASE)
+# Functions a technology search never covers, whatever tools the description names.
+_NEVER_TITLE = re.compile(
+    r"\b(?:account (?:executive|manager)|business development|sdr|bdr|recruit(?:er|ing)|talent|sales representative|"
+    r"marketing manager|content|brand|communications|public relations|mechanical|civil|chemical|structural|electrical|"
+    r"manufacturing|construction)\b", re.IGNORECASE)
+# Legal and finance jobs, unless the title says the person builds software for them ("Engineer, Legal Systems").
+_OFFICE_TITLE = re.compile(r"\b(?:legal|counsel|paralegal|accountant|accounting)\b", re.IGNORECASE)
+_BUILDER_TITLE = re.compile(r"\b(?:engineers?|developers?|architects?)\b", re.IGNORECASE)
+
+# What the person in the role is asked to do. Each entry counts once, however often it appears.
+_TECHNICAL_WORK = tuple(re.compile(p, re.IGNORECASE) for p in (
+    r"\b(?:write|writing|ship|shipping|develop|developing)\b[^.]{0,40}\b(?:code|software|scripts?)\b",
+    r"\b(?:build|building|develop|developing|implement|implementing|maintain|maintaining|own|owning)\b[^.]{0,60}"
+    r"\b(?:apis?|services?|applications?|integrations?|pipelines?|infrastructure|microservices|data models?|"
+    r"automations?|architecture)\b",
+    r"\b(?:design|designing|architect|architecting)\b[^.]{0,50}\b(?:systems?|architecture|apis?|integrations?|schemas?|"
+    r"data models?|infrastructure)\b",
+    r"\b(?:rest(?:ful)? apis?|graphql|webhooks?|sdks?|middleware|etl|elt|data (?:pipelines?|warehous\w+|model\w*))\b",
+    r"\b(?:python|java|javascript|typescript|golang|sql|soql|apex|ruby|scala|kotlin|c\+\+|c#)(?![a-z])",
+    r"(?:\b(?:ci/cd|terraform|kubernetes|docker|ansible|infrastructure as code)\b)",
+    r"\b(?:debug|debugging|troubleshoot\w*)\b[^.]{0,50}\b(?:code|integrations?|technical|systems?|apis?|infrastructure)\b",
+    r"\b(?:machine learning|llms?|model training|inference)\b",
+    r"\b(?:vulnerabilit\w+|incident response|security controls?|penetration test\w*|threat model\w*)\b",
+    r"\b(?:test automation|automated tests?|unit tests?)\b",
+    r"\b(?:administer|administering|configure|configuring|customi[sz]e|customi[sz]ing)\b[^.]{0,50}"
+    r"\b(?:systems?|platform|salesforce|netsuite|servers?|networks?|databases?|crm|erp)\b",
+))
+_SELLING_WORK = tuple(re.compile(p, re.IGNORECASE) for p in (
+    r"\bquota\b", r"\bprospecting\b|\boutbound\b|\bcold (?:call|email)", r"\bclos(?:e|ing)\b[^.]{0,30}\bdeals?\b",
+    r"\bpipeline generation\b|\bgenerate pipeline\b|\bsales pipeline\b", r"\bupsell\w*|\brenewals?\b|\bcross-sell",
+    r"\b(?:revenue|sales) targets?\b|\bbookings\b", r"\bmarketing campaigns?\b|\bdemand generation\b|\blead generation\b",
+    r"\bsales cycles?\b|\bdiscovery calls?\b|\bproduct demo\w*",
+))
+# Sentences about the company's product say nothing about what this person does.
+_ABOUT_PRODUCT = re.compile(r"\b(?:our (?:platform|product|solution|software|company|customers)|is (?:a|the) (?:leading|"
+                            r"provider)|we (?:are|help|enable|empower|offer|provide))\b", re.IGNORECASE)
+
+
+def work_signals(description: Any) -> tuple[int, int]:
+    """(technical, selling) kinds of work a job description asks the person to do."""
+    text = " ".join(s for s in _SENTENCE.split(clean_text(description))
+                    if not _BOILERPLATE.search(s) and not _ABOUT_PRODUCT.search(s))
+    return (sum(1 for p in _TECHNICAL_WORK if p.search(text)),
+            sum(1 for p in _SELLING_WORK if p.search(text)))
+
+
+# This many kinds of technical work, and more of it than selling, make a hybrid role a technology role.
+_MIN_TECHNICAL_WORK = 3
+
+
+def is_relevant(posting: dict[str, Any]) -> bool:
+    """Whether this opening is one CSG recruits for: a technology role.
+
+    A clear technical title counts, unless its description asks for selling and no technical work. A mixed or
+    unclear title counts only when its responsibilities are mostly technical; without a description it does not."""
     title = clean_text(posting.get("title"))
-    if not _TECHNICAL_TITLE.search(title) or _NON_TECHNICAL_TITLE.search(title):
+    if _NEVER_TITLE.search(title) or (_OFFICE_TITLE.search(title) and not _BUILDER_TITLE.search(title)):
+        return False
+    technical, selling = work_signals(posting.get("description"))
+    if _TECHNICAL_TITLE.search(title) and not _NON_TECHNICAL_TITLE.search(title):
+        return not (selling >= 2 and selling > technical)
+    if not _HYBRID_TITLE.search(title):
+        return False
+    if re.search(r"\bsales\b", title, re.IGNORECASE) and selling:     # a sales job that carries a target stays one
+        return False
+    return technical >= _MIN_TECHNICAL_WORK and technical > selling
+
+
+def base_title(title: Any) -> str:
+    """A title without the place or team hung after it ("Account Executive - Los Angeles")."""
+    return re.split(r"\s+[-\u2013\u2014|]\s+|\s*\(", clean_text(title))[0].strip().lower()
+
+
+def irrelevant_titles(prospect: ImportedProspect) -> list[str]:
+    """Titles of this company's openings that no draft may be about."""
+    postings = [p for p in posting_pool(prospect) if _usable_posting(p)]
+    relevant = {base_title(p.get("title")) for p in postings if is_relevant(p)}
+    return sorted({t for p in postings if not is_relevant(p)
+                   if " " in (t := base_title(p.get("title"))) and t not in relevant})
+
+
+def _relevance(posting: dict[str, Any]) -> int:
+    """0: a technology opening in (or not known to be outside) the confirmed US / LATAM pools; 1: one that Research
+    placed outside them; 2: not a technology opening (never used, see ``build_roles``)."""
+    if not is_relevant(posting):
         return 2
     fit = clean_text(posting.get("delivery_fit")).lower()
     return 1 if fit in _OUTSIDE_CONFIRMED_POOLS else 0
 
 
-def _rank(posting: dict[str, Any], index: int) -> tuple[int, int, int, int, int]:
-    return (0 if posting.get("url_kind") == "job" else 1,
+def _rank(posting: dict[str, Any], index: int, focus: frozenset[str] = frozenset()) -> tuple[int, ...]:
+    return (0 if base_title(posting.get("title")) in focus else 1,
+            0 if posting.get("url_kind") == "job" else 1,
             _relevance(posting),
             0 if (posting.get("practice_area") or posting.get("practice_areas")) else 1,
             0 if clean_text(posting.get("description")) else 1,
             index)
 
 
-def build_roles(postings: list[Any], *, max_roles: int = MAX_ROLES, now: Optional[datetime] = None) -> list[Role]:
+def build_roles(postings: list[Any], *, max_roles: int = MAX_ROLES, now: Optional[datetime] = None,
+                focus: frozenset[str] = frozenset()) -> list[Role]:
     now = now or datetime.now(timezone.utc)
-    usable = [(i, p) for i, p in enumerate(postings or []) if _usable_posting(p)]
-    usable.sort(key=lambda pair: _rank(pair[1], pair[0]))
+    usable = [(i, p) for i, p in enumerate(postings or []) if _usable_posting(p) and is_relevant(p)]
+    usable.sort(key=lambda pair: _rank(pair[1], pair[0], focus))
     roles: list[Role] = []
     for _, p in usable:
         title = clean_text(p.get("title"))
@@ -381,7 +482,8 @@ def posting_pool(prospect: ImportedProspect) -> list[dict[str, Any]]:
 
 
 def build(prospect: ImportedProspect, *, max_roles: int = MAX_ROLES, now: Optional[datetime] = None) -> FactSheet:
-    """The fact sheet for ``prospect``. Pure: the same prospect always gives the same sheet."""
+    """The fact sheet for ``prospect``. Pure: the same prospect always gives the same sheet. Verified facts only."""
+    prospect = verified.view(prospect)
     raw = prospect.raw_prospect or {}
     company_raw = raw.get("company") if isinstance(raw.get("company"), dict) else {}
     weak = bool(prospect.needs_evidence_review)
@@ -415,11 +517,17 @@ def build(prospect: ImportedProspect, *, max_roles: int = MAX_ROLES, now: Option
         if size:
             add(f"Headcount: {size} employees", "company profile")
 
-    roles = build_roles(posting_pool(prospect), max_roles=max_roles, now=now)
+    pool = posting_pool(prospect)
+    focus = frozenset(raw.get(verified.ROLE_FOCUS) or ())
+    roles = build_roles(pool, max_roles=max_roles, now=now, focus=focus)
     sheet.roles = roles
+    if roles and base_title(roles[0].title) in focus:
+        sheet.analyst_notes.append(f"Qualification picked the opening {roles[0].id} as the best entry point.")
+    # Openings CSG does not recruit for are no reason to write: their count and tools are left out too.
+    sheet.other_openings = none_relevant = not roles and any(_usable_posting(p) for p in pool)
     intel = (company_raw.get("research_outcomes") or {}).get("_job_intelligence") if isinstance(
         company_raw.get("research_outcomes"), dict) else None
-    if isinstance(intel, dict):
+    if isinstance(intel, dict) and not none_relevant:
         count = intel.get("open_roles")
         if isinstance(count, int) and count > 0:
             add(f"{count} open role{'s' if count != 1 else ''} found on the company's own job sources", "job postings")

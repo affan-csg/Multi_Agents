@@ -1,9 +1,9 @@
 /**
- * What a reader is told about a researched field: Verified, or Not Found.
+ * What a reader is told about a researched field: Verified, Unverified or Not Found.
  *
- * A value research returned is shown as Verified however it was established,
- * including one kept only as a candidate on its field. A field with no value is
- * Not Found; nothing is filled in for it. Display only: the stored status is
+ * Verified only when the API says the accepted value's evidence supports it
+ * (`field_support`). Anything else with a value, including a candidate kept on
+ * its field, is Unverified. A field with no value is Not Found. Display only: the stored status is
  * what scoring and the hand-off keep reading.
  */
 import type { OutcomeCandidate } from "../../agents/research";
@@ -15,7 +15,7 @@ export interface FieldOutcome {
   discovery_hint?: string;
 }
 
-export type FieldLabel = "Verified" | "Not Found" | "Not applicable";
+export type FieldLabel = "Verified" | "Unverified" | "Not Found" | "Not applicable";
 
 export interface FieldDisplay {
   label: FieldLabel;
@@ -44,14 +44,14 @@ export function candidateText(value: unknown): string | null {
   return null;
 }
 
-export function describeField(outcome?: FieldOutcome | null): FieldDisplay {
+export function describeField(outcome?: FieldOutcome | null, supported = false): FieldDisplay {
   const status = outcome?.status;
   if (status === "not_applicable") return { label: "Not applicable", text: null };
-  if (status && STORED.has(status)) return { label: "Verified", text: null };
+  if (status && STORED.has(status)) return { label: supported ? "Verified" : "Unverified", text: null };
   const candidate = outcome?.candidate;
   const text = (candidate?.shape_valid === false ? null : candidateText(candidate?.value))
     ?? candidateText(outcome?.discovery_hint);
-  return text ? { label: "Verified", text } : { label: "Not Found", text: null };
+  return text ? { label: "Unverified", text } : { label: "Not Found", text: null };
 }
 
 /** The first of these depth fields that holds an accepted value, shown when the headline field is empty. */

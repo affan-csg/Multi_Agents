@@ -84,7 +84,7 @@ def test_internal_scoring_never_reaches_the_prompt(monkeypatch):
     draft(p=prospect(pain_summary="Hiring hard for platform roles."))
     prompt = m.prompts[0]
     assert "Scored 91" not in prompt and "heavy hiring" not in prompt and "91" not in prompt.split("# FACT SHEET")[1].split("# WHAT")[0]
-    assert "ANALYST NOTES" in prompt and "do NOT quote" in prompt and "Hiring hard for platform roles." in prompt
+    assert "Hiring hard for platform roles." not in prompt
 
 
 def test_only_confirmed_csg_claims_are_shown_to_the_model(monkeypatch):
@@ -180,11 +180,11 @@ def test_the_older_subject_body_format_is_still_accepted(monkeypatch):
     assert d.subject == "Platform hiring at Northwind" and d.body.count("Hi Dana,") == 1 and d.quality.ok
 
 
-def test_personalized_from_keeps_its_meaning(monkeypatch):
+def test_research_notes_are_never_the_source_of_a_draft(monkeypatch):
     Model(monkeypatch, answer())
-    assert draft(p=prospect(pain_summary="x")).personalized_from == "pain_summary"
+    assert draft(p=prospect(pain_summary="x")).personalized_from == "research_data"
     Model(monkeypatch, answer())
-    assert draft(p=prospect(recommended_angle="y")).personalized_from == "recommended_angle"
+    assert draft(p=prospect(recommended_angle="y")).personalized_from == "research_data"
 
 
 # --- failures behave exactly as in Phase 0 ----------------------------------------------------------------------

@@ -315,7 +315,7 @@ def test_a_page_that_is_gone_keeps_the_value_and_says_so(url):
     subject = cited(url)
     asyncio.run(source_links.check(subject, reader=Reader({url: 404})))
     entry = dossier._field_entry(subject, "services")
-    assert entry["status_label"] == found_values.VERIFIED and entry["source_url"] == url
+    assert entry["value"] and entry["source_url"] == url
     assert entry["source_link_broken"] and "the cited page no longer opens" in entry["display"]
     assert subject.research_evidence[0]["source_url"] == url       # nothing is deleted
 

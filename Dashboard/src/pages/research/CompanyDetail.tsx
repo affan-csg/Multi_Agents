@@ -12,8 +12,8 @@ import { jobDiscoveryView, unknownAtsChip, type JobDiscoveryInput } from "../../
 import { companyTypeLabel } from "./companyType";
 import { acceptedDepthValue, describeField } from "./fieldGaps";
 
-function provenanceTitle(p: ProvenanceValue<unknown>): string {
-  const parts = ["Verified"];
+function provenanceTitle(p: ProvenanceValue<unknown>, supported?: boolean): string {
+  const parts = [supported ? "Verified" : "Unverified"];
   if (p.fetched_at) parts.push(`Researched: ${new Date(p.fetched_at).toLocaleDateString()}`);
   if (p.url) parts.push(p.url);
   return parts.join(" | ");
@@ -48,23 +48,25 @@ function Fact({ icon, label, title, tone, children }: {
 }
 
 /** The headline field holds no value: show one found elsewhere in the research, or Not Found. */
-function GapFact({ icon, label, outcome, depth, depthLabel }: {
+function GapFact({ icon, label, outcome, depth, depthLabel, support }: {
   icon: IconName;
   label: string;
   outcome?: Outcome;
   depth?: { name: string; text: string } | null;
   depthLabel?: string;
+  support?: Record<string, boolean>;
 }) {
   if (depth) {
+    const checked = support?.[depth.name] ? "Verified" : "Unverified";
     return (
-      <Fact icon={icon} label={label} title={`${label}: ${depthLabel ?? depth.name}, Verified`}>
+      <Fact icon={icon} label={label} title={`${label}: ${depthLabel ?? depth.name}, ${checked}`}>
         {depth.text}<span className="fact-hint"> ({depthLabel ?? depth.name})</span>
       </Fact>
     );
   }
   const shown = describeField(outcome);
   if (shown.text) {
-    return <Fact icon={icon} label={label} title={`${label}: Verified`}>{shown.text}</Fact>;
+    return <Fact icon={icon} label={label} title={`${label}: ${shown.label}`}>{shown.text}</Fact>;
   }
   const missing = shown.label === "Not applicable" ? shown.label : "Not Found";
   return <Fact icon={icon} label={label} title={`${label}: ${missing}`} tone="gap">{missing}</Fact>;
@@ -99,6 +101,8 @@ export function CompanyDetail({ runId, domain, busy, onBack, onQualify, onContac
 
   const { company, score, qualification, qualification_attempt: qualAttempt, contacts, postings } = detail;
   const discovery = detail.contact_discovery;
+  // Absent from an older Research: nothing is then called Verified.
+  const support = detail.field_support ?? {};
   // The API lists only postings confirmed current; the ledger says how discovery concluded and what else it kept.
   const jobInput: JobDiscoveryInput = {
     hiring_signal: company.hiring_signal,
@@ -140,7 +144,7 @@ export function CompanyDetail({ runId, domain, busy, onBack, onQualify, onContac
                 </span>
               )}
               {company.industry && (
-                <span className="meta-chip" title="Industry: Verified">
+                <span className="meta-chip" title={`Industry: ${support.industry ? "Verified" : "Unverified"}`}>
                   {company.industry}
                 </span>
               )}
@@ -170,7 +174,7 @@ export function CompanyDetail({ runId, domain, busy, onBack, onQualify, onContac
 
           <dl className="fact-grid">
             {company.employee_count ? (
-              <Fact icon="users" label="Employees" title={provenanceTitle(company.employee_count)}>
+              <Fact icon="users" label="Employees" title={provenanceTitle(company.employee_count, support.employee_range)}>
                 {sizeText(company.employee_count)}
                 {company.employee_count.range && <span className="fact-hint"> (stated band)</span>}
               </Fact>
@@ -178,42 +182,42 @@ export function CompanyDetail({ runId, domain, busy, onBack, onQualify, onContac
               <GapFact icon="users" label="Employees" outcome={company.research_outcomes?.employee_range} />
             )}
             {company.revenue?.value ? (
-              <Fact icon="briefcase" label="Revenue" title={provenanceTitle(company.revenue)}>
+              <Fact icon="briefcase" label="Revenue" title={provenanceTitle(company.revenue, support.revenue)}>
                 {company.revenue.value}
               </Fact>
             ) : (
               <GapFact
                 icon="briefcase" label="Revenue" outcome={company.research_outcomes?.revenue}
-                depth={acceptedDepthValue(company.research_outcomes, ["arr"])} depthLabel="annual recurring revenue"
+                depth={acceptedDepthValue(company.research_outcomes, ["arr"])} depthLabel="annual recurring revenue" support={support}
               />
             )}
             {company.funding?.value ? (
-              <Fact icon="chart" label="Funding" title={provenanceTitle(company.funding)}>
+              <Fact icon="chart" label="Funding" title={provenanceTitle(company.funding, support.funding)}>
                 {company.funding.value}
               </Fact>
             ) : (
               <GapFact
                 icon="chart" label="Funding" outcome={company.research_outcomes?.funding}
-                depth={acceptedDepthValue(company.research_outcomes, ["total_funding", "funding_rounds"])}
+                depth={acceptedDepthValue(company.research_outcomes, ["total_funding", "funding_rounds"])} support={support}
                 depthLabel="total raised"
               />
             )}
             {company.headquarters && identityValue(company.headquarters) ? (
-              <Fact icon="pin" label="Headquarters" title={provenanceTitle(company.headquarters)}>
+              <Fact icon="pin" label="Headquarters" title={provenanceTitle(company.headquarters, support.headquarters)}>
                 {identityValue(company.headquarters)}
               </Fact>
             ) : (
               <GapFact icon="pin" label="Headquarters" outcome={company.research_outcomes?.headquarters} />
             )}
             {company.company_type && identityValue(company.company_type) ? (
-              <Fact icon="building" label="Type" title={provenanceTitle(company.company_type)}>
+              <Fact icon="building" label="Type" title={provenanceTitle(company.company_type, support.company_classification)}>
                 {companyTypeLabel(identityValue(company.company_type))}
               </Fact>
             ) : (
               <GapFact icon="building" label="Type" outcome={company.research_outcomes?.company_classification} />
             )}
             {company.business_category && identityValue(company.business_category) ? (
-              <Fact icon="target" label="Category" title={provenanceTitle(company.business_category)}>
+              <Fact icon="target" label="Category" title={provenanceTitle(company.business_category, support.business_category)}>
                 {identityValue(company.business_category)}
               </Fact>
             ) : (
@@ -223,7 +227,7 @@ export function CompanyDetail({ runId, domain, busy, onBack, onQualify, onContac
 
           <CompanyLinks
             website={identityValue(company.website)}
-            websiteTitle={company.website ? provenanceTitle(company.website) : undefined}
+            websiteTitle={company.website ? provenanceTitle(company.website, support.official_website) : undefined}
             careersUrl={company.careers_url}
             outcomes={company.research_outcomes}
           />
@@ -258,6 +262,7 @@ export function CompanyDetail({ runId, domain, busy, onBack, onQualify, onContac
       <ResearchAssessmentPanel
         assessment={detail.research_assessment}
         outcomes={company.research_outcomes}
+        support={support}
         researchEvidence={company.research_evidence}
       />
 
