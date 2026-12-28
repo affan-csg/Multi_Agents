@@ -230,8 +230,8 @@ def test_a_request_asks_for_a_count_or_a_tier_never_both():
     assert DiscoverRequest(auto_qualify_top=0).auto_qualify_top == 0          # an explicit zero still means "skip"
     with pytest.raises(ValidationError):
         DiscoverRequest(auto_qualify_top=10, auto_qualify_tiers="A")
-    with pytest.raises(ValidationError):
-        DiscoverRequest(auto_qualify_top=0, auto_qualify_tiers="AB")
+    later = DiscoverRequest(auto_qualify_top=0, auto_qualify_tiers="AB")      # zero beside a tier: choose later
+    assert later.auto_qualify_top == 0 and later.auto_qualify_tiers == "AB"
     for bad in ("B", "a", "C", "abc", "BC", "ALL"):
         with pytest.raises(ValidationError):
             DiscoverRequest(auto_qualify_tiers=bad)
@@ -244,7 +244,7 @@ def test_a_stored_request_without_a_tier_still_loads():
     assert DiscoverRequest.model_validate(DiscoverRequest(auto_qualify_tiers="A").model_dump()).auto_qualify_tiers == "A"
 
 
-@pytest.mark.parametrize("top,tiers", [(5, "A"), (0, "AB")])
+@pytest.mark.parametrize("top,tiers", [(5, "A"), (1, "AB")])
 def test_the_pipeline_refuses_both_before_anything_is_spent(top, tiers):
     with pytest.raises(DiscoveryError):
         asyncio.run(discover.run_discovery(load_config(), auto_qualify_top=top, auto_qualify_tiers=tiers))
@@ -493,8 +493,7 @@ def test_the_abc_request_is_accepted_and_survives_a_stored_job():
         DiscoverRequest(auto_qualify_tiers="ABC").model_dump()).auto_qualify_tiers == "ABC"
     with pytest.raises(ValidationError):
         DiscoverRequest(auto_qualify_top=10, auto_qualify_tiers="ABC")       # still a count or a tier, never both
-    with pytest.raises(ValidationError):
-        DiscoverRequest(auto_qualify_top=0, auto_qualify_tiers="ABC")
+    assert DiscoverRequest(auto_qualify_top=0, auto_qualify_tiers="ABC").auto_qualify_tiers == "ABC"   # choose later
 
 
 def test_the_pipeline_refuses_a_count_beside_abc_before_anything_is_spent():

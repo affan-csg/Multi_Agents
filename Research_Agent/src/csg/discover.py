@@ -1324,7 +1324,7 @@ async def run_discovery(
         # Before anything is spent: a count and a tier are two ways to choose, never both.
         if auto_qualify_tiers not in handoff.TIER_MODES:
             raise DiscoveryError(f"auto_qualify_tiers must be one of {sorted(handoff.TIER_MODES)}, not {auto_qualify_tiers!r}")
-        if auto_qualify_top is not None:
+        if auto_qualify_top:          # 0 beside a tier means "remember the tiers, stop after scoring"
             raise DiscoveryError("choose either a Top N count or a tier selection (auto_qualify_tiers), not both")
     region = cfg.resolve_region(region)
     rid = run_id or datetime.now().strftime("disc-%Y%m%d-%H%M%S")
@@ -1605,7 +1605,11 @@ async def run_discovery(
         # None falls through to auto_pipeline's configured default cap.
         top_n = auto_qualify_top if auto_qualify_top is not None else (cfg.auto_qualify_top_n if auto_pipeline else 0)
         stats.auto_qualify_tiers = auto_qualify_tiers
-        if top_n or auto_qualify_tiers:
+        # Kept for a later "continue this run" (csg.advance): the tiers asked for, or Tier A/B for a count.
+        chosen_tiers = auto_qualify_tiers or ("AB" if auto_qualify_top else None)
+        if chosen_tiers:
+            handoff.record_run_tiers(conn, rid, chosen_tiers, checkpoint_save)
+        if auto_qualify_top != 0 and (top_n or auto_qualify_tiers):
             await _call_with_compatible_kwargs(
                 _auto_qualify_and_contact,
                 conn, rid, top_n, stats, on_progress,
@@ -1767,6 +1771,7 @@ async def _auto_qualify_and_contact(
     checkpoint_load: Optional[Callable[[str], Optional[dict[str, Any]]]] = None,
     checkpoint_save: Optional[Callable[[str, str, dict[str, Any]], bool]] = None,
     tiers: Optional[str] = None,
+    limit: Optional[int] = None,
 ) -> None:
     """Qualify + find contacts for the top `top_n` Tier A/B scored companies
     -- see run_discovery's docstring.
@@ -1808,7 +1813,7 @@ async def _auto_qualify_and_contact(
         stats.auto_qualify_top_n = 0
         stats.auto_qualify_skipped_tier = 0
         return
-    selection = handoff.select_run(conn, run_id, top_n, recorded=recorded, tiers=tiers)
+    selection = handoff.select_run(conn, run_id, top_n, recorded=recorded, tiers=tiers, limit=limit)
     # Record it once, before anything is spent on it, and use what is recorded:
     # if another writer got there first, theirs stands (see handoff.record_or_adopt).
     # A selection that cannot be recorded is never handed to Outreach.
@@ -1843,6 +1848,8 @@ async def _auto_qualify_and_contact(
         if on_progress:
             on_progress("qualify", done, total, domain)
 
+    if selection.tiers:            # a recorded tier selection decides what Outreach is asked to admit
+        stats.auto_qualify_tiers = selection.tiers
     # qualify_run keeps to Tier A/B unless told otherwise; a selected Tier C company ("ABC") must be let through.
     # Only when the selection holds one, so every other selection calls it exactly as before.
     wider = {"tiers": list(handoff.SELECTABLE_TIERS)} if any(r.get("tier") == "C" for r in selection.selected) else {}
@@ -1976,6 +1983,7 @@ async def _handoff_to_outreach(
     checkpoint_load: Optional[Callable[[str], Optional[dict[str, Any]]]] = None,
     checkpoint_save: Optional[Callable[[str, str, dict[str, Any]], bool]] = None,
     ensure_owned: Optional[Callable[[], None]] = None,
+    attempt_id: Optional[str] = None,
 ) -> None:
     """Pull this run's freshly-qualified Tier A/B prospects into the Outreach
     Agent and draft a campaign for them -- the automatic Research -> Outreach
@@ -2024,7 +2032,7 @@ async def _handoff_to_outreach(
         result = run_handoff_import(
             client, run_id=run_id, selected=selected, tiers=handoff_tiers,
             campaign_name=_campaign_name(run_id, stats, len(selected)),
-            on_progress=on_progress, ensure_owned=ensure_owned,
+            on_progress=on_progress, ensure_owned=ensure_owned, attempt_id=attempt_id,
         )
         stats.outreach = result
         if result.get("status") == "complete":
@@ -2058,6 +2066,7 @@ async def _handoff_to_outreach(
 def run_handoff_import(
     client: Any, *, run_id: str, selected: list[str], tiers: list[str], campaign_name: str,
     on_progress: Optional[ProgressFn] = None, ensure_owned: Optional[Callable[[], None]] = None,
+    attempt_id: Optional[str] = None,
 ) -> dict[str, Any]:
     """Import this run's selected companies into their one deterministic hand-off
     campaign and reconcile it, with bounded retries. Returns the ``stats.outreach``
@@ -2123,7 +2132,8 @@ def run_handoff_import(
         try:
             imported = _call_with_compatible_kwargs(
                 client.import_prospects, run_id, tiers=tiers,
-                idempotency_key=f"research-handoff-import:{run_id}:{attempt}",
+                idempotency_key=f"research-handoff-import:{run_id}:{attempt}"
+                                + (f":{attempt_id}" if attempt_id else ""),
                 domains=selected, campaign_id=campaign_id,
             )
         except Exception as exc:

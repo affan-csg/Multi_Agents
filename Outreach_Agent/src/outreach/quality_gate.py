@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from typing import Any, Iterable, Optional
 
+from . import llm
 from . import db, draft_quality, draft_review, recipients, verified
 from .config import Config
 from .models import OutreachItem
@@ -84,7 +85,8 @@ def settle_campaign(conn: Any, cfg: Config, campaign_id: str, *, item_ids: Optio
             if redraft and report.unresolved():
                 history = db.events_by_item(conn, [item.item_id], event_type=draft_quality.QUALITY_EVENT).get(item.item_id, [])
                 if _may_redraft(item, recorded, history):
-                    drafted = _redraft(cfg, item, recipients.for_item(prospect, item), others, recorded)
+                    with llm.campaign_context(conn, campaign_id):
+                        drafted = _redraft(cfg, item, recipients.for_item(prospect, item), others, recorded)
                     # kept only when the SAME checker scores it strictly better: a rewrite never wins by a looser rule
                     if drafted is not None and drafted.quality.score < report.score:
                         db.update_item_fields(conn, item.item_id, subject=drafted.subject, body=drafted.body,

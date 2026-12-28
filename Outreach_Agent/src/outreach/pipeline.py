@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Callable, Optional
 
+from . import llm
 from . import db, draft_quality, draft_review, recipients, verified
 from .channels import SendError, send as send_via_channel, sender_identity
 from .config import Config
@@ -62,7 +63,8 @@ def _draft_for_review(conn: SupabaseConn, cfg: Config, item, prospect) -> str:
     email they had read, so sending text nobody has seen would send an email no human approved. Returns what Send reports.
     """
     siblings = draft_quality.siblings_for(conn, item.campaign_id, exclude_item_id=item.item_id)
-    draft = draft_message(cfg, prospect, siblings=siblings)
+    with llm.campaign_context(conn, item.campaign_id):
+        draft = draft_message(cfg, prospect, siblings=siblings)
     db.update_item_fields(conn, item.item_id, subject=draft.subject, body=draft.body,
                           personalized_from=draft.personalized_from, to_email=prospect.contact_email)
     from .learning import snapshots as lifecycle

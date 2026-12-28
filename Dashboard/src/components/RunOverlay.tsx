@@ -14,6 +14,7 @@ const KIND_LABEL: Record<string, string> = {
   discover: "Discovering companies",
   qualify: "Qualifying prospects",
   contacts: "Finding contacts",
+  advance: "Continuing the run",
   import: "Importing prospects",
   send: "Sending outreach",
 };
@@ -22,6 +23,7 @@ const KIND_SUB: Record<string, string> = {
   discover: "Searching the region, researching firmographics, and scoring against the ICP.",
   qualify: "Summarizing pain points and outreach angles with the LLM.",
   contacts: "Looking up decision-makers via Hunter.io.",
+  advance: "Qualifying, finding contacts and creating the campaign. Research is not repeated.",
   import: "Pulling qualified prospects from the Research Agent.",
   send: "Drafting and sending personalized email to each prospect.",
 };

@@ -1595,11 +1595,12 @@ def revise_item(item_id: str, req: ReviseRequest) -> dict[str, Any]:
         combined_ctx = learning_context_for(conn, cfg, prospect, purpose="revise", item_id=item_id,
                                             campaign_id=item.campaign_id)
         try:
-            draft = personalize.revise_message(
-                cfg, prospect, current_subject=item.subject, current_body=item.body,
-                instruction=req.instruction, learning_context=combined_ctx,
-                siblings=draft_quality.siblings_for(conn, item.campaign_id, exclude_item_id=item_id),
-            )
+            with llm.campaign_context(conn, item.campaign_id):
+                draft = personalize.revise_message(
+                    cfg, prospect, current_subject=item.subject, current_body=item.body,
+                    instruction=req.instruction, learning_context=combined_ctx,
+                    siblings=draft_quality.siblings_for(conn, item.campaign_id, exclude_item_id=item_id),
+                )
         except RuntimeError as exc:
             # The revision failed: the draft is untouched. Keep the reason on the item's trail.
             failure = llm.last_failure()
@@ -1977,9 +1978,10 @@ def redraft_item(item_id: str) -> dict[str, Any]:
                                             campaign_id=item.campaign_id)
         before_subject, before_body = item.subject, item.body
         avoid, previous = _redraft_context(conn, item)
-        draft = personalize.draft_message(
-            cfg, prospect, learning_context=combined_ctx, avoid=avoid, previous=previous,
-            siblings=draft_quality.siblings_for(conn, item.campaign_id, exclude_item_id=item_id))
+        with llm.campaign_context(conn, item.campaign_id):
+            draft = personalize.draft_message(
+                cfg, prospect, learning_context=combined_ctx, avoid=avoid, previous=previous,
+                siblings=draft_quality.siblings_for(conn, item.campaign_id, exclude_item_id=item_id))
         if _keeps_existing_draft(item, draft):
             # Failed redraft: the previous subject, body and source stay exactly as they were; only the reason
             # is recorded (event) and returned. Stage safeguards are unchanged (nothing is approved or promoted).
@@ -2064,10 +2066,11 @@ def redraft_generic_items(campaign_id: str) -> dict[str, Any]:
                 continue
             before_subject, before_body = item.subject, item.body
             avoid, previous = _redraft_context(conn, item)
-            draft = personalize.draft_message(
-                cfg, prospect, learning_context=context_builder.for_prospect(prospect, item_id=item.item_id),
-                avoid=avoid, previous=previous,
-                siblings=draft_quality.siblings_for(conn, item.campaign_id, exclude_item_id=item.item_id))
+            with llm.campaign_context(conn, item.campaign_id):
+                draft = personalize.draft_message(
+                    cfg, prospect, learning_context=context_builder.for_prospect(prospect, item_id=item.item_id),
+                    avoid=avoid, previous=previous,
+                    siblings=draft_quality.siblings_for(conn, item.campaign_id, exclude_item_id=item.item_id))
             if _keeps_existing_draft(item, draft):
                 # Failed redraft: leave this item's text exactly as it was; record why.
                 draft_review.record_draft_failure(conn, item.item_id, draft.failure, source="redraft_generic",

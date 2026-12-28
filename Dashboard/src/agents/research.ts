@@ -191,7 +191,7 @@ export interface DiscoverRequest {
 
 export interface JobSnapshot {
   job_id: string;
-  kind: "discover" | "qualify" | "contacts";
+  kind: "discover" | "qualify" | "contacts" | "advance";
   run_id: string | null;
   status: "pending" | "running" | "done" | "error" | "cancelled" | "quota_blocked";
   done: number;
@@ -1190,7 +1190,26 @@ export const researchApi = {
       body: JSON.stringify({ domain, reason }),
     }),
 
-  startQualify: (runId: string, tiers: string[], force = false, domains?: string[]) =>
+  /** Whether there is anything to continue (read-only, no company record read). */
+  advanceOverview: (runId: string) =>
+    req<AdvanceOverview>(`/runs/${encodeURIComponent(runId)}/advance?summary=true`),
+
+  /** What continuing a run would select (read-only). Without tiers, the run's own choice is used. */
+  advancePlan: (runId: string, tiers?: AdvanceTiers, limit?: number) => {
+    const p = new URLSearchParams();
+    if (tiers) p.set("tiers", tiers);
+    if (limit) p.set("limit", String(limit));
+    return req<AdvancePlan>(`/runs/${encodeURIComponent(runId)}/advance${p.size ? `?${p}` : ""}`);
+  },
+
+  /** Qualify, find contacts and create the campaign for a finished run, without repeating research. */
+  startAdvance: (runId: string, tiers?: AdvanceTiers, limit?: number) =>
+    req<{ job_id: string; companies: number }>(`/runs/${encodeURIComponent(runId)}/advance`, {
+      method: "POST",
+      body: JSON.stringify({ tiers: tiers ?? null, limit: limit ?? null }),
+    }),
+
+  startQualify: (runId: string, tiers: string[] | null, force = false, domains?: string[]) =>
     req<{ job_id: string | null; message?: string; provider?: string; companies?: number }>(
       `/runs/${runId}/qualify`,
       { method: "POST", body: JSON.stringify({ tiers, force, domains: domains ?? null }) },
@@ -1216,7 +1235,7 @@ export const researchApi = {
       body: JSON.stringify({ domains, approved_searches: approvedSearches }),
     }),
 
-  startContacts: (runId: string, tiers: string[], force = false, domains?: string[]) =>
+  startContacts: (runId: string, tiers: string[] | null, force = false, domains?: string[]) =>
     req<{ job_id: string | null; message?: string; companies?: number }>(`/runs/${runId}/contacts`, {
       method: "POST",
       body: JSON.stringify({ tiers, force, domains: domains ?? null }),
@@ -1340,3 +1359,30 @@ export const researchApi = {
     return ws;
   },
 };
+
+export type AdvanceTiers = "A" | "AB" | "ABC";
+
+export interface AdvanceOverview {
+  run_id: string;
+  original_tiers: AdvanceTiers | null;
+  recorded: boolean;
+  /** Companies in the recorded selection; 0 while none is recorded. */
+  selected: number;
+  available: { A: number; B: number; C: number };
+}
+
+/** What continuing a finished run would do (GET /runs/{id}/advance). */
+export interface AdvancePlan {
+  run_id: string;
+  original_tiers: AdvanceTiers | null;
+  recorded: boolean;
+  tiers: AdvanceTiers | null;
+  limit: number | null;
+  available: { A: number; B: number; C: number };
+  unresearched: number;
+  needs_tiers: boolean;
+  companies: Array<{ domain: string; name: string | null; tier: string | null; score: number | null; qualified: boolean; has_contact: boolean }>;
+  to_qualify: number;
+  max_hunter_searches: number;
+  hunter: { monthly_limit: number; used_this_month: number | null; remaining: number | null } | null;
+}

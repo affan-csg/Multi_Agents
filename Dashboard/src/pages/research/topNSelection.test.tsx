@@ -198,9 +198,9 @@ describe("the Top N selector", () => {
   });
 
   it("is locked while a run is going", () => {
-    expect(render("custom", "25", true).match(/disabled=""/g)?.length).toBe(5);       // four cards and the number
-    expect(render("tier_a", "25", true).match(/disabled=""/g)?.length).toBe(4);
-    expect(render("tier_abc", "25", true).match(/disabled=""/g)?.length).toBe(4);
+    expect(render("custom", "25", true).match(/disabled=""/g)?.length).toBe(6);       // four cards, the number, "choose later"
+    expect(render("tier_a", "25", true).match(/disabled=""/g)?.length).toBe(5);
+    expect(render("tier_abc", "25", true).match(/disabled=""/g)?.length).toBe(5);
   });
 
   it("picking a card switches to exactly that mode and the field edits the count", () => {
@@ -214,5 +214,14 @@ describe("the Top N selector", () => {
     const [field] = findAll(tree, (el) => el.type === "input");
     (field.props as { onChange: (e: { target: { value: string } }) => void }).onChange({ target: { value: "40" } });
     expect(onTopN).toHaveBeenCalledWith("40");
+  });
+});
+
+describe("choosing who advances later", () => {
+  it("sends Top N 0 with the tiers to remember; a custom count means Tier A/B", () => {
+    expect(selectionRequest("tier_a", "25", true)).toEqual({ auto_qualify_top: 0, auto_qualify_tiers: "A" });
+    expect(selectionRequest("tier_ab", "", true)).toEqual({ auto_qualify_top: 0, auto_qualify_tiers: "AB" });
+    expect(selectionRequest("tier_abc", "", true)).toEqual({ auto_qualify_top: 0, auto_qualify_tiers: "ABC" });
+    expect(selectionRequest("custom", "7", true)).toEqual({ auto_qualify_top: 0, auto_qualify_tiers: "AB" });
   });
 });

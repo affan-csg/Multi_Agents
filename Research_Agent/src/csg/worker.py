@@ -110,6 +110,9 @@ def _dispatch(row: dict[str, Any]) -> None:
     elif row["kind"] == "qualify":
         runner = research_api._run_qualify_retry_job
         args = (job, row["run_id"])
+    elif row["kind"] == "advance":
+        runner = research_api._run_advance_job
+        args = (job, row["run_id"], research_api.AdvanceRequest.model_validate(payload))
     elif row["kind"] == "contacts":
         runner = research_api._run_contacts_job
         request = research_api.ContactsRequest.model_validate(payload)

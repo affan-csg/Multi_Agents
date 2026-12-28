@@ -5,11 +5,13 @@ interface Props {
   topN: string;
   onMode: (mode: TopNMode) => void;
   onTopN: (value: string) => void;
+  later?: boolean;
+  onLater?: (later: boolean) => void;
   disabled: boolean;
 }
 
 /** The four ways to choose who advances, as one choice: a custom number, every Tier A, A + B, or A + B + C. */
-export function TopNSelector({ mode, topN, onMode, onTopN, disabled }: Props) {
+export function TopNSelector({ mode, topN, onMode, onTopN, later = false, onLater, disabled }: Props) {
   return (
     <div className="field-group field-group--wide">
       <label id="top-n-label">Top N to qualify + find contacts</label>
@@ -32,7 +34,7 @@ export function TopNSelector({ mode, topN, onMode, onTopN, disabled }: Props) {
           </button>
         ))}
       </div>
-      {mode === "custom" && (
+      {mode === "custom" && !later && (
         <input
           id="top-n"
           aria-label="Top N"
@@ -45,6 +47,10 @@ export function TopNSelector({ mode, topN, onMode, onTopN, disabled }: Props) {
           disabled={disabled}
         />
       )}
+      <label className="topn-refill-approve" style={{ marginTop: 10 }}>
+        <input type="checkbox" checked={later} onChange={(e) => onLater?.(e.target.checked)} disabled={disabled} />
+        Stop after scoring (Top N = 0). I will continue the run later from Companies; this tier choice is remembered.
+      </label>
       <p className="hint top-n-selected" style={{ marginTop: 8 }}>
         <strong>Selected: {selectionLabel(mode, topN)}</strong>
       </p>

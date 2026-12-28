@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import uuid
 from pathlib import Path
 from typing import Optional
 
@@ -24,6 +25,7 @@ from rich.table import Table
 from . import (contacts as contacts_mod, db, discover as discover_mod, export, handoff, js_render as js_render_mod,
                page_confirmation, pipeline, qualify as qualify_mod, re_research as re_research_mod,
                redetect as redetect_mod, rescore as rescore_mod, snapshots, source_access as source_access_mod)
+from . import advance as advance_mod
 from .http import Fetcher
 from .config import load_config
 from .discovery import DiscoveryError, research as research_mod
@@ -609,6 +611,51 @@ def select_top(
         conn.close()
 
 
+@app.command("advance")
+def advance_cmd(
+    run_id: str = typer.Argument(..., help="A finished research run_id"),
+    tiers: Optional[str] = typer.Option(None, "--tiers", help="A, AB or ABC (default: the run's original choice)"),
+    limit: Optional[int] = typer.Option(None, "--limit", help="At most this many companies, best score first"),
+    apply: bool = typer.Option(False, "--apply", help="Do it; without this, only the plan is shown"),
+) -> None:
+    """Continue a run that stopped after scoring: select, qualify, find contacts, hand off. No research is repeated.
+
+    A dry run unless --apply. With --apply it spends Gemini and Hunter credits, and Outreach drafts one email per
+    new card (nothing is approved or sent). A run records its selection once."""
+    conn = db.connect()
+    try:
+        try:
+            current = advance_mod.plan(conn, run_id, tiers.upper() if tiers else None, limit)
+        except (advance_mod.AdvanceError, handoff.SelectionReadError) as exc:
+            console.print(f"[red]{exc}[/red]")
+            raise typer.Exit(1)
+        console.print(f"run {run_id}: original tiers {current['original_tiers'] or 'not recorded'}; "
+                      f"scored per tier {current['available']}")
+        if current["unresearched"]:
+            console.print(f"[yellow]{current['unresearched']} companies are not researched yet[/yellow] and cannot be "
+                          "selected")
+        if current["needs_tiers"]:
+            console.print("choose them with [bold]--tiers A|AB|ABC[/bold]")
+            raise typer.Exit(1)
+        for i, c in enumerate(current["companies"], 1):
+            console.print(f"  {i:>2}. {c['tier']} {c['score']}  {c['domain']}")
+        console.print(f"tiers {current['tiers']}: {len(current['companies'])} companies, {current['to_qualify']} to "
+                      f"qualify, up to {current['max_hunter_searches']} Hunter searches"
+                      + (" (selection already recorded)" if current["recorded"] else ""))
+        if not apply:
+            console.print("[dim]dry run: nothing was written or spent. Add --apply to continue the run.[/dim]")
+            return
+        try:
+            stats = asyncio.run(advance_mod.run(
+                conn, run_id, tiers.upper() if tiers else None, limit, attempt_id=uuid.uuid4().hex))
+        except advance_mod.AdvanceError as exc:
+            console.print(f"[red]{exc}[/red]")
+            raise typer.Exit(1)
+        console.print(f"qualification: {stats.qualify}\ncontacts: {stats.contacts}\nOutreach: {stats.outreach}")
+    finally:
+        conn.close()
+
+
 @app.command("complete-handoff")
 def complete_handoff(
     run_id: str = typer.Argument(..., help="Research run_id that has a recorded selection"),
@@ -659,7 +706,7 @@ def complete_handoff(
     try:
         result = discover_mod.run_handoff_import(
             client, run_id=run_id, selected=selected, tiers=tiers,
-            campaign_name=f"{run_id} hand-off",
+            campaign_name=f"{run_id} hand-off", attempt_id=uuid.uuid4().hex,
         )
     except OutreachClientError as exc:
         console.print(f"[red]Outreach could not be reached:[/red] {exc} "
@@ -974,7 +1021,7 @@ def export_cmd(
 @app.command()
 def qualify(
     run_id: Optional[str] = typer.Option(None, "--run", "-r", help="Defaults to latest run"),
-    tier: str = typer.Option("AB", "--tier", "-t", help="Tiers to qualify, e.g. A or AB"),
+    tier: Optional[str] = typer.Option(None, "--tier", "-t", help="Tiers to qualify, e.g. A or ABC (default: the run's own)"),
     limit_reqs: int = typer.Option(8, "--limit-reqs", help="Open reqs sent to the model per company"),
     force: bool = typer.Option(False, "--force", help="Re-qualify domains already qualified for this run"),
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip the cost confirmation prompt"),
@@ -993,7 +1040,7 @@ def qualify(
         console.print("[yellow]no runs yet[/yellow]")
         raise typer.Exit(1)
 
-    tiers = list(tier.upper())
+    tiers = list(tier.upper()) if tier else handoff.manual_tiers(conn, rid)
     pending = qualify_mod.pending_rows(conn, rid, tiers, force=force)
     if not pending:
         console.print(f"[yellow]nothing to qualify[/yellow] for run {rid} tiers={''.join(tiers)} "
@@ -1048,7 +1095,7 @@ def qualify(
 @app.command()
 def contacts(
     run_id: Optional[str] = typer.Option(None, "--run", "-r", help="Defaults to latest run"),
-    tier: str = typer.Option("AB", "--tier", "-t", help="Tiers to look up, e.g. A or AB"),
+    tier: Optional[str] = typer.Option(None, "--tier", "-t", help="Tiers to look up, e.g. A or ABC (default: the run's own)"),
     limit_per_domain: int = typer.Option(5, "--limit", help="Contacts requested per company"),
     force: bool = typer.Option(False, "--force", help="Re-look-up domains already searched"),
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip the quota confirmation prompt"),
@@ -1067,7 +1114,7 @@ def contacts(
         console.print("[yellow]no runs yet[/yellow]")
         raise typer.Exit(1)
 
-    tiers = list(tier.upper())
+    tiers = list(tier.upper()) if tier else handoff.manual_tiers(conn, rid)
     rows = [r for r in db.get_scores(conn, rid) if r["tier"] in tiers]
     domains = [r["domain"] for r in rows]
     pending = domains if force else [d for d in domains if not db.has_acceptable_contact(conn, d)]

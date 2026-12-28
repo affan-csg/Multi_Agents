@@ -781,3 +781,30 @@ Supabase's Free Plan is limited by bytes answered and by requests, so repeated r
   such call *per row* (Companies' state/keyword filters, the Saved list) have
   been fixed to batch instead, but a page load is still at least a couple of
   sequential round trips.
+
+## Continuing a run (Top N 0, or an unfinished one)
+
+A run keeps the tiers it was started with (A, A + B, or A + B + C). To stop after scoring and decide later, tick
+"Stop after scoring" on the run form (or send `auto_qualify_top: 0` with `auto_qualify_tiers`).
+
+**Dashboard:** Research, Companies, choose the run, "Continue run". Pick the tiers (the run's own are pre-selected;
+a run that recorded none asks you to choose) and an optional Top N limit, check the list and the Hunter figure, and
+confirm. Qualification, contact discovery, Outreach import and campaign drafting run as one job.
+
+**Command line** (same steps; a dry run unless `--apply`):
+
+```bash
+csg advance RUN_ID                          # show the plan
+csg advance RUN_ID --tiers ABC --limit 10   # show a different choice
+csg advance RUN_ID --tiers ABC --limit 10 --apply
+```
+
+- Nothing is discovered, researched or scored again.
+- A run records its selection **once**. Continuing it later works on exactly those companies and only does what is
+  missing: nothing is qualified or searched twice, and no company gets a second card. To add Tier C afterwards use
+  `csg extend-tier-c`.
+- Without a limit every company of the chosen tiers is selected. Tier D never is.
+- Nothing is approved or sent.
+- Job openings count for 14 days after their source was read, so continue within that time.
+
+API: `GET /runs/{id}/advance?tiers=&limit=` (plan), `GET ...?summary=true`, `POST /runs/{id}/advance`.

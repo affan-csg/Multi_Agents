@@ -286,6 +286,14 @@ def _attempt(prompt: str) -> tuple[Optional[tuple[str, str]], Optional[llm.LlmFa
     return None, llm.record_failure("unparseable")
 
 
+def _attributed(prospect: ImportedProspect):
+    """Label this company's Gemini calls with its research run: the campaign's run when the company came from it,
+    else the company's own latest import."""
+    of_campaign = llm.campaign_run_id()
+    run = of_campaign if of_campaign and of_campaign in prospect.research_run_ids else prospect.research_run_id
+    return llm.context(domain=prospect.research_domain, run_id=run)
+
+
 def draft_message(
     cfg: Config, prospect: ImportedProspect, *, learning_context: Optional[str] = None,
     siblings: Any = (), avoid: Optional[tuple[Optional[str], Optional[str]]] = None,
@@ -333,13 +341,14 @@ def draft_message(
     prospect = verified.view(prospect)
     if _pipeline(cfg) == "v2":
         from . import drafting
-        return drafting.draft(cfg, prospect, learning_context=learning_context, siblings=siblings, avoid=avoid,
-                              previous=previous)
+        with _attributed(prospect):
+            return drafting.draft(cfg, prospect, learning_context=learning_context, siblings=siblings, avoid=avoid,
+                                  previous=previous)
     signature = _sender_signature(cfg)
     max_reqs = int(cfg.personalization.get("max_open_reqs_cited", 3))
     failure: Optional[llm.LlmFailure] = None
 
-    with llm.purpose("drafting"):
+    with _attributed(prospect), llm.purpose("drafting"):
         if prospect.pain_summary or prospect.recommended_angle:
             prompt = _append_learning_context(_render_prompt(prospect, max_reqs, signature), learning_context)
             parsed, failure = _attempt(prompt)
@@ -384,14 +393,15 @@ def revise_message(
     prospect = verified.view(prospect)
     if _pipeline(cfg) == "v2":
         from . import drafting
-        return drafting.revise(cfg, prospect, current_subject=current_subject, current_body=current_body,
-                               instruction=instruction, learning_context=learning_context, siblings=siblings)
+        with _attributed(prospect):
+            return drafting.revise(cfg, prospect, current_subject=current_subject, current_body=current_body,
+                                   instruction=instruction, learning_context=learning_context, siblings=siblings)
     signature = _sender_signature(cfg)
     prompt = _append_learning_context(
         _render_revise_prompt(prospect, current_subject, current_body, instruction, signature),
         learning_context,
     )
-    with llm.purpose("revision"):
+    with _attributed(prospect), llm.purpose("revision"):
         parsed, failure = _attempt(prompt)
     if not parsed:
         assert failure is not None

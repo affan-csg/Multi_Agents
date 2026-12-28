@@ -37,6 +37,7 @@ export function RunConfig({ regions, activeJob, error, onDiscover, onCancel, onR
   const [limit, setLimit] = useState("100");
   const [topN, setTopN] = useState("25");
   const [topNMode, setTopNMode] = useState<TopNMode>("custom");
+  const [chooseLater, setChooseLater] = useState(false);
 
   useEffect(() => {
     if (resetKey === undefined || resetKey === 0) return;
@@ -45,6 +46,7 @@ export function RunConfig({ regions, activeJob, error, onDiscover, onCancel, onR
     setLimit("100");
     setTopN("25");
     setTopNMode("custom");
+    setChooseLater(false);
   }, [resetKey]);
 
   const running = activeJob?.status === "running" || activeJob?.status === "pending";
@@ -95,7 +97,7 @@ export function RunConfig({ regions, activeJob, error, onDiscover, onCancel, onR
       // sent as a real 0, not collapsed into undefined the same way, or the
       // backend can't tell "not provided" from "explicitly zero". A tier mode sends
       // only the tier, never a count beside it (see topNSelection.selectionRequest).
-      ...selectionRequest(topNMode, topN),
+      ...selectionRequest(topNMode, topN, chooseLater),
     });
   }
 
@@ -230,6 +232,8 @@ export function RunConfig({ regions, activeJob, error, onDiscover, onCancel, onR
               topN={topN}
               onMode={setTopNMode}
               onTopN={setTopN}
+              later={chooseLater}
+              onLater={setChooseLater}
               disabled={running}
             />
           </div>
@@ -346,7 +350,7 @@ export function RunConfig({ regions, activeJob, error, onDiscover, onCancel, onR
                   : activeJob?.current_domain
                     ? `${activeJob.current_domain} — ${activeJob.done ?? 0} of ${activeJob.total ?? 0}.`
                     : `Processing ${activeJob?.done ?? 0} of ${activeJob?.total ?? 0}.`
-                : selectionQualifies(topNMode, topN)
+                : !chooseLater && selectionQualifies(topNMode, topN)
                   ? `The agent will search the region, research and rank each company, ${selectionSentence(topNMode, topN)} on its own.`
                   : "The agent will search the region, research each company, and rank them against the built-in ICP."}
             </p>
@@ -371,7 +375,9 @@ export function RunConfig({ regions, activeJob, error, onDiscover, onCancel, onR
 
           <p className="summary-footnote">
             <Icon name="info" size={13} />
-            {selectionFootnote(topNMode, topN)}
+            {chooseLater
+              ? "Qualify and Hunter.io contacts are skipped this run. Continue it later from Companies."
+              : selectionFootnote(topNMode, topN)}
           </p>
         </div>
       </div>
@@ -416,7 +422,7 @@ export function RunConfig({ regions, activeJob, error, onDiscover, onCancel, onR
             <div>
               <div className="preview-card-head">
                 <span className="preview-card-label">Qualified + contacted</span>
-                <span className="preview-card-count">{selectionCount(topNMode, topN)}</span>
+                <span className="preview-card-count">{chooseLater ? "Later" : selectionCount(topNMode, topN)}</span>
               </div>
               <div className="preview-card-sub">Top Tier A/B prospects, AI pain summary + Hunter.io contact.</div>
             </div>

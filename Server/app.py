@@ -222,6 +222,12 @@ def _is_research_service_request(method: str, path: str) -> bool:
         return True
     if method == "GET" and path.startswith("/outreach/jobs/") and path.count("/") == 3:
         return True
+    # The hand-off first asks which campaign the run already uses, and Tier C processing adds cards to it.
+    if method == "GET" and path.startswith("/outreach/runs/") and path.endswith("/campaign") and path.count("/") == 4:
+        return True
+    if (method == "POST" and path.startswith("/outreach/campaigns/") and path.endswith("/prospects")
+            and path.count("/") == 4):
+        return True
     return (
         method == "DELETE"
         and path.startswith("/outreach/research/runs/")

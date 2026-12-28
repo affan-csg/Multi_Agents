@@ -242,7 +242,8 @@ def _process_inbound(
     now: datetime,
 ) -> None:
     """Classify one new reply, move its card, and answer it if warranted."""
-    intent = classifier.classify(cfg, email_in)
+    with llm.campaign_context(conn, campaign_id, domain=item.research_domain):
+        intent = classifier.classify(cfg, email_in)
     db.update_conversation_message(conn, message.message_id, intent=intent)
     result.classified[intent] = result.classified.get(intent, 0) + 1
     if intent == "unclear":
@@ -291,10 +292,11 @@ def _process_inbound(
         return
 
     prospect = recipients.for_item(db.get_prospect(conn, item.research_domain), item)
-    composed = responder.compose_reply(
-        cfg, item, prospect,
-        thread + [message], message, intent,
-    )
+    with llm.campaign_context(conn, campaign_id, domain=item.research_domain):
+        composed = responder.compose_reply(
+            cfg, item, prospect,
+            thread + [message], message, intent,
+        )
     if composed is None:
         _add_error(result, item.research_domain, f"could not draft a reply: {llm.describe_failure('no usable response')}")
         return
@@ -588,11 +590,12 @@ def _run_followup(
                 previous.append(m.body)
 
     prospect = recipients.for_item(db.get_prospect(conn, fresh.research_domain), fresh)
-    composed = responder.compose_followup(
-        cfg, fresh, prospect,
-        followup_number=number, max_followups=followup.total_followups(fresh_settings),
-        previous_followups=previous, conversation_history=_history_text(thread),
-    )
+    with llm.campaign_context(conn, campaign_id, domain=fresh.research_domain):
+        composed = responder.compose_followup(
+            cfg, fresh, prospect,
+            followup_number=number, max_followups=followup.total_followups(fresh_settings),
+            previous_followups=previous, conversation_history=_history_text(thread),
+        )
     if composed is None:
         msg = f"could not draft a follow-up: {llm.describe_failure('no usable response')}"
         release(msg)

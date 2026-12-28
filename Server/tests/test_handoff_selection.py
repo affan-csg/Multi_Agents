@@ -165,3 +165,24 @@ def test_an_earlier_cached_prospect_is_left_alone_by_a_run_without_a_selection(m
     with pytest.raises(Exception, match="no recorded Top-N selection"):
         ingest.import_prospects(conn, cfg, "later-run", tiers=["A", "B"])
     assert json.dumps(conn.tables["prospects"], default=str, sort_keys=True) == before
+
+
+# --- what the Research Agent's service token may call ------------------------------------------------
+
+@pytest.mark.parametrize("method,path,allowed", [
+    ("POST", "/outreach/import", True),
+    ("GET", "/outreach/jobs/j1", True),
+    ("POST", "/outreach/campaigns", True),
+    ("GET", "/outreach/runs/disc-1/campaign", True),
+    ("POST", "/outreach/campaigns/c1/prospects", True),
+    ("DELETE", "/outreach/research/runs/disc-1", True),
+    ("GET", "/outreach/campaigns", False),
+    ("GET", "/outreach/runs/disc-1/x/campaign", False),
+    ("POST", "/outreach/campaigns/c1/send", False),
+    ("POST", "/outreach/items/i1/approve", False),
+    ("POST", "/outreach/prospects/a.com/contacts", False),
+    ("DELETE", "/outreach/prospects/a.com", False),
+])
+def test_the_service_token_reaches_only_the_handoff_routes(method, path, allowed):
+    import app
+    assert app._is_research_service_request(method, path) is allowed

@@ -22,6 +22,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
+from . import llm
 from . import context, db, draft_review
 from . import manual_contact
 from . import verified
@@ -594,7 +595,8 @@ def _create_items(
 
     created: list[OutreachItem] = []
     for done, p in enumerate(prospects, start=1):
-        draft = draft_message(cfg, p, learning_context=context_builder.for_prospect(p), siblings=siblings)
+        with llm.campaign_context(conn, campaign.campaign_id):
+            draft = draft_message(cfg, p, learning_context=context_builder.for_prospect(p), siblings=siblings)
         # Every new item waits in Manual Review for a person's approval, whatever it looks like. What else may
         # hold it is shown on the card (``api._recipient_view``): no contact yet ("Contact needed"), an address
         # Hunter has not confirmed, nothing to personalize from (a 'template_only' draft means every tier of

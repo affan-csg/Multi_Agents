@@ -26,7 +26,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, model_validator
 
 from . import contact_relevance, contacts as contacts_mod, db, dedupe as dedupe_mod, discover as discover_mod, qualify as qualify_mod, handoff
-from . import db_usage, job_display, recipients, source_access
+from . import advance, db_usage, job_display, recipients, source_access
 from . import usage_tracker
 from . import refill as refill_mod
 from . import rescore as rescore_mod
@@ -303,13 +303,13 @@ class DiscoverRequest(BaseModel):
 
     @model_validator(mode="after")
     def _one_way_to_choose(self) -> "DiscoverRequest":
-        if self.auto_qualify_tiers is not None and self.auto_qualify_top is not None:
+        if self.auto_qualify_tiers is not None and self.auto_qualify_top:
             raise ValueError("choose either auto_qualify_top (a count) or auto_qualify_tiers, not both")
         return self
 
 
 class QualifyRequest(BaseModel):
-    tiers: list[str] = ["A", "B"]
+    tiers: Optional[list[str]] = None   # None = the tiers the run was started with (handoff.manual_tiers)
     limit_reqs: int = 8
     force: bool = False
     # Restricts qualification to exactly these domains (e.g. a single
@@ -329,7 +329,7 @@ class RescoreRequest(BaseModel):
 
 
 class ContactsRequest(BaseModel):
-    tiers: list[str] = ["A", "B"]
+    tiers: Optional[list[str]] = None   # None = the tiers the run was started with (handoff.manual_tiers)
     limit_per_domain: int = 10
     force: bool = False
     # Only these companies of the run (the company page's "Find contacts"); None means
@@ -337,10 +337,18 @@ class ContactsRequest(BaseModel):
     domains: Optional[list[str]] = None
 
 
+class AdvanceRequest(BaseModel):
+    """Continue a run: who advances. Both omitted = the run's recorded selection, or its original tier choice."""
+    tiers: Optional[Literal["A", "AB", "ABC"]] = None
+    limit: Optional[int] = None
+
+
 def _contact_targets(conn: Any, run_id: str, req: ContactsRequest) -> list[str]:
     wanted = None if req.domains is None else {normalize_domain(d) for d in req.domains}
+    # Named companies are searched whatever their eligible tier; a whole-run search keeps to the run's tiers.
+    tiers = req.tiers or (list(handoff.SELECTABLE_TIERS) if wanted is not None else handoff.manual_tiers(conn, run_id))
     return [r["domain"] for r in db.get_scores(conn, run_id)
-            if r["tier"] in req.tiers and (wanted is None or r["domain"] in wanted)]
+            if r["tier"] in tiers and (wanted is None or r["domain"] in wanted)]
 
 
 class SuppressRequest(BaseModel):
@@ -517,6 +525,42 @@ def _run_qualify_job(job: Job, run_id: str, req: QualifyRequest) -> None:
     except (GeminiQuotaBlocked, GeminiRetryLater) as exc:
         _handle_gemini_pause(job, worker_id, conn, exc)
     except qualify_mod.QualificationError as exc:
+        job.publish(worker_id, status="error", error=str(exc))
+    except Exception as exc:
+        job.publish(worker_id, status="error", error=f"{type(exc).__name__}: {exc}")
+    finally:
+        _stop_job_heartbeat(heartbeat)
+        conn.close()
+
+
+def _run_advance_job(job: Job, run_id: str, req: AdvanceRequest) -> None:
+    conn = db.connect()
+    heartbeat = None
+    worker_id = ""
+    try:
+        worker_id = jobs.worker_id()
+        if not jobs.claim(conn, job.job_id, worker_id):
+            return
+        job.set_worker_id(worker_id)
+        heartbeat = _start_job_heartbeat(job, worker_id)
+        job.publish(worker_id, status="running")
+
+        def progress(stage: str, done: int, total: int, detail: str) -> None:
+            _ensure_durable_job_owned(job, worker_id, conn)
+            job.publish(worker_id, done=done, total=total, current_domain=f"{stage}: {detail}")
+
+        stats = asyncio.run(advance.run(
+            conn, run_id, req.tiers, req.limit, on_progress=progress,
+            checkpoint_load=lambda key: jobs.get_checkpoint(conn, job.job_id, key),
+            checkpoint_save=lambda key, status, payload: jobs.save_checkpoint(
+                conn, job.job_id, worker_id, key, status=status, payload=payload),
+            ensure_owned=lambda: _ensure_durable_job_owned(job, worker_id, conn),
+            attempt_id=job.job_id,
+        ))
+        job.publish(worker_id, status="done", result=stats.as_dict())
+    except (GeminiQuotaBlocked, GeminiRetryLater) as exc:
+        _handle_gemini_pause(job, worker_id, conn, exc)
+    except advance.AdvanceError as exc:
         job.publish(worker_id, status="error", error=str(exc))
     except Exception as exc:
         job.publish(worker_id, status="error", error=f"{type(exc).__name__}: {exc}")
@@ -2424,6 +2468,9 @@ def run_analytics(run_id: str) -> dict[str, Any]:
 def start_qualify(run_id: str, req: QualifyRequest, idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key")) -> dict[str, Any]:
     conn = db.connect()
     try:
+        # A named company is qualified whatever its eligible tier; a whole-run request keeps to the run's tiers.
+        req.tiers = req.tiers or (list(handoff.SELECTABLE_TIERS) if req.domains
+                                  else handoff.manual_tiers(conn, run_id))
         pending = qualify_mod.pending_rows(conn, run_id, req.tiers, force=req.force, domains=req.domains)
         if not pending:
             blocked = qualify_mod.blocked_domains(conn, run_id, req.tiers, req.domains)
@@ -2471,10 +2518,49 @@ def start_qualify_retry(run_id: str, idempotency_key: Optional[str] = Header(def
     return {"job_id": job.job_id, "provider": provider, "companies": len(pending)}
 
 
+@app.get("/runs/{run_id}/advance")
+def advance_plan(run_id: str, tiers: Optional[str] = None, limit: Optional[int] = None,
+                 summary: bool = False) -> dict[str, Any]:
+    """What continuing this run would select and cost in Hunter searches. Read-only. ``summary`` answers only
+    whether there is anything to offer, without reading company records."""
+    conn = db.connect()
+    try:
+        return advance.overview(conn, run_id) if summary else advance.plan(conn, run_id, tiers, limit)
+    except advance.AdvanceError as exc:
+        raise HTTPException(exc.status, str(exc))
+    except handoff.SelectionReadError as exc:
+        raise HTTPException(503, str(exc))
+    finally:
+        conn.close()
+
+
+@app.post("/runs/{run_id}/advance")
+def start_advance(run_id: str, req: AdvanceRequest,
+                  idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key")) -> dict[str, Any]:
+    """Select (once), qualify, find contacts and hand off to Outreach, without repeating research."""
+    conn = db.connect()
+    try:
+        active = db._active_job_states(conn, run_id)
+        if active:
+            raise HTTPException(409, f"this run still has unfinished work ({', '.join(active)}); wait for it to finish")
+        current = advance.check(conn, run_id, req.tiers, req.limit)
+    except advance.AdvanceError as exc:
+        raise HTTPException(exc.status, str(exc))
+    except handoff.SelectionReadError as exc:
+        raise HTTPException(503, str(exc))
+    finally:
+        conn.close()
+
+    job = _new_job(kind="advance", run_id=run_id, payload=req.model_dump(), idempotency_key=idempotency_key,
+                   total=len(current["companies"]))
+    return {"job_id": job.job_id, "companies": len(current["companies"])}
+
+
 @app.post("/runs/{run_id}/contacts")
 def start_contacts(run_id: str, req: ContactsRequest, idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key")) -> dict[str, Any]:
     conn = db.connect()
     try:
+        req.tiers = req.tiers or handoff.manual_tiers(conn, run_id)
         domains = _contact_targets(conn, run_id, req)
         pending = domains if req.force else [d for d in domains if not db.has_acceptable_contact(conn, d)]
         if not pending:

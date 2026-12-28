@@ -51,7 +51,7 @@ export function ChangeRecipientModal({ item, researchRunId, onClose, onChanged }
     if (!researchRunId) return;
     setAskSearch(false);
     try {
-      const r = await researchApi.startContacts(researchRunId, ["A", "B"], false, [item.research_domain]);
+      const r = await researchApi.startContacts(researchRunId, ["A", "B", "C"], false, [item.research_domain]);
       setSearchNote(
         r.job_id
           ? "Contact search queued in Research. When it finishes, use “Add prospects” on the campaign to bring the new people in, then reopen this list."

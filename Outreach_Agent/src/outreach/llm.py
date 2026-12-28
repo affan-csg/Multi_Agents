@@ -229,16 +229,43 @@ def purpose(name: str) -> Iterator[None]:
 
 
 @contextlib.contextmanager
-def context(*, domain: Optional[str] = None, campaign_id: Optional[str] = None) -> Iterator[None]:
-    """Attribute every ``generate`` inside the block to a company and/or campaign
-    for AI usage monitoring (the per-company / per-campaign breakdowns). Purely a
-    label on the usage row: it never changes drafting, sending or any behaviour,
-    and a caller that omits it just records the row without those dimensions."""
-    token = _usage_context.set({"domain": domain, "campaign_id": campaign_id})
+def context(*, domain: Optional[str] = None, campaign_id: Optional[str] = None,
+            run_id: Optional[str] = None, campaign_run_id: Optional[str] = None) -> Iterator[None]:
+    """Attribute every ``generate`` inside the block to a company, campaign and/or
+    research run for AI usage monitoring. Blocks nest: an inner block fills in what
+    is still unknown and never replaces what an outer one said (the campaign's run
+    wins over the company's latest import). Purely a label on the usage row: it
+    never changes drafting, sending or any behaviour."""
+    merged = dict(_usage_context.get())
+    for key, value in (("domain", domain), ("campaign_id", campaign_id), ("run_id", run_id),
+                       ("campaign_run_id", campaign_run_id)):
+        if value and not merged.get(key):
+            merged[key] = value
+    token = _usage_context.set(merged)
     try:
         yield
     finally:
         _usage_context.reset(token)
+
+
+def campaign_run_id() -> Optional[str]:
+    """The research run of the campaign the current block is writing for, when known."""
+    return _usage_context.get().get("campaign_run_id")
+
+
+@contextlib.contextmanager
+def campaign_context(conn, campaign_id: Optional[str], *, domain: Optional[str] = None) -> Iterator[None]:
+    """``context`` for work done on a campaign's card: the campaign and the research run it was made from. One read
+    of the campaign; a read that fails only leaves the run unlabelled."""
+    run = None
+    try:
+        from . import db
+        found = db.get_campaign(conn, campaign_id) if campaign_id else None
+        run = found.research_run_id if found else None
+    except Exception:
+        log.debug("usage attribution: campaign %s could not be read", campaign_id, exc_info=True)
+    with context(domain=domain, campaign_id=campaign_id, campaign_run_id=run):
+        yield
 
 
 # --- the client -------------------------------------------------------------
@@ -424,7 +451,7 @@ def generate(
         delay_hint: Optional[float] = None
         try:
             with usage_tracker.track(
-                "gemini", label or "generate", domain=domain,
+                "gemini", label or "generate", domain=domain, run_id=_ctx.get("run_id") or _ctx.get("campaign_run_id"),
                 model=GEMINI_MODEL, stage=stage, campaign_id=campaign_id,
                 request_id=req_id, attempt_no=attempts, prompt=prompt,
             ) as _u:

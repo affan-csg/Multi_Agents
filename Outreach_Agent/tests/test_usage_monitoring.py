@@ -165,3 +165,51 @@ def test_dropped_records_counted(monkeypatch):
     usage_tracker._enqueue({"provider": "gemini", "call_kind": "x"})
     usage_tracker._enqueue({"provider": "gemini", "call_kind": "y"})
     assert usage_tracker.dropped_records() == before + 1
+
+
+# --- research run attribution ------------------------------------------------------------------------
+
+def test_every_attempt_of_a_campaign_draft_carries_its_campaign_and_run(captured_rows, monkeypatch):
+    from outreach import db
+    monkeypatch.setattr(db, "get_campaign", lambda conn, cid: SimpleNamespace(research_run_id="disc-1"))
+    class Unavailable(Exception):
+        status_code = 503
+
+    _install_client(monkeypatch, Unavailable("service temporarily unavailable"))
+    monkeypatch.setattr(llm, "_sleep", lambda s: None)
+    with llm.campaign_context(None, "camp-1"):
+        with llm.context(domain="acme.example"):
+            llm.generate("hello")
+    _settle()
+    assert len(captured_rows) == 2                                        # the call and its retry
+    assert {(r["run_id"], r["campaign_id"], r["domain"]) for r in captured_rows} == {
+        ("disc-1", "camp-1", "acme.example")}
+
+
+@pytest.mark.parametrize("imported,latest,expected", [
+    (["disc-1", "disc-2"], "disc-2", "disc-1"),     # in the campaign's run, though imported again since
+    (["disc-9"], "disc-9", "disc-9"),               # added from another run: that run, not the campaign's
+])
+def test_the_run_is_the_companys_own(captured_rows, monkeypatch, imported, latest, expected):
+    from outreach import db, personalize
+    monkeypatch.setattr(db, "get_campaign", lambda conn, cid: SimpleNamespace(research_run_id="disc-1"))
+    _install_client(monkeypatch, _fake_response())
+    prospect = SimpleNamespace(research_domain="acme.example", research_run_id=latest, research_run_ids=imported)
+    with llm.campaign_context(None, "camp-1"), personalize._attributed(prospect):
+        llm.generate("hello")
+    _settle()
+    assert captured_rows[0]["run_id"] == expected and captured_rows[0]["campaign_id"] == "camp-1"
+
+
+def test_an_unreadable_campaign_never_stops_the_call(captured_rows, monkeypatch):
+    from outreach import db
+
+    def broken(conn, cid):
+        raise RuntimeError("database down")
+
+    monkeypatch.setattr(db, "get_campaign", broken)
+    _install_client(monkeypatch, _fake_response())
+    with llm.campaign_context(None, "camp-1"):
+        assert llm.generate("hello").text
+    _settle()
+    assert captured_rows[0]["campaign_id"] == "camp-1" and captured_rows[0].get("run_id") is None

@@ -219,7 +219,8 @@ def advances(score_row: Optional[dict[str, Any]], tiers: tuple[str, ...] = ADVAN
 
 def select_top_n(rows: Iterable[dict[str, Any]], top_n: int, *,
                  usable: Optional[Any] = None,
-                 tiers: Optional[str] = None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+                 tiers: Optional[str] = None,
+                 limit: Optional[int] = None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """The run's Top-N selection: ``(selected, beyond_cap)``.
 
     ``rows`` are the run's score rows in the existing ranking order (score,
@@ -248,7 +249,8 @@ def select_top_n(rows: Iterable[dict[str, Any]], top_n: int, *,
         if not advances(row, candidate_tiers) or (usable is not None and not usable(row)):
             continue
         if wanted is not None:
-            (selected if row.get("tier") in wanted else beyond).append(row)
+            room = limit is None or len(selected) < max(int(limit), 0)
+            (selected if row.get("tier") in wanted and room else beyond).append(row)
         else:
             (selected if len(selected) < max(int(top_n), 0) else beyond).append(row)
     return selected, beyond
@@ -278,6 +280,52 @@ def recorded_checkpoint(conn: Any, run_id: Optional[str], *, strict: bool = Fals
             raise SelectionReadError(
                 f"could not read the recorded selection of run {run_id}: {type(exc).__name__}: {exc}") from exc
         return None
+
+
+RUN_TIERS_KEY = "run_tiers"
+
+
+def record_run_tiers(conn: Any, run_id: str, tiers: str, checkpoint_save: Optional[Any] = None) -> None:
+    """Remember the tiers a run was started with, so a run that stopped after scoring (Top N 0) can be continued
+    with the same choice. A convenience only, never a selection: failing to store it changes nothing."""
+    try:
+        if checkpoint_save is not None:
+            checkpoint_save(RUN_TIERS_KEY, "done", {"tiers": tiers})
+        else:
+            from . import jobs
+            jobs.record_run_checkpoint(conn, run_id, RUN_TIERS_KEY, {"tiers": tiers})
+    except Exception as exc:
+        print(f"  [WARN] could not record the run's tier choice: {type(exc).__name__}: {exc}")
+
+
+def run_tiers(conn: Any, run_id: Optional[str]) -> Optional[str]:
+    """The tier mode ("A", "AB", "ABC") the run was started with or selected in, or None when nothing says so.
+    Read in order: the recorded selection, the choice stored at the start, the discovery job's own request. A
+    selection by count is of Tier A and B. Never guessed: a run with no record answers None."""
+    if not run_id:
+        return None
+    try:
+        payload = (recorded_checkpoint(conn, run_id) or {}).get("payload") or {}
+        if isinstance(payload.get("domains"), list):
+            return payload.get("tiers") if payload.get("tiers") in TIER_MODES else "AB"
+        from . import jobs
+        stored = ((jobs.get_run_checkpoint(conn, run_id, RUN_TIERS_KEY) or {}).get("payload") or {}).get("tiers")
+        if stored in TIER_MODES:
+            return stored
+        for job in conn.select(jobs.TABLE, run_id=f"eq.{run_id}", kind="eq.discover", order="created_at.desc",
+                               select="request_payload", limit=5):
+            asked = (job.get("request_payload") or {}).get("auto_qualify_tiers")
+            if asked in TIER_MODES:
+                return asked
+    except Exception:
+        return None
+    return None
+
+
+def manual_tiers(conn: Any, run_id: str) -> list[str]:
+    """The tiers a qualification or contact search covers when the person names none: the run's own choice, or
+    Tier A and B (the earlier default) for a run that records none."""
+    return list(TIER_MODES[run_tiers(conn, run_id) or "AB"])
 
 
 def refilled_domains(conn: Any, run_id: Optional[str], *, strict: bool = False) -> list[str]:
@@ -431,14 +479,16 @@ class Selection:
 
 
 def select_run(conn: Any, run_id: str, top_n: int, *, rows: Optional[list[dict[str, Any]]] = None,
-               recorded: Optional[dict[str, Any]] = None, tiers: Optional[str] = None) -> Selection:
+               recorded: Optional[dict[str, Any]] = None, tiers: Optional[str] = None,
+               limit: Optional[int] = None) -> Selection:
     """The one place a run's selection is made, for every entry point.
 
     A selection already recorded for the run is kept as it is, whatever ``top_n``
     now says (a resumed run, or a later call with a different N). Otherwise the
     run's scores are ranked as stored (score, highest first) and ``select_top_n``
     takes the first ``top_n`` Tier A/B candidates that have a stored company; with ``tiers`` it takes every
-    candidate of those tiers instead (``top_n`` is then the number selected)."""
+    candidate of those tiers instead, at most ``limit`` of them when one is given (``top_n`` is then the number
+    selected)."""
     from . import db
 
     rows = db.get_scores(conn, run_id) if rows is None else rows
@@ -470,7 +520,7 @@ def select_run(conn: Any, run_id: str, top_n: int, *, rows: Optional[list[dict[s
             return False
         return True
 
-    selected, beyond = select_top_n(rows, top_n, usable=has_company, tiers=tiers)
+    selected, beyond = select_top_n(rows, top_n, usable=has_company, tiers=tiers, limit=limit)
     return Selection(run_id, len(selected) if tiers else int(top_n), selected, beyond, missing, False, tiers=tiers)
 
 

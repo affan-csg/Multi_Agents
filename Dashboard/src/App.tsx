@@ -41,6 +41,7 @@ import { getStoredActiveResearchJobId, JobMonitor } from "./jobMonitor";
 import { describeDiscoverResult } from "./discoverResult";
 import { companyDeleteSummary, companyDeletedText, deleteErrorMessage } from "./deleteCompany";
 import { DeleteConfirmModal } from "./components/DeleteConfirmModal";
+import { ContinueRun } from "./components/ContinueRun";
 import { TopNRefill } from "./components/TopNRefill";
 import "./App.css";
 
@@ -50,6 +51,7 @@ const JOB_KIND_LABEL: Record<string, string> = {
   discover: "Research run",
   qualify: "Qualification",
   contacts: "Contact discovery",
+  advance: "Continuing the run",
 };
 
 function App() {
@@ -193,6 +195,7 @@ function App() {
         invalidate("contacts");
         invalidate("analytics");
         invalidate("research-runs");
+        for (const key of ["advance-plan", "refill-plan", "prospects", "campaigns", "campaign-items"]) invalidate(key);
 
         const label = JOB_KIND_LABEL[snap.kind] || snap.kind;
         if (snap.status === "error") {
@@ -352,7 +355,7 @@ function App() {
 
   async function confirmPendingAction() {
     if (!pendingAction || !actionRunId) return;
-    const tiers = pendingAction.domains ? ["A", "B", "C", "D"] : ["A", "B"];
+    const tiers = pendingAction.domains ? ["A", "B", "C", "D"] : null;   // null: the run's own tiers
     const kind = pendingAction.kind;
     setPendingAction(null);
 
@@ -453,6 +456,17 @@ function App() {
               onRetryStarted={(jobId, total) => {
                 setActiveJob({
                   job_id: jobId, kind: "qualify", run_id: actionRunId,
+                  status: "pending", done: 0, total, current_domain: null,
+                  result: null, error: null,
+                });
+                watchJob(jobId);
+              }}
+            />
+            <ContinueRun
+              runId={actionRunId}
+              onStarted={(jobId, total) => {
+                setActiveJob({
+                  job_id: jobId, kind: "advance", run_id: actionRunId,
                   status: "pending", done: 0, total, current_domain: null,
                   result: null, error: null,
                 });

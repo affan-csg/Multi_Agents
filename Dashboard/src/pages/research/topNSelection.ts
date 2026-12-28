@@ -18,7 +18,11 @@ export type SelectionRequest = Pick<DiscoverRequest, "auto_qualify_top" | "auto_
  * only the tier, and the custom mode sends exactly what it always did (an empty field is "use the automatic
  * default cap", so nothing is sent; an explicit 0 means "skip qualify/contacts" and is sent as a real 0).
  */
-export function selectionRequest(mode: TopNMode, topN: string): SelectionRequest {
+export function selectionRequest(mode: TopNMode, topN: string, later = false): SelectionRequest {
+  // "Choose later": score only, and remember the tiers for "Continue run" (a custom count means Tier A/B).
+  if (later) {
+    return { auto_qualify_top: 0, auto_qualify_tiers: mode === "tier_a" ? "A" : mode === "tier_abc" ? "ABC" : "AB" };
+  }
   if (mode === "tier_a") return { auto_qualify_tiers: "A" };
   if (mode === "tier_ab") return { auto_qualify_tiers: "AB" };
   if (mode === "tier_abc") return { auto_qualify_tiers: "ABC" };

@@ -249,9 +249,10 @@ def draft_reply(item_id: str) -> dict[str, Any]:
 
         from . import responder
         prospect = recipients.for_item(db.get_prospect(conn, item.research_domain), item)
-        composed = responder.compose_reply(
-            cfg, item, prospect, messages, latest, latest.intent or "unclear",
-        )
+        with llm.campaign_context(conn, item.campaign_id, domain=item.research_domain):
+            composed = responder.compose_reply(
+                cfg, item, prospect, messages, latest, latest.intent or "unclear",
+            )
         if composed is None:
             raise HTTPException(
                 502,
@@ -336,12 +337,13 @@ def revise_draft(message_id: str, req: ReviseDraftRequest) -> dict[str, Any]:
         combined_ctx = "\n\n".join(c for c in (learning_ctx, optimization_ctx) if c) or None
         before_subject, before_body = message.subject, message.body
         try:
-            subject, body = responder.revise_reply(
-                cfg, item, prospect,
-                latest_reply=latest_inbound,
-                current_subject=message.subject, current_body=message.body,
-                instruction=req.instruction, learning_context=combined_ctx,
-            )
+            with llm.campaign_context(conn, item.campaign_id, domain=item.research_domain):
+                subject, body = responder.revise_reply(
+                    cfg, item, prospect,
+                    latest_reply=latest_inbound,
+                    current_subject=message.subject, current_body=message.body,
+                    instruction=req.instruction, learning_context=combined_ctx,
+                )
         except RuntimeError as exc:
             raise HTTPException(502, str(exc))
 
@@ -396,10 +398,11 @@ def redraft_draft(message_id: str) -> dict[str, Any]:
         optimization_ctx = fetch_optimization_context_safely(conn)
         combined_ctx = "\n\n".join(c for c in (learning_ctx, optimization_ctx) if c) or None
         before_subject, before_body = message.subject, message.body
-        composed = responder.compose_reply(
-            cfg, item, prospect, thread, latest_inbound, latest_inbound.intent or "unclear",
-            learning_context=combined_ctx,
-        )
+        with llm.campaign_context(conn, item.campaign_id, domain=item.research_domain):
+            composed = responder.compose_reply(
+                cfg, item, prospect, thread, latest_inbound, latest_inbound.intent or "unclear",
+                learning_context=combined_ctx,
+            )
         if composed is None:
             raise HTTPException(
                 502,
