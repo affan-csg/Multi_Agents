@@ -12,7 +12,7 @@ from typing import Any, Optional
 from fastapi import APIRouter, Header, HTTPException
 from pydantic import BaseModel
 
-from .. import db
+from .. import db, scheduled_send
 from ..config import load_config
 from ..db import utcnow
 from . import runner
@@ -98,7 +98,21 @@ def automation_trigger(
     automation_token: Optional[str] = Header(default=None, alias="X-Automation-Token"),
 ) -> dict[str, Any]:
     """Cloud Scheduler entry point; it wakes a scaled-to-zero service."""
+    _require_token(automation_token)
+    scheduled = scheduled_send.run()
+    return {**automation_run(), "scheduled": scheduled}
+
+
+@router.post("/automation/send-scheduled")
+def send_scheduled(
+    automation_token: Optional[str] = Header(default=None, alias="X-Automation-Token"),
+) -> dict[str, Any]:
+    """Cloud Scheduler, every few minutes: send only what a person scheduled and is now due."""
+    _require_token(automation_token)
+    return scheduled_send.run()
+
+
+def _require_token(automation_token: Optional[str]) -> None:
     expected = os.environ.get("AUTOMATION_TRIGGER_TOKEN", "")
     if not expected or not automation_token or not hmac.compare_digest(automation_token, expected):
         raise HTTPException(401, "Unauthorized")
-    return automation_run()

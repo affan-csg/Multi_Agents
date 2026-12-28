@@ -53,7 +53,16 @@ def test_both_wheels_ship_the_price_list():
     cost estimate there would silently be empty."""
     from pathlib import Path
 
+    from pathlib import Path
     root = Path(__file__).resolve().parents[2]
     for agent, package in (("Research_Agent", "csg"), ("Outreach_Agent", "outreach")):
         text = (root / agent / "pyproject.toml").read_text(encoding="utf-8")
         assert f'"config/pricing.yaml" = "{package}/config/pricing.yaml"' in text
+
+
+def test_usage_insights_are_byte_identical():
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[2]
+    research = root / "Research_Agent" / "src" / "csg" / "usage_insights.py"
+    outreach = root / "Outreach_Agent" / "src" / "outreach" / "usage_insights.py"
+    assert research.read_bytes() == outreach.read_bytes()

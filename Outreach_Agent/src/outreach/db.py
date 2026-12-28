@@ -484,8 +484,7 @@ def schedule_campaign(conn: SupabaseConn, campaign_id: str, scheduled_at: Option
     """Set (or clear) `scheduled_at` on every pending item in a campaign at
     once -- this is what the kanban's "Schedule campaign" kebab action calls.
     Only pending items are touched; sent/failed/etc are left alone. Returns
-    how many items were updated. Still informational only -- nothing polls
-    this and auto-sends, `campaign send` still has to be clicked."""
+    how many items were updated. Sending at that time is ``scheduled_send``'s job."""
     conn.update("outreach_items", {"scheduled_at": scheduled_at},
                 campaign_id=f"eq.{campaign_id}", stage="eq.pending")
     return len(list_items(conn, campaign_id=campaign_id, stage="pending"))
@@ -839,7 +838,15 @@ def claim_automation_lease(
     concurrent caller (another replica, a CLI run, the API button) can win, and
     a lease stranded by a crash expires on its own at `until`."""
     if not conn.select("automation_state", job=f"eq.{job}", limit=1):
-        update_automation_state(conn, job)  # ensure the row exists
+        # A plain insert, never an upsert: two first callers must not have the second one reset the
+        # first one's lease. Losing that race raises, and the row is there either way.
+        row = AutomationState(job=job).model_dump(mode="json")
+        row["updated_at"] = _iso(now)
+        try:
+            conn.insert("automation_state", [row])
+        except SupabaseError:
+            if not conn.select("automation_state", job=f"eq.{job}", limit=1):
+                raise
     values = {"locked_by": owner, "locked_until": _iso(until), "last_started_at": _iso(now)}
     for cond in ({"locked_until": "is.null"}, {"locked_until": f"lt.{_iso(now)}"}):
         if conn.update_returning("automation_state", values, job=f"eq.{job}", **cond):
@@ -876,9 +883,9 @@ _API_USAGE_COLUMNS = (
     "id,created_at,provider,call_kind,success,error_kind,retry_count,prompt_tokens,"
     "completion_tokens,total_tokens,latency_ms,agent,model,response_model,stage,"
     "campaign_id,request_id,attempt_no,thinking_tokens,cached_tokens,tool_tokens,"
-    "grounding_requests,est_input_tokens,est_cost_usd,pricing_version"
+    "grounding_requests,est_input_tokens,est_cost_usd,pricing_version,domain,run_id"
 )
-_API_USAGE_LOG_COLUMNS = _API_USAGE_COLUMNS + ",domain,run_id,status_code,prompt_chars,response_chars"
+_API_USAGE_LOG_COLUMNS = _API_USAGE_COLUMNS + ",status_code,prompt_chars,response_chars"
 
 
 def api_usage_between(conn: SupabaseConn, since_iso: Optional[str], until_iso: Optional[str]) -> list[dict[str, Any]]:
@@ -919,6 +926,7 @@ def api_usage_log_page(
     domain: Optional[str] = None,
     run_id: Optional[str] = None,
     campaign_id: Optional[str] = None,
+    success: Optional[bool] = None,
 ) -> list[dict[str, Any]]:
     """One page of the request log, newest first, keyset-paginated on id."""
     limit = max(1, min(int(limit), 500))
@@ -937,4 +945,6 @@ def api_usage_log_page(
                        ("campaign_id", campaign_id)):
         if val:
             params[field] = f"eq.{val}"
+    if success is not None:
+        params["success"] = f"is.{str(success).lower()}"
     return conn.select("api_usage", **params)

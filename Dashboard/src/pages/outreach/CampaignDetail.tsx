@@ -40,6 +40,7 @@ import { verificationLabel } from "../../components/RecipientContacts";
 import { cardPatch, editOutcomeText, isError as editNeedsWork, redraftPatch } from "../../draftEdit";
 import { routeToPath } from "../../router";
 import { UNCONFIRMED_JOBS_HINT } from "../../jobDiscovery";
+import { senderWarning, toLocalInput } from "./scheduledSend";
 
 /** UTC ISO timestamp -> short local-time string, "never" when absent. The
  *  server stores and compares everything in UTC; this is display only. */
@@ -269,7 +270,7 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
   useEffect(() => {
     setPreview(null);
     setPreviewError(null);
-    setScheduleValue(selected?.scheduled_at ? selected.scheduled_at.slice(0, 16) : "");
+    setScheduleValue(toLocalInput(selected?.scheduled_at));
     setEditOpen(false);
     setEditInstruction("");
     setReviseError(null);
@@ -564,12 +565,13 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
     advanceStage(item, stage);
   }
 
-  async function handleSchedule(item: OutreachItem) {
+  async function handleSchedule(item: OutreachItem, value: string) {
     setScheduling(true);
     setError(null);
     try {
-      const iso = scheduleValue ? new Date(scheduleValue).toISOString() : null;
-      await outreachApi.scheduleItem(item.item_id, iso);
+      const iso = value ? new Date(value).toISOString() : null;
+      const saved = await outreachApi.scheduleItem(item.item_id, iso);
+      if (iso) setSendNote(senderWarning(saved.sender_checked_at));
       setSelected((cur) => (cur ? { ...cur, scheduled_at: iso } : cur));
       patch<OutreachItem[]>(`campaign-items:${campaignId}`, (cur) =>
         (cur ?? []).map((i) => (i.item_id === item.item_id ? { ...i, scheduled_at: iso } : i)),
@@ -586,7 +588,8 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
     setError(null);
     try {
       const iso = campaignScheduleValue ? new Date(campaignScheduleValue).toISOString() : null;
-      await outreachApi.scheduleCampaign(campaignId, iso);
+      const saved = await outreachApi.scheduleCampaign(campaignId, iso);
+      if (iso) setSendNote(senderWarning(saved.sender_checked_at));
       patch<OutreachItem[]>(`campaign-items:${campaignId}`, (cur) =>
         (cur ?? []).map((i) => (i.stage === "pending" ? { ...i, scheduled_at: iso } : i)),
       );
@@ -994,7 +997,7 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
                     className="menu-item"
                     onClick={() => {
                       setMenuOpen(false);
-                      setCampaignScheduleValue(campaignScheduledAt ? campaignScheduledAt.slice(0, 16) : "");
+                      setCampaignScheduleValue(toLocalInput(campaignScheduledAt));
                       setCampaignScheduleOpen(true);
                     }}
                   >
@@ -1839,8 +1842,8 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
                   <h3 className="drawer-section-title">Schedule send</h3>
                   <div className="drawer-panel">
                     <p className="hint">
-                      Sets a target time for reference — sending still requires clicking "Send pending" on the
-                      campaign; nothing fires automatically yet.
+                      This approved email is sent automatically at the chosen time (your local time). Editing it
+                      takes it back to review and cancels the schedule.
                     </p>
                     <div className="field-row">
                       <div className="field-group">
@@ -1852,7 +1855,7 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
                       </div>
                     </div>
                     <div className="action-row">
-                      <button type="button" onClick={() => handleSchedule(selected)} disabled={scheduling}>
+                      <button type="button" onClick={() => handleSchedule(selected, scheduleValue)} disabled={scheduling}>
                         <Icon name="clock" size={14} />
                         {scheduling ? "Saving…" : selected.scheduled_at ? "Update schedule" : "Set schedule"}
                       </button>
@@ -1861,7 +1864,7 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
                           type="button"
                           onClick={() => {
                             setScheduleValue("");
-                            handleSchedule({ ...selected, scheduled_at: null });
+                            handleSchedule(selected, "");
                           }}
                           disabled={scheduling}
                         >
@@ -2232,8 +2235,8 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
           <div className="confirm-modal" onClick={(e) => e.stopPropagation()}>
             <h3>Schedule campaign</h3>
             <p className="hint">
-              Sets a target send time on all {pendingItems.length} pending prospect{pendingItems.length === 1 ? "" : "s"}
-              {" "}— informational only for now, sending still requires clicking "Send pending".
+              Sends the {pendingItems.length} approved email{pendingItems.length === 1 ? "" : "s"} automatically at
+              the chosen time (your local time). Cards still in Manual Review are not scheduled.
             </p>
             <div className="field-row">
               <div className="field-group">

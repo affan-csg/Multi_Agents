@@ -9,7 +9,9 @@ agent (see config/outreach.yaml stages.manual_or_future_agent).
 from __future__ import annotations
 
 import time
+import uuid
 from dataclasses import dataclass, field
+from datetime import timedelta
 from typing import Callable, Optional
 
 from . import db, draft_quality, draft_review, recipients, verified
@@ -80,9 +82,44 @@ def _draft_for_review(conn: SupabaseConn, cfg: Config, item, prospect) -> str:
     return "no stored email: drafted and checked now, returned to review for a person to read"
 
 
+class SendBusy(RuntimeError):
+    """Another send of this campaign is under way."""
+
+
+# How long a stopped process keeps a campaign from being sent; renewed before every email.
+SEND_LEASE = timedelta(minutes=10)
+
+
 def send_campaign(
     conn: SupabaseConn, cfg: Config, campaign_id: str, *,
     on_progress: Optional[ProgressFn] = None, sender_email: Optional[str] = None,
+    only: Optional[set] = None, claim: Optional[Callable[[Any], bool]] = None,
+) -> SendStats:
+    """``_send_campaign`` under a per-campaign lease, so a Send click and a scheduled send
+    (or two servers) can never both be mailing one campaign."""
+    if not any(i.stage == "pending" and (only is None or i.item_id in only)
+               for i in db.list_items(conn, campaign_id=campaign_id)):
+        return SendStats(total=0)               # nothing to send: nothing is locked or written
+    job, holder = f"send:{campaign_id}", uuid.uuid4().hex
+    now = db.utcnow()
+    if not db.claim_automation_lease(conn, job, holder, now=now, until=now + SEND_LEASE):
+        raise SendBusy("this campaign is already being sent; wait for that to finish")
+
+    def still_ours() -> None:
+        if not db.renew_automation_lease(conn, job, holder, until=db.utcnow() + SEND_LEASE):
+            raise SendBusy("another send took over this campaign")
+
+    try:
+        return _send_campaign(conn, cfg, campaign_id, on_progress=on_progress, sender_email=sender_email,
+                              only=only, claim=claim, before_each=still_ours)
+    finally:
+        db.release_automation_lease(conn, job, holder)
+
+
+def _send_campaign(
+    conn: SupabaseConn, cfg: Config, campaign_id: str, *,
+    on_progress: Optional[ProgressFn], sender_email: Optional[str],
+    only: Optional[set], claim: Optional[Callable[[Any], bool]], before_each: Callable[[], None],
 ) -> SendStats:
     """Send every `pending` item in a campaign: draft a message, send it via
     the item's channel, and record the outcome. Rate-limited per
@@ -91,7 +128,8 @@ def send_campaign(
     Idempotent: only touches items currently in `pending`, so re-running a
     partially-failed campaign never re-sends an already-sent item.
     """
-    items = [i for i in db.list_items(conn, campaign_id=campaign_id) if i.stage == "pending"]
+    items = [i for i in db.list_items(conn, campaign_id=campaign_id)
+             if i.stage == "pending" and (only is None or i.item_id in only)]
     stats = SendStats(total=len(items))
 
     rate_per_min = int(cfg.sending.get("rate_limit_per_minute", 20))
@@ -171,6 +209,11 @@ def send_campaign(
         # sender, so analytics attribute the email to the mailbox that
         # actually sent it (never to a campaign-level setting).
         actual_sender = sender_identity(cfg, sender_email)
+        before_each()
+        # A scheduled email is taken here, after every check and immediately before it leaves.
+        if claim is not None and not claim(item):
+            stats.skipped += 1
+            continue
         try:
             message_id = send_via_channel(
                 cfg, item.channel, to_email=prospect.contact_email,

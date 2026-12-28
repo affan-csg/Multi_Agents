@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { UsageSummary } from "../../agents/research";
-import { usd, num, combineGemini, combineGrounding, mergeBreakdown, retryOverheadPct } from "./aiUsage";
+import { usd, num, combineGemini, combineGrounding, mergeBreakdown, retryOverheadPct,
+  usageRange, percentChange, periodKey, trend, unitCosts, spendSpike, usageAlerts } from "./aiUsage";
 import type { GroundingUsage } from "../../agents/research";
 
 function summary(over: Partial<UsageSummary["providers"]["gemini"]> = {},
@@ -153,5 +154,73 @@ describe("retryOverheadPct", () => {
   it("is the whole-number percentage of attempts that were retries", () => {
     const t = combineGemini(summary({ requests: 10, retry_attempts: 3 }), undefined);
     expect(retryOverheadPct(t)).toBe(30);
+  });
+});
+
+describe("usageRange", () => {
+  const now = Date.parse("2026-12-28T12:34:00Z");
+  it("gives the last 7 days and the 7 before, from a whole hour", () => {
+    expect(usageRange("7d", { now })).toEqual({
+      since: "2026-12-21T12:00:00.000Z", until: undefined,
+      previous: { since: "2026-12-14T12:00:00.000Z", until: "2026-12-21T12:00:00.000Z" },
+    });
+  });
+  it("includes both ends of a custom range", () => {
+    expect(usageRange("custom", { from: "2026-12-01", to: "2026-12-02" })).toEqual({
+      since: "2026-12-01T00:00:00.000Z", until: "2026-12-03T00:00:00.000Z",
+      previous: { since: "2026-11-29T00:00:00.000Z", until: "2026-12-01T00:00:00.000Z" },
+    });
+  });
+  it("offers no comparison for an open or unbounded range", () => {
+    expect(usageRange("all")).toEqual({});
+    expect(usageRange("custom", { from: "2026-12-01" }).previous).toBeUndefined();
+    expect(usageRange("latest_run", { latestRunStart: "2026-12-28T00:00:00Z" }).previous).toBeUndefined();
+  });
+});
+
+describe("trends and comparison", () => {
+  const day = (date: string, est_cost_usd: number, grounding_requests = 0) =>
+    ({ date, requests: 1, failures: 0, total_tokens: 0, est_cost_usd, grounding_requests });
+  const grounding: GroundingUsage = {
+    requests: 0, free_requests_per_month: 5000, per_thousand_after: 14, months_covered: 1,
+    free_allowance_total: 5000, billable_requests: 0, est_cost_usd: 0, by_month: [], full_month_window: false,
+  };
+  it("starts a week on Monday and groups months", () => {
+    expect(periodKey("2026-12-27", "week")).toBe("2026-12-21");   // a Sunday
+    expect(periodKey("2026-12-28", "week")).toBe("2026-12-28");
+    expect(periodKey("2026-12-28", "month")).toBe("2026-12");
+  });
+  it("adds searches at list price to each period", () => {
+    const research = summary({ daily: [day("2026-12-21", 1, 100), day("2026-12-22", 1)] }, { grounding });
+    const [week] = trend(research, null, "week");
+    expect(week.research).toBeCloseTo(3.4);
+    expect(week.searches).toBe(100);
+  });
+  it("has no percentage against nothing", () => {
+    expect(percentChange(5, 0)).toBeNull();
+    expect(percentChange(50, 100)).toBe(-50);
+  });
+  it("reports a spike only when the latest day is far above the others", () => {
+    const flat = [1, 2, 3, 4].map((n) => ({ date: `2026-12-0${n}`, research: 1, outreach: 0, searches: 0 }));
+    expect(spendSpike(flat)).toBeNull();
+    expect(spendSpike([...flat, { date: "2026-12-05", research: 9, outreach: 0, searches: 0 }])).toContain("$9.00");
+  });
+  it("names which agent an alert came from", () => {
+    const research = summary({}, { alerts: [{ kind: "failures", message: "9 of 20 requests failed." }] });
+    expect(usageAlerts(research, null)).toEqual(["Research: 9 of 20 requests failed."]);
+  });
+});
+
+describe("unitCosts", () => {
+  const units = (over: Record<string, number>) => ({
+    total_usd: 0, drafting_usd: 0, researched_companies: 0, qualified_prospects: 0, drafts: 0, ...over });
+  it("divides research spend by companies and drafting spend by drafts", () => {
+    const got = unitCosts(
+      summary({}, { units: units({ total_usd: 4, researched_companies: 4, qualified_prospects: 2 }) }),
+      summary({}, { units: units({ total_usd: 1, drafting_usd: 0.5, drafts: 5 }) }));
+    expect([got.perCompany, got.perQualified, got.perDraft, got.totalUsd]).toEqual([1, 2, 0.1, 5]);
+  });
+  it("shows nothing, never zero, when nothing was produced", () => {
+    expect(unitCosts(summary({}, { units: units({ total_usd: 3 }) }), null).perCompany).toBeNull();
   });
 });

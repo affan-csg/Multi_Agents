@@ -351,23 +351,24 @@ Turning V2 off does not undo these. The only way back is to roll the revision ba
 | Variable | Service | Default | Meaning |
 |---|---|---|---|
 | `RESEARCH_PIPELINE` | worker and API | unset | `v2` enables the pipeline |
-| `RESEARCH_MAX_USD_PER_COMPANY` | worker and API | 1.00 | estimated research spend allowed per company |
-| `RESEARCH_RUN_MAX_USD` | worker and API | unset | limit for one run, both pipelines; unset under V2 means companies × the per-company limit + $1 |
+| `RESEARCH_MAX_USD_PER_COMPANY` | worker and API | unset (no limit) | optional: estimated research spend allowed per company (V2) |
+| `RESEARCH_RUN_MAX_USD` | worker and API | unset (no limit) | optional: estimated spend limit for one run, both pipelines |
+| `RESEARCH_V2_MAX_REQUESTS` | worker and API | 6 | research requests per company (V2); a count, not a spending limit |
 | `RESEARCH_V2_DISCOVERY_QUERIES` | worker and API | 12 | search queries asked of discovery |
 | `OUTREACH_GEMINI_DAILY_MAX_USD` | API | unset | daily limit for drafting and replies; independent of V2 |
 
-The amounts are estimates at list price, not the bill. A reply larger than expected can pass a limit by the difference. Other tuning variables are listed in `Research_Agent/.env.example`.
+By default spending never stops research, so watch the AI Usage tab and keep a budget alert on the Google Cloud billing account. If a limit is set, its amounts are estimates at list price, not the bill, and a reply larger than expected can pass it by the difference. A service that was given `RESEARCH_RUN_MAX_USD` or `RESEARCH_MAX_USD_PER_COMPANY` keeps it until it is removed (`--remove-env-vars`). Other tuning variables are listed in `Research_Agent/.env.example`.
 
 ### Enable for a controlled rollout
 
 Traffic is pinned to named revisions, so a changed variable creates a revision that serves nothing until traffic is moved to it. Note the revision serving now, then, with no research job running:
 
 ```bash
-gcloud run services update multi-agents-research-worker --region asia-northeast1 --update-env-vars RESEARCH_PIPELINE=v2,RESEARCH_RUN_MAX_USD=4
+gcloud run services update multi-agents-research-worker --region asia-northeast1 --update-env-vars RESEARCH_PIPELINE=v2
 gcloud run services update-traffic multi-agents-research-worker --region asia-northeast1 --to-latest
 ```
 
-`--to-latest` leaves the service following new revisions until the next deploy pins it again. Repeat both commands for `multi-agents`. Start with one run of 3 companies (`$4` is that run's default limit) and check, before a larger one: cost on the AI Usage tab, how many companies are Tier A/B, missing fields, job sources, and that every draft states only supported facts. Approve and send nothing as part of the check.
+`--to-latest` leaves the service following new revisions until the next deploy pins it again. Repeat both commands for `multi-agents`. Start with one run of 3 companies and check, before a larger one: cost on the AI Usage tab, how many companies are Tier A/B, missing fields, job sources, and that every draft states only supported facts. Approve and send nothing as part of the check.
 
 ### Disable
 
@@ -382,9 +383,38 @@ Repeat for `multi-agents`. Companies already researched by V2 stay as stored.
 
 ### Evidence so far
 
-The last end-to-end test (3 Georgia companies) cost an estimated $2.81, $0.94 per company, above the $0.80 target; discovery was $1.01 of it. One company reached Tier B with a draft and two were Tier D (one behind a 403, one since renamed). The fixes made after that test (discovery query budget, rename detection, role classification, message checks, run limits) are covered by offline tests only. See `Research_Agent/docs/cost_architecture_v2.md`.
+The last end-to-end test (3 Georgia companies) cost an estimated $2.81, $0.94 per company, above the $0.80 target; discovery was $1.01 of it. One company reached Tier B with a draft and two were Tier D (one behind a 403, one since renamed). The fixes made after that test (discovery query budget, rename detection, role classification, message checks, optional run limits) are covered by offline tests only. See `Research_Agent/docs/cost_architecture_v2.md`.
+
+## Scheduled email sending
+
+An approved email with a scheduled time is sent automatically (`outreach/scheduled_send.py`). Only schedules set through the current schedule action count (older ones were reminders); leaving the approved stage cancels it; one more than 24 hours overdue is dropped, not sent; every ordinary send check applies; a per-campaign lease keeps a Send click and the scheduler from mailing the same campaign at once.
+
+Cloud Run sleeps between requests, so **nothing is sent on time without a Cloud Scheduler job**. Create it once (the API service needs `AUTOMATION_TRIGGER_TOKEN`):
+
+```bash
+# Only if the secret does not exist yet:
+openssl rand -hex 32 | tr -d '\n' | gcloud secrets create AUTOMATION_TRIGGER_TOKEN --data-file=-
+SA=$(gcloud run services describe multi-agents --region asia-northeast1 --format='value(spec.template.spec.serviceAccountName)')
+gcloud secrets add-iam-policy-binding AUTOMATION_TRIGGER_TOKEN --member="serviceAccount:$SA" --role=roles/secretmanager.secretAccessor
+gcloud run services update multi-agents --region asia-northeast1 --update-secrets AUTOMATION_TRIGGER_TOKEN=AUTOMATION_TRIGGER_TOKEN:latest
+gcloud run services update-traffic multi-agents --region asia-northeast1 --to-latest
+
+gcloud services enable cloudscheduler.googleapis.com
+URL=$(gcloud run services describe multi-agents --region asia-northeast1 --format='value(status.url)')
+gcloud scheduler jobs create http outreach-scheduled-send --location asia-northeast1 --schedule '*/5 * * * *' \
+  --uri "$URL/outreach/automation/send-scheduled" --http-method POST --attempt-deadline 600s --max-retry-attempts 0 \
+  --headers "X-Automation-Token=$(gcloud secrets versions access latest --secret AUTOMATION_TRIGGER_TOKEN)"
+```
+
+Email leaves up to 5 minutes after the chosen time. The Dashboard warns when scheduling if nothing has checked for due email in 15 minutes. Where `AUTO_SYNC_ENABLED=true` (Railway, local), the in-process loop sends instead and no job is needed.
 
 ## AI usage monitoring (Gemini tokens & cost)
+
+**The tab also shows** daily, weekly and monthly trends; a custom date range (UTC days); a comparison with the period of the same length before it (read only when ticked); request log filters by agent, model, stage, company, run and status; summary and detailed CSV/Excel exports for both agents, and exports of the filtered log (at most the newest 100,000 requests per file, said in the file when reached).
+
+**Average costs** include every search at list price. *Per researched company* and *per qualified prospect* divide all Research spend in the range (discovery, research, job search, qualification) by the companies with a successful research or qualification request in it. *Per generated draft* divides drafting and revision spend by companies drafted, per campaign. A range that cuts a run in half skews them.
+
+**Unusual-usage alerts** (`usage_insights.py`, identical in both agents) are worked out when the page is read and never stop or slow a request: a request over $1, 40 searches or 60,000 thinking tokens; a company over $2 in the range; more than 20% of 20 or more requests failing; a latest day over three times the usual; searches beyond the free monthly allowance.
 
 Every Gemini call in both agents records one `api_usage` row per **attempt** (first try, retry, repair, redraft), with the model, processing stage, run/company/campaign, the measured token breakdown from Gemini's `usage_metadata` (input, output, thinking, cached, tool-use), the grounding-request count, and an **estimated** cost. The Dashboard → Research → Settings → **AI Usage & Cost** tab reads both agents and shows totals, per-agent/stage/model/company/campaign breakdowns, daily cost trends, per-unit estimates, retry/failure overhead, a paginated request log and CSV/Excel export.
 

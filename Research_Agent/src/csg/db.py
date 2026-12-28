@@ -1855,10 +1855,10 @@ def insert_diagnostic_event(conn: SupabaseConn, row: dict[str, Any]) -> None:
 _API_USAGE_COLUMNS = ("id,created_at,provider,success,error_kind,retry_count,prompt_tokens,completion_tokens,"
                       "total_tokens,latency_ms,agent,model,response_model,stage,campaign_id,request_id,"
                       "attempt_no,thinking_tokens,cached_tokens,tool_tokens,grounding_requests,"
-                      "est_input_tokens,est_cost_usd,pricing_version")
+                      "est_input_tokens,est_cost_usd,pricing_version,call_kind,domain,run_id")
 
 # The detail columns the paginated request log shows (adds domain/run; still no bodies).
-_API_USAGE_LOG_COLUMNS = _API_USAGE_COLUMNS + ",domain,run_id,status_code,prompt_chars,response_chars"
+_API_USAGE_LOG_COLUMNS = _API_USAGE_COLUMNS + ",status_code,prompt_chars,response_chars"
 
 
 def api_usage_since(conn: SupabaseConn, since_iso: str) -> list[dict[str, Any]]:
@@ -1895,6 +1895,7 @@ def api_usage_log_page(
     domain: Optional[str] = None,
     run_id: Optional[str] = None,
     campaign_id: Optional[str] = None,
+    success: Optional[bool] = None,
 ) -> list[dict[str, Any]]:
     """One page of the request log, newest first, keyset-paginated on id (never
     OFFSET on a growing table). Pass the previous page's smallest id as
@@ -1928,6 +1929,8 @@ def api_usage_log_page(
         filters["run_id"] = f"eq.{run_id}"
     if campaign_id:
         filters["campaign_id"] = f"eq.{campaign_id}"
+    if success is not None:
+        filters["success"] = f"is.{str(success).lower()}"
     return conn.select("api_usage", **filters)
 
 

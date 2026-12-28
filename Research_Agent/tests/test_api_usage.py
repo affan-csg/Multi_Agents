@@ -102,8 +102,10 @@ def test_usage_buckets_by_day(client, monkeypatch):
     daily = r.json()["providers"]["gemini"]["daily"]
 
     assert daily == [
-        {"date": "2026-09-17", "requests": 2, "failures": 0, "total_tokens": 30, "est_cost_usd": 0.0},
-        {"date": "2026-09-18", "requests": 1, "failures": 1, "total_tokens": 30, "est_cost_usd": 0.0},
+        {"date": "2026-09-17", "requests": 2, "failures": 0, "total_tokens": 30, "est_cost_usd": 0.0,
+         "grounding_requests": 0},
+        {"date": "2026-09-18", "requests": 1, "failures": 1, "total_tokens": 30, "est_cost_usd": 0.0,
+         "grounding_requests": 0},
     ]
 
 

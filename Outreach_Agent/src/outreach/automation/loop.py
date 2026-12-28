@@ -17,7 +17,7 @@ import asyncio
 import logging
 from typing import Optional
 
-from .. import db
+from .. import db, scheduled_send
 from ..config import load_config
 from ..db import utcnow
 from . import runner
@@ -31,6 +31,11 @@ def _run_if_due(config=None) -> Optional[runner.CycleResult]:
     """Blocking: runs in the executor, never on the event loop."""
     conn = db.connect()
     try:
+        # A time a person chose is kept whether or not automatic sync is switched on.
+        try:
+            scheduled_send.send_due(conn, config)
+        except Exception:
+            logger.exception("scheduled send failed")
         state = runner.ensure_state(conn)
         if not state.enabled or not runner.is_due(state, utcnow()):
             return None

@@ -924,6 +924,7 @@ export interface UsageDailyBucket {
   total_tokens: number;
   /** Estimated cost for the day (see AiUsageSummary.cost_is_estimate). */
   est_cost_usd?: number;
+  grounding_requests?: number;
 }
 
 export interface ProviderUsage {
@@ -1045,7 +1046,28 @@ export interface GroundingUsage {
   full_month_window: boolean;
 }
 
+/** Spend and what it bought, per agent (usage_insights.units). Cost includes searches at list price. */
+export interface UsageUnits {
+  total_usd: number;
+  drafting_usd: number;
+  researched_companies: number;
+  qualified_prospects: number;
+  drafts: number;
+}
+
+export interface UsageAlert { kind: string; message: string }
+
+export interface UsageFilterOptions {
+  stages: string[];
+  models: string[];
+  companies: string[];
+  runs: string[];
+}
+
 export interface UsageSummary {
+  units?: UsageUnits;
+  alerts?: UsageAlert[];
+  filter_options?: UsageFilterOptions;
   /** Set only when the window was requested as an hours-back count (e.g.
    *  "Last 7 Days"); null for "All Time" and for an explicit `since`
    *  (e.g. "Latest Research Run"). */
@@ -1251,7 +1273,7 @@ export const researchApi = {
     opts: {
       hours?: number; since?: string; until?: string; beforeId?: number; limit?: number;
       provider?: string; agent?: string; stage?: string; model?: string;
-      domain?: string; runId?: string; campaignId?: string;
+      domain?: string; runId?: string; campaignId?: string; success?: boolean;
     } = {},
   ) => {
     const p = new URLSearchParams();
@@ -1263,6 +1285,7 @@ export const researchApi = {
       provider: opts.provider, agent: opts.agent, stage: opts.stage, model: opts.model,
       domain: opts.domain, run_id: opts.runId, campaign_id: opts.campaignId,
     })) if (v) p.set(k, v);
+    if (opts.success !== undefined) p.set("success", String(opts.success));
     const qs = p.toString();
     return req<UsageLogPage>(`/settings/usage/log${qs ? `?${qs}` : ""}`);
   },
@@ -1272,7 +1295,7 @@ export const researchApi = {
   usageExportUrl: (opts: {
     format: "csv" | "xlsx"; kind?: "log" | "summary"; hours?: number; since?: string;
     until?: string; groupBy?: UsageGroupBy; provider?: string; agent?: string;
-    stage?: string; model?: string; domain?: string; runId?: string; campaignId?: string;
+    stage?: string; model?: string; domain?: string; runId?: string; campaignId?: string; success?: boolean;
   }) => {
     const p = new URLSearchParams({ format: opts.format, kind: opts.kind ?? "log" });
     if (opts.since) p.set("since", opts.since);
@@ -1283,6 +1306,7 @@ export const researchApi = {
       provider: opts.provider, agent: opts.agent, stage: opts.stage, model: opts.model,
       domain: opts.domain, run_id: opts.runId, campaign_id: opts.campaignId,
     })) if (v) p.set(k, v);
+    if (opts.success !== undefined) p.set("success", String(opts.success));
     return withToken(`${BASE}/settings/usage/export?${p.toString()}`);
   },
 

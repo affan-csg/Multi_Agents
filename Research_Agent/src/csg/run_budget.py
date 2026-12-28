@@ -1,13 +1,12 @@
-"""One spending limit for a whole run: discovery, research, job search and qualification.
+"""An optional spending limit for a whole run: discovery, research, job search and qualification.
 
 Every Research Gemini request passes ``gemini_queue``, which asks ``reserve`` before it is
 sent. A request is refused (``BudgetExceeded``, nothing sent) when what the run has spent,
 plus what requests still in flight are expected to cost, plus this request's expected cost,
 would pass the limit. A reply larger than expected can still pass it by the difference.
 
-The limit is ``RESEARCH_RUN_MAX_USD``. Unset, the V2 pipeline allows its per-company limit
-for each requested company plus one dollar for discovery, and the original pipeline has
-none. Spend is the estimate at list price (tokens and every search query), seeded from what
+The limit is ``RESEARCH_RUN_MAX_USD``. Unset (the default, under both pipelines) there is
+none and no request is ever refused for spending. Spend is the estimate at list price (tokens and every search query), seeded from what
 the run already recorded so a restart does not start again from zero.
 """
 
@@ -49,7 +48,7 @@ class Budget:
 _ACTIVE: "ContextVar[Optional[Budget]]" = ContextVar("run_budget", default=None)
 
 
-def limit_for(companies: int) -> Optional[float]:
+def limit_for() -> Optional[float]:
     raw = os.environ.get(ENV_LIMIT, "").strip()
     if raw:
         try:
@@ -58,11 +57,7 @@ def limit_for(companies: int) -> Optional[float]:
             value = 0.0
         if value > 0:
             return value
-    from .discovery import pipeline_v2
-
-    if not pipeline_v2.enabled():
-        return None
-    return max(1, companies) * pipeline_v2.limits()["usd"] + 1.0
+    return None
 
 
 def recorded_spend(conn: Any, run_id: str) -> float:
@@ -90,7 +85,7 @@ def scope(conn: Any, run_id: str, companies: int, *, resumes: bool = True) -> It
     """Apply one limit to every request made inside the block. An outer block wins.
     ``resumes`` counts what the run already recorded (a discovery run restarting)."""
     active = _ACTIVE.get()
-    limit = limit_for(companies)
+    limit = limit_for()
     if active is not None or limit is None:
         yield active
         return

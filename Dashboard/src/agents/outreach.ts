@@ -777,7 +777,7 @@ export const outreachApi = {
     opts: {
       hours?: number; since?: string; until?: string; beforeId?: number; limit?: number;
       provider?: string; agent?: string; stage?: string; model?: string;
-      domain?: string; runId?: string; campaignId?: string;
+      domain?: string; runId?: string; campaignId?: string; success?: boolean;
     } = {},
   ) => {
     const p = new URLSearchParams();
@@ -789,6 +789,7 @@ export const outreachApi = {
       provider: opts.provider, agent: opts.agent, stage: opts.stage, model: opts.model,
       domain: opts.domain, run_id: opts.runId, campaign_id: opts.campaignId,
     })) if (v) p.set(k, v);
+    if (opts.success !== undefined) p.set("success", String(opts.success));
     const qs = p.toString();
     return req<UsageLogPage>(`/settings/usage/log${qs ? `?${qs}` : ""}`);
   },
@@ -796,7 +797,7 @@ export const outreachApi = {
   usageExportUrl: (opts: {
     format: "csv" | "xlsx"; kind?: "log" | "summary"; hours?: number; since?: string;
     until?: string; groupBy?: UsageGroupBy; provider?: string; agent?: string;
-    stage?: string; model?: string; domain?: string; runId?: string; campaignId?: string;
+    stage?: string; model?: string; domain?: string; runId?: string; campaignId?: string; success?: boolean;
   }) => {
     const p = new URLSearchParams({ format: opts.format, kind: opts.kind ?? "log" });
     if (opts.since) p.set("since", opts.since);
@@ -807,6 +808,7 @@ export const outreachApi = {
       provider: opts.provider, agent: opts.agent, stage: opts.stage, model: opts.model,
       domain: opts.domain, run_id: opts.runId, campaign_id: opts.campaignId,
     })) if (v) p.set(k, v);
+    if (opts.success !== undefined) p.set("success", String(opts.success));
     return withToken(`${BASE}/settings/usage/export?${p.toString()}`);
   },
 
@@ -916,7 +918,7 @@ export const outreachApi = {
     }),
 
   scheduleCampaign: (campaignId: string, scheduledAt: string | null) =>
-    req<{ status: string; items_updated: number }>(`/campaigns/${campaignId}/schedule`, {
+    req<{ status: string; items_updated: number; sender_checked_at?: string | null }>(`/campaigns/${campaignId}/schedule`, {
       method: "POST",
       body: JSON.stringify({ scheduled_at: scheduledAt }),
     }),
@@ -987,7 +989,7 @@ export const outreachApi = {
     ),
 
   scheduleItem: (itemId: string, scheduledAt: string | null) =>
-    req<{ status: string }>(`/items/${itemId}/schedule`, {
+    req<{ status: string; sender_checked_at?: string | null }>(`/items/${itemId}/schedule`, {
       method: "POST",
       body: JSON.stringify({ scheduled_at: scheduledAt }),
     }),

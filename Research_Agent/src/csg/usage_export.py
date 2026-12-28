@@ -30,15 +30,25 @@ _DISCLAIMER = ("est_cost_usd is an ESTIMATE from configurable list prices, "
                "not actual Vertex AI billing; token counts are measured.")
 
 
+MAX_ROWS = 100_000
+
+
+def _truncated(rows: list[dict[str, Any]]) -> str:
+    return (f" Only the newest {MAX_ROWS:,} requests are included: narrow the date range for the rest."
+            if len(rows) >= MAX_ROWS else "")
+
+
 def _read_rows(
     *, since: Optional[str], until: Optional[str],
     provider: Optional[str] = None, agent: Optional[str] = None,
     stage: Optional[str] = None, model: Optional[str] = None,
     domain: Optional[str] = None, run_id: Optional[str] = None,
-    campaign_id: Optional[str] = None, max_rows: int = 100_000,
+    campaign_id: Optional[str] = None, success: Optional[bool] = None,
+    max_rows: int = MAX_ROWS,
 ) -> list[dict[str, Any]]:
     """Page the log (keyset, newest first) applying the given filters, capped at
-    ``max_rows`` so an export is bounded. Degrades to [] if the table is absent."""
+    ``max_rows`` so an export is bounded. Degrades to [] if the table is absent; a read
+    that fails part way raises, so a partial file is never handed out as complete."""
     out: list[dict[str, Any]] = []
     before_id: Optional[int] = None
     try:
@@ -48,7 +58,7 @@ def _read_rows(
                 page = db.api_usage_log_page(
                     conn, since_iso=since, until_iso=until, before_id=before_id,
                     limit=500, provider=provider, agent=agent, stage=stage,
-                    model=model, domain=domain, run_id=run_id, campaign_id=campaign_id)
+                    model=model, domain=domain, run_id=run_id, campaign_id=campaign_id, success=success)
                 if not page:
                     break
                 out.extend(page)
@@ -58,6 +68,8 @@ def _read_rows(
         finally:
             conn.close()
     except db.SupabaseError:
+        if out:
+            raise
         return []
     return out[:max_rows]
 
@@ -65,7 +77,7 @@ def _read_rows(
 def log_csv(**filters: Any) -> bytes:
     rows = _read_rows(**filters)
     buf = StringIO()
-    buf.write(f"# {_DISCLAIMER}\n")
+    buf.write(f"# {_DISCLAIMER}{_truncated(rows)}\n")
     writer = csv.DictWriter(buf, fieldnames=LOG_FIELDS, extrasaction="ignore")
     writer.writeheader()
     for r in rows:
@@ -96,7 +108,7 @@ def log_xlsx(**filters: Any) -> bytes:
     wb = Workbook()
     ws = wb.active
     ws.title = "AI usage log"
-    ws.append([_DISCLAIMER])
+    ws.append([_DISCLAIMER + _truncated(rows)])
     ws["A1"].font = Font(italic=True, color="888888")
     ws.append(LOG_FIELDS)
     for c in ws[2]:

@@ -229,7 +229,7 @@ class OutreachItem(BaseModel):
     # before sender tracking that were never backfilled).
     sender_email: Optional[str] = None
     error: Optional[str] = None
-    scheduled_at: Optional[datetime] = None  # user-picked send time; informational only, nothing auto-fires it yet
+    scheduled_at: Optional[datetime] = None  # user-picked send time; sent then only if asked through the schedule action (scheduled_send)
     created_at: Optional[datetime] = None
     sent_at: Optional[datetime] = None
     stage_updated_at: Optional[datetime] = None

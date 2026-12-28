@@ -142,6 +142,12 @@ def test_recovery_asks_again_only_for_what_a_failed_search_lost(monkeypatch):
 
 # --- cost limits --------------------------------------------------------------------------------
 
+def test_there_is_no_dollar_cap_by_default(monkeypatch):
+    company, calls = run(monkeypatch, extraction=HQ, queries=100_000)
+    assert len(calls) > 1
+    assert "cost_cap" not in {s["why"] for s in company.research_outcomes["_v2"]["skipped"]}
+
+
 def test_no_request_is_started_after_the_dollar_cap(monkeypatch):
     monkeypatch.setenv("RESEARCH_MAX_USD_PER_COMPANY", "0.001")
     company, calls = run(monkeypatch, extraction=HQ)
@@ -157,8 +163,9 @@ def test_no_request_is_started_after_the_dollar_cap(monkeypatch):
 
 def test_the_request_cap(monkeypatch):
     monkeypatch.setenv("RESEARCH_V2_MAX_REQUESTS", "2")
-    _company, calls = run(monkeypatch, extraction=HQ, fail_first_search=True)
+    company, calls = run(monkeypatch, extraction=HQ, fail_first_search=True)
     assert len(calls) == 2
+    assert {s["why"] for s in company.research_outcomes["_v2"]["skipped"]} == {"request_cap"}
 
 
 def test_search_queries_count_toward_the_spend(monkeypatch):

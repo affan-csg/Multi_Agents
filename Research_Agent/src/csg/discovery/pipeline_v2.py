@@ -17,10 +17,11 @@ value only the model reports is kept ``model_reported`` (displayed Unverified),
 exactly as before; a value a page contradicts stays a candidate. Scoring,
 qualification, job discovery, contacts and the hand-off are not touched.
 
-Cost is bounded per company: no request is started once the recorded spend
-reaches ``RESEARCH_MAX_USD_PER_COMPANY`` or ``RESEARCH_V2_MAX_REQUESTS``
-requests were made. A request already in flight can pass the limit, and a
-request that fails without usage data records no spend.
+Spending never stops research unless a person asks for it: there is no dollar
+limit by default. ``RESEARCH_V2_MAX_REQUESTS`` bounds the requests made for one
+company. Setting ``RESEARCH_MAX_USD_PER_COMPANY`` additionally starts no request
+once the recorded spend reaches it; a request already in flight can pass it, and
+a request that fails without usage data records no spend.
 
 See docs/cost_architecture_v2.md.
 """
@@ -28,6 +29,7 @@ See docs/cost_architecture_v2.md.
 from __future__ import annotations
 
 import hashlib
+import math
 import os
 import time as _time
 from dataclasses import dataclass
@@ -79,7 +81,7 @@ def _number(name: str, default: float) -> float:
 
 def limits() -> dict[str, float]:
     return {
-        "usd": _number("RESEARCH_MAX_USD_PER_COMPANY", 1.00),
+        "usd": _number("RESEARCH_MAX_USD_PER_COMPANY", math.inf),        # off unless set
         "requests": _number("RESEARCH_V2_MAX_REQUESTS", 6),
         "page_chars": _number("RESEARCH_V2_PAGE_CHARS", 160_000),
         "chars_per_page": _number("RESEARCH_V2_CHARS_PER_PAGE", 14_000),
@@ -365,9 +367,11 @@ async def run(ctx: Context) -> None:
                          requests=requests)
 
         def may_ask(stage: str, reserve: float = 0.0) -> bool:
-            if total() + reserve < cap["usd"] and requests < cap["requests"]:
+            why = ("request_cap" if requests >= cap["requests"]
+                   else "cost_cap" if total() + reserve >= cap["usd"] else None)
+            if why is None:
                 return True
-            state["skipped"].append({"stage": stage, "why": "cost_cap"})
+            state["skipped"].append({"stage": stage, "why": why})
             log_event("research_v2_capped", domain=company.domain, run_id=ctx.run_id, stage=stage,
                       spent_usd=round(total(), 4), requests=requests)
             return False

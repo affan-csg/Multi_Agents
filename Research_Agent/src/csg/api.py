@@ -2151,12 +2151,14 @@ def get_usage(
         day = (r.get("created_at") or "")[:10]
         if day:
             bucket = daily[provider].setdefault(
-                day, {"requests": 0, "failures": 0, "total_tokens": 0, "est_cost_usd": 0.0})
+                day, {"requests": 0, "failures": 0, "total_tokens": 0, "est_cost_usd": 0.0,
+                      "grounding_requests": 0})
             bucket["requests"] += 1
             if not r.get("success"):
                 bucket["failures"] += 1
             bucket["total_tokens"] += r.get("total_tokens") or 0
             bucket["est_cost_usd"] += r.get("est_cost_usd") or 0.0
+            bucket["grounding_requests"] += r.get("grounding_requests") or 0
 
     for p in _USAGE_PROVIDERS:
         lat = latency_totals[p]
@@ -2164,7 +2166,7 @@ def get_usage(
             summary[p]["avg_latency_ms"] = round(sum(lat) / len(lat))
         summary[p]["est_cost_usd"] = round(summary[p]["est_cost_usd"], 6)
 
-    from . import cost as _cost
+    from . import cost as _cost, usage_insights
     # Grounding (Google Search) is the single largest Vertex line item and is a
     # per-query charge with a free allowance granted PER CALENDAR MONTH, so cost
     # is computed month-by-month (the allowance applies once per month, not once
@@ -2172,6 +2174,7 @@ def get_usage(
     # month. `months` lets the dashboard show the per-month split.
     gemini_grounding = summary.get("gemini", {}).get("grounding_requests", 0)
     g_rates = _cost.grounding_rates()
+    per_query = (g_rates or {}).get("per_thousand_after", 14.0) / 1000.0
     grounding_block: Optional[dict[str, Any]] = None
     if g_rates is not None:
         free = g_rates["free_requests_per_month"]
@@ -2196,6 +2199,9 @@ def get_usage(
         "window_hours": hours,
         "since": since,
         "until": until,
+        "units": usage_insights.units(rows, per_query),
+        "alerts": usage_insights.alerts(rows, per_query),
+        "filter_options": usage_insights.filter_options(rows),
         "cost_is_estimate": True,
         "pricing_version": _cost.pricing_version(),
         "dropped_records": usage_tracker.dropped_records(),
@@ -2228,6 +2234,7 @@ def get_usage_log(
     domain: Optional[str] = None,
     run_id: Optional[str] = None,
     campaign_id: Optional[str] = None,
+    success: Optional[bool] = None,
 ) -> dict[str, Any]:
     """One keyset-paginated page of individual usage rows, newest first. Pass the
     returned `next_before_id` to fetch the following page. No prompt/response text
@@ -2238,7 +2245,7 @@ def get_usage_log(
             rows = db.api_usage_log_page(
                 conn, since_iso=since, until_iso=until, before_id=before_id,
                 limit=limit, provider=provider, agent=agent, stage=stage,
-                model=model, domain=domain, run_id=run_id, campaign_id=campaign_id)
+                model=model, domain=domain, run_id=run_id, campaign_id=campaign_id, success=success)
         finally:
             conn.close()
     except db.SupabaseError:
@@ -2267,6 +2274,7 @@ def export_usage(
     domain: Optional[str] = None,
     run_id: Optional[str] = None,
     campaign_id: Optional[str] = None,
+    success: Optional[bool] = None,
 ) -> Response:
     """Download usage as CSV or Excel. `kind=log` (every/filtered row) or
     `kind=summary` (aggregated by `group_by`). Honours the same filters as the
@@ -2278,12 +2286,13 @@ def export_usage(
         raise HTTPException(status_code=400, detail="format must be csv or xlsx")
 
     filters = dict(provider=provider, agent=agent, stage=stage, model=model,
-                   domain=domain, run_id=run_id, campaign_id=campaign_id)
+                   domain=domain, run_id=run_id, campaign_id=campaign_id, success=success)
 
     if kind == "summary":
         gb = group_by if group_by in _USAGE_GROUP_KEYS else "stage"
         rows, _ = _usage_rows_for_window(since, until, hours)
-        summary_rows = _usage_breakdown(rows, gb) or []
+        from . import usage_insights
+        summary_rows = _usage_breakdown(usage_insights.filter_rows(rows, **filters), gb) or []
         content = (usage_export.summary_xlsx(summary_rows, gb) if fmt == "xlsx"
                    else usage_export.summary_csv(summary_rows, gb))
         base = f"ai-usage-by-{gb}"

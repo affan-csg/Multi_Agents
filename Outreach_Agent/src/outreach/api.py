@@ -17,6 +17,7 @@ import logging
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from datetime import timedelta
 from typing import Any, Optional
 
 from fastapi import FastAPI, Header, HTTPException, Response, WebSocket, WebSocketDisconnect
@@ -30,7 +31,7 @@ from .calendly import db as calendly_db
 from .calendly.routes import router as calendly_router
 from .config import load_config
 from .conversation.routes import router as conversation_router
-from . import jobs
+from . import jobs, scheduled_send
 from .analytics import router as analytics_router
 from .learning.routes import router as learning_router
 from .learning.feedback_routes import router as learning_feedback_router
@@ -576,7 +577,7 @@ def get_usage(hours: Optional[int] = None, since: Optional[str] = None,
               until: Optional[str] = None, group_by: Optional[str] = None) -> dict[str, Any]:
     """Gemini token/cost rollup for the AI Usage panel. Observational: a missing
     api_usage table degrades to 'no data', never a 500. Cost is an ESTIMATE."""
-    from . import cost as _cost, usage_tracker
+    from . import cost as _cost, usage_insights, usage_tracker
 
     rows, since = _usage_rows_for_window(since, until, hours)
     s = {"requests": 0, "successes": 0, "failures": 0, "retries": 0, "retry_attempts": 0,
@@ -604,12 +605,14 @@ def get_usage(hours: Optional[int] = None, since: Optional[str] = None,
             latencies.append(r["latency_ms"])
         day = (r.get("created_at") or "")[:10]
         if day:
-            d = daily.setdefault(day, {"requests": 0, "failures": 0, "total_tokens": 0, "est_cost_usd": 0.0})
+            d = daily.setdefault(day, {"requests": 0, "failures": 0, "total_tokens": 0, "est_cost_usd": 0.0,
+                                       "grounding_requests": 0})
             d["requests"] += 1
             if not r.get("success"):
                 d["failures"] += 1
             d["total_tokens"] += r.get("total_tokens") or 0
             d["est_cost_usd"] += r.get("est_cost_usd") or 0.0
+            d["grounding_requests"] += r.get("grounding_requests") or 0
     if latencies:
         s["avg_latency_ms"] = round(sum(latencies) / len(latencies))
     s["est_cost_usd"] = round(s["est_cost_usd"], 6)
@@ -617,6 +620,7 @@ def get_usage(hours: Optional[int] = None, since: Optional[str] = None,
     # MONTH, so cost is computed month-by-month (the allowance applies once per
     # month, not once per window).
     g_rates = _cost.grounding_rates()
+    per_query = (g_rates or {}).get("per_thousand_after", 14.0) / 1000.0
     grounding_block = None
     if g_rates is not None:
         free = g_rates["free_requests_per_month"]
@@ -638,6 +642,9 @@ def get_usage(hours: Optional[int] = None, since: Optional[str] = None,
         }
     return {
         "window_hours": hours, "since": since, "until": until,
+        "units": usage_insights.units(rows, per_query),
+        "alerts": usage_insights.alerts(rows, per_query),
+        "filter_options": usage_insights.filter_options(rows),
         "cost_is_estimate": True, "pricing_version": _cost.pricing_version(),
         "dropped_records": usage_tracker.dropped_records(),
         "grounding": grounding_block,
@@ -655,7 +662,8 @@ def get_usage_log(since: Optional[str] = None, until: Optional[str] = None,
                   provider: Optional[str] = None, agent: Optional[str] = None,
                   stage: Optional[str] = None, model: Optional[str] = None,
                   domain: Optional[str] = None, run_id: Optional[str] = None,
-                  campaign_id: Optional[str] = None) -> dict[str, Any]:
+                  campaign_id: Optional[str] = None,
+                  success: Optional[bool] = None) -> dict[str, Any]:
     """One keyset-paginated page of usage rows, newest first. No bodies stored."""
     try:
         conn = db.connect()
@@ -663,7 +671,7 @@ def get_usage_log(since: Optional[str] = None, until: Optional[str] = None,
             rows = db.api_usage_log_page(
                 conn, since_iso=since, until_iso=until, before_id=before_id, limit=limit,
                 provider=provider, agent=agent, stage=stage, model=model,
-                domain=domain, run_id=run_id, campaign_id=campaign_id)
+                domain=domain, run_id=run_id, campaign_id=campaign_id, success=success)
         finally:
             conn.close()
     except db.SupabaseError:
@@ -679,7 +687,8 @@ def export_usage(format: str = "csv", kind: str = "log", since: Optional[str] = 
                  group_by: Optional[str] = None, provider: Optional[str] = None,
                  agent: Optional[str] = None, stage: Optional[str] = None,
                  model: Optional[str] = None, domain: Optional[str] = None,
-                 run_id: Optional[str] = None, campaign_id: Optional[str] = None) -> Response:
+                 run_id: Optional[str] = None, campaign_id: Optional[str] = None,
+                 success: Optional[bool] = None) -> Response:
     """Download usage as CSV or Excel (kind=log | summary). Cost cols are estimates."""
     from . import usage_export
 
@@ -687,11 +696,12 @@ def export_usage(format: str = "csv", kind: str = "log", since: Optional[str] = 
     if fmt not in ("csv", "xlsx"):
         raise HTTPException(status_code=400, detail="format must be csv or xlsx")
     filters = dict(provider=provider, agent=agent, stage=stage, model=model,
-                   domain=domain, run_id=run_id, campaign_id=campaign_id)
+                   domain=domain, run_id=run_id, campaign_id=campaign_id, success=success)
     if kind == "summary":
         gb = group_by if group_by in _USAGE_GROUP_KEYS else "stage"
         rows, _ = _usage_rows_for_window(since, until, hours)
-        summary_rows = _usage_breakdown(rows, gb) or []
+        from . import usage_insights
+        summary_rows = _usage_breakdown(usage_insights.filter_rows(rows, **filters), gb) or []
         content = (usage_export.summary_xlsx(summary_rows, gb) if fmt == "xlsx"
                    else usage_export.summary_csv(summary_rows, gb))
         base = f"ai-usage-by-{gb}"
@@ -965,18 +975,33 @@ def delete_campaign(campaign_id: str) -> dict[str, str]:
         conn.close()
 
 
+def _schedule_time(value: Optional[str]) -> Optional[str]:
+    """The chosen send time, refused when unreadable or already past. None clears a schedule."""
+    if value is None:
+        return None
+    when = scheduled_send.naive_utc(value)
+    if when is None:
+        raise HTTPException(400, "scheduled_at must be an ISO date and time")
+    if when < db.utcnow() - timedelta(minutes=2):
+        raise HTTPException(400, "that time has already passed; choose a later one")
+    return value
+
+
 @app.post("/campaigns/{campaign_id}/schedule")
 def schedule_campaign(campaign_id: str, req: ScheduleRequest) -> dict[str, Any]:
-    """Set (or clear, with scheduled_at=null) a send time for every pending
-    item in the campaign at once -- the kebab menu's "Schedule campaign".
-    Informational only today, same as the per-item version -- nothing polls
-    this and auto-sends yet, `campaign send` still has to be clicked."""
+    """Set (or clear, with scheduled_at=null) when every approved (``pending``) email of the
+    campaign is sent automatically -- the kebab menu's "Schedule campaign". Cards still
+    waiting for approval are not scheduled. See ``scheduled_send``."""
+    when = _schedule_time(req.scheduled_at)
     conn = db.connect()
     try:
         if not db.get_campaign(conn, campaign_id):
             raise HTTPException(404, f"{campaign_id} not found")
-        count = db.schedule_campaign(conn, campaign_id, req.scheduled_at)
-        return {"status": "ok", "items_updated": count}
+        count = db.schedule_campaign(conn, campaign_id, when)
+        if when:
+            for item in db.list_items(conn, campaign_id=campaign_id, stage="pending"):
+                scheduled_send.arm(conn, item.item_id, when)
+        return {"status": "ok", "items_updated": count, "sender_checked_at": scheduled_send.last_checked(conn)}
     finally:
         conn.close()
 
@@ -2220,16 +2245,20 @@ def approve_item(item_id: str) -> dict[str, str]:
 
 
 @app.post("/items/{item_id}/schedule")
-def schedule_item(item_id: str, req: ScheduleRequest) -> dict[str, str]:
-    """Set (or clear, with scheduled_at=null) when this item should send.
-    Informational only today -- nothing polls this and auto-sends yet;
-    `campaign send` still has to be clicked."""
+def schedule_item(item_id: str, req: ScheduleRequest) -> dict[str, Any]:
+    """Set (or clear, with scheduled_at=null) when this approved email is sent automatically."""
+    when = _schedule_time(req.scheduled_at)
     conn = db.connect()
     try:
-        if not db.get_item(conn, item_id):
+        item = db.get_item(conn, item_id)
+        if not item:
             raise HTTPException(404, f"{item_id} not found")
-        db.update_item_fields(conn, item_id, scheduled_at=req.scheduled_at)
-        return {"status": "ok"}
+        if when and item.stage != "pending":
+            raise HTTPException(409, "approve this email before scheduling it")
+        db.update_item_fields(conn, item_id, scheduled_at=when)
+        if when:
+            scheduled_send.arm(conn, item_id, when)
+        return {"status": "ok", "sender_checked_at": scheduled_send.last_checked(conn)}
     finally:
         conn.close()
 

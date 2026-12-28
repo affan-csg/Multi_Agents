@@ -154,3 +154,140 @@ export function combineGrounding(
     priced: true,
   };
 }
+
+// --- date ranges and period comparison -------------------------------------
+
+export type UsageWindow = "latest_run" | "7d" | "30d" | "all" | "custom";
+
+export interface UsageRange {
+  since?: string;
+  until?: string;
+  /** The period of the same length just before, when the range has a length. */
+  previous?: { since: string; until: string };
+}
+
+const HOUR = 3_600_000;
+const DAY = 24 * HOUR;
+const iso = (ms: number) => new Date(ms).toISOString();
+
+/** Dates are UTC days. "Now" is rounded down to the hour so a re-render asks for the same range. */
+export function usageRange(
+  window: UsageWindow,
+  { from, to, latestRunStart, now = Date.now() }:
+    { from?: string; to?: string; latestRunStart?: string; now?: number } = {},
+): UsageRange {
+  const spanning = (since: number, length: number, until?: number): UsageRange => ({
+    since: iso(since),
+    until: until === undefined ? undefined : iso(until),
+    previous: { since: iso(since - length), until: iso(since) },
+  });
+  if (window === "7d" || window === "30d") {
+    const length = (window === "7d" ? 7 : 30) * DAY;
+    return spanning(Math.floor(now / HOUR) * HOUR - length, length);
+  }
+  if (window === "latest_run") return latestRunStart ? { since: latestRunStart } : {};
+  if (window === "custom") {
+    const start = from ? Date.parse(`${from}T00:00:00Z`) : NaN;
+    const end = to ? Date.parse(`${to}T00:00:00Z`) + DAY : NaN;
+    if (!Number.isNaN(start) && !Number.isNaN(end) && end > start) return spanning(start, end - start, end);
+    return {
+      since: Number.isNaN(start) ? undefined : iso(start),
+      until: Number.isNaN(end) ? undefined : iso(end),
+    };
+  }
+  return {};
+}
+
+/** Change from the previous period, or null when there is nothing to compare with. */
+export function percentChange(current: number, previous: number): number | null {
+  return previous > 0 ? Math.round(((current - previous) / previous) * 100) : null;
+}
+
+// --- trends ----------------------------------------------------------------
+
+export type Granularity = "day" | "week" | "month";
+
+export interface TrendPoint { date: string; research: number; outreach: number; searches: number }
+
+/** The Monday (UTC) of a day's week, or its month. */
+export function periodKey(date: string, by: Granularity): string {
+  if (by === "month") return date.slice(0, 7);
+  if (by === "day") return date;
+  const day = new Date(`${date}T00:00:00Z`);
+  return iso(day.getTime() - ((day.getUTCDay() + 6) % 7) * DAY).slice(0, 10);
+}
+
+/** Estimated cost per period and agent: tokens plus searches at list price. */
+export function trend(
+  research: UsageSummary | null | undefined,
+  outreach: UsageSummary | null | undefined,
+  by: Granularity,
+): TrendPoint[] {
+  const perQuery = combineGrounding(research, outreach).per_thousand_after / 1000;
+  const points = new Map<string, TrendPoint>();
+  for (const [agent, data] of [["research", research], ["outreach", outreach]] as const) {
+    for (const bucket of data?.providers?.gemini?.daily ?? []) {
+      const date = periodKey(bucket.date, by);
+      const point = points.get(date) ?? { date, research: 0, outreach: 0, searches: 0 };
+      const searches = bucket.grounding_requests ?? 0;
+      point[agent] += (bucket.est_cost_usd ?? 0) + searches * perQuery;
+      point.searches += searches;
+      points.set(date, point);
+    }
+  }
+  return Array.from(points.values()).sort((a, b) => a.date.localeCompare(b.date));
+}
+
+// --- unit costs and alerts -------------------------------------------------
+
+export interface UnitCosts {
+  totalUsd: number;
+  companies: number;
+  qualified: number;
+  drafts: number;
+  perCompany: number | null;
+  perQualified: number | null;
+  perDraft: number | null;
+}
+
+/** Companies and qualified prospects come from Research, drafts from Outreach. */
+export function unitCosts(research?: UsageSummary | null, outreach?: UsageSummary | null): UnitCosts {
+  const r = research?.units;
+  const o = outreach?.units;
+  const per = (usd_: number | undefined, count: number | undefined) =>
+    usd_ !== undefined && count ? usd_ / count : null;
+  return {
+    totalUsd: (r?.total_usd ?? 0) + (o?.total_usd ?? 0),
+    companies: r?.researched_companies ?? 0,
+    qualified: r?.qualified_prospects ?? 0,
+    drafts: o?.drafts ?? 0,
+    perCompany: per(r?.total_usd, r?.researched_companies),
+    perQualified: per(r?.total_usd, r?.qualified_prospects),
+    perDraft: per(o?.drafting_usd, o?.drafts),
+  };
+}
+
+/** A latest day far above the other days of the range. Information only. */
+export function spendSpike(daily: TrendPoint[]): string | null {
+  if (daily.length < 4) return null;
+  const total = (p: TrendPoint) => p.research + p.outreach;
+  const latest = daily[daily.length - 1];
+  const usual = daily.slice(0, -1).reduce((sum, p) => sum + total(p), 0) / (daily.length - 1);
+  return total(latest) > Math.max(1, 3 * usual)
+    ? `Spend on ${latest.date} was ${usd(total(latest))}, against ${usd(usual)} on a usual day.`
+    : null;
+}
+
+export function usageAlerts(research?: UsageSummary | null, outreach?: UsageSummary | null): string[] {
+  const found: string[] = [];
+  const spike = spendSpike(trend(research, outreach, "day"));
+  if (spike) found.push(spike);
+  const grounding = combineGrounding(research, outreach);
+  if (grounding.billable_requests > 0) {
+    found.push(`${num(grounding.billable_requests)} searches are beyond the free monthly allowance.`);
+  }
+  for (const [name, data] of [["Research", research], ["Outreach", outreach]] as const) {
+    for (const alert of data?.alerts ?? []) found.push(`${name}: ${alert.message}`);
+  }
+  return found;
+}

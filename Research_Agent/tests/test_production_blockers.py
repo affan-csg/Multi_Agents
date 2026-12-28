@@ -57,13 +57,20 @@ def test_a_restarted_run_keeps_what_it_had_spent(monkeypatch):
         assert budget.spent == 0.0
 
 
-def test_the_default_limit_follows_the_pipeline(monkeypatch):
-    monkeypatch.delenv(run_budget.ENV_LIMIT, raising=False)
-    monkeypatch.delenv("RESEARCH_PIPELINE", raising=False)
-    assert run_budget.limit_for(3) is None                 # the original pipeline is unchanged
-    monkeypatch.setenv("RESEARCH_PIPELINE", "v2")
-    monkeypatch.setenv("RESEARCH_MAX_USD_PER_COMPANY", "1.0")
-    assert run_budget.limit_for(3) == 4.0
+@pytest.mark.parametrize("pipeline", ["", "v2"])
+@pytest.mark.parametrize("limit", [None, "", "0", "-1", "lots"])
+def test_spending_never_stops_a_run_unless_a_limit_is_set(monkeypatch, pipeline, limit):
+    monkeypatch.setenv("RESEARCH_PIPELINE", pipeline)
+    monkeypatch.setenv("RESEARCH_MAX_USD_PER_COMPANY", "0.01")    # a company limit sets no run limit
+    if limit is None:
+        monkeypatch.delenv(run_budget.ENV_LIMIT, raising=False)
+    else:
+        monkeypatch.setenv(run_budget.ENV_LIMIT, limit)
+    sent = []
+    with run_budget.scope(Rows([{"est_cost_usd": 10_000.0}]), "r1", 3) as budget:
+        run_budget.add(10_000.0)
+        gemini_queue.generate_content(lambda: sent.append(1), call_kind="enrich_firmographics")
+    assert budget is None and sent
 
 
 @pytest.mark.parametrize("said", [

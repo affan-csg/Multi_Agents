@@ -467,7 +467,7 @@ to Massive; itential.com and profisee.com are unchanged. Companies already store
 **Blocked websites.** A refusal is not worked around. When a site cannot be read, V2's searches are now told to look
 for what the company publishes elsewhere (newswire releases, its job board, filings, other official domains).
 
-**Run spending limit** (`run_budget.py`). Discovery, research, job search and qualification all pass the request
+**Run spending limit** (`run_budget.py`; optional and off by default since 2026-12-28, as is the per-company limit). Discovery, research, job search and qualification all pass the request
 queue, which now refuses a request that would pass the run's limit, counting requests still in flight. Outreach has
 its own daily limit for drafting and replies. Both work from list-price estimates, and a reply larger than expected
 can pass a limit by the difference. Re-research commands keep their own call budget and per-company limit.

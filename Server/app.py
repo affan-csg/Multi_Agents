@@ -210,6 +210,7 @@ _AUTH_PUBLIC_PATHS = {
     "/healthz",
     "/livez",
     "/outreach/automation/trigger",
+    "/outreach/automation/send-scheduled",
     # Third-party webhook (Calendly can't send our token).
     "/calendly/webhook",
     "/outreach/calendly/webhook",
