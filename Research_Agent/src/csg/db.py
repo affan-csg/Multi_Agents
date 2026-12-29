@@ -1671,7 +1671,7 @@ def has_acceptable_contact(conn: SupabaseConn, domain: str) -> bool:
     whose contact has no title on record is not (that is no evidence against the person)."""
     from . import contact_relevance
     return contact_relevance.has_acceptable(conn.select(
-        "contacts", domain=f"eq.{domain}", select="email,verification,position,department,seniority"))
+        "contacts", domain=f"eq.{domain}", select="email,verification,position,department,seniority,first_name,last_name"))
 
 
 def contacts_by_domain(conn: SupabaseConn, domains: list[str]) -> dict[str, list[dict[str, Any]]]:

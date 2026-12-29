@@ -21,6 +21,9 @@ the model, scoring, qualification or the rules that accept evidence.
 ``RESEARCH_OPT_PAGE_FIRST``
     Read the cited page and the company's own pages before a value is kept on
     the model's word. Saves nothing; it upgrades evidence.
+``RESEARCH_OPT_RETRY_KEY_FIELDS``
+    The prompt asks for an alternate query only for scoring and hiring inputs, not for every
+    field the first searches did not answer.
 """
 
 from __future__ import annotations
@@ -36,7 +39,14 @@ SEARCH_BUDGET = "RESEARCH_OPT_SEARCH_BUDGET"
 DISCOVERY_ON_DEMAND = "RESEARCH_OPT_DISCOVERY_ON_DEMAND"
 OUTPUT_LIMIT = "RESEARCH_OPT_OUTPUT_LIMIT"
 PAGE_FIRST = "RESEARCH_OPT_PAGE_FIRST"
-FLAGS = (SKIP_REASK, LOW_THINKING, SEARCH_BUDGET, DISCOVERY_ON_DEMAND, OUTPUT_LIMIT, PAGE_FIRST)
+RETRY_KEY_FIELDS = "RESEARCH_OPT_RETRY_KEY_FIELDS"
+FLAGS = (SKIP_REASK, LOW_THINKING, SEARCH_BUDGET, DISCOVERY_ON_DEMAND, OUTPUT_LIMIT, PAGE_FIRST,
+         RETRY_KEY_FIELDS)
+
+# Still searched a second time when the first queries find nothing: what scoring, tiering,
+# the hand-off and a draft read.
+KEY_FIELDS = ("headquarters", "employee_count", "employee_range", "revenue", "funding", "total_funding",
+              "industry", "description", "leadership", "hiring_service_fit", "hiring_trends")
 
 # Queries per call. The baseline averaged 17 (identity), 13 (financials) and 24 (profile).
 # Override with RESEARCH_SEARCH_BUDGETS="identity=10,profile=14".
@@ -71,6 +81,18 @@ def enabled(flag: str) -> bool:
 
 def active() -> list[str]:
     return [flag for flag in FLAGS if enabled(flag)]
+
+
+def retry_rule(rule: str) -> str:
+    """The prompt's "search again" line: as written, or narrowed to the key fields."""
+    if not enabled(RETRY_KEY_FIELDS):
+        return rule
+    return (
+        f"- Only for {', '.join(KEY_FIELDS)}: if your first search returns no result, try one alternate"
+        " query (a different phrasing, the legal or trading name, or a parent or subsidiary) before"
+        ' writing "No verified information found for <field>.". For every other field your searches did'
+        " not answer, write that sentence without searching again for it."
+    )
 
 
 def max_output_tokens() -> Optional[int]:

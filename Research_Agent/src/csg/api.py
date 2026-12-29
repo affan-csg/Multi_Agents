@@ -26,7 +26,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, model_validator
 
 from . import contact_relevance, contacts as contacts_mod, db, dedupe as dedupe_mod, discover as discover_mod, qualify as qualify_mod, handoff
-from . import advance, db_usage, job_display, recipients, source_access
+from . import advance, db_usage, job_display, recipients, research_gate, source_access
 from . import usage_tracker
 from . import refill as refill_mod
 from . import rescore as rescore_mod
@@ -1167,6 +1167,40 @@ def resume_run(run_id: str, req: Optional[ResumeRequest] = None,
                 })
             return _start_scoped_resume(conn, run_id, selected, len(stalled), idempotency_key)
         return _start_full_resume(conn, run_id, stalled, idempotency_key)
+    finally:
+        conn.close()
+
+
+@app.post("/runs/{run_id}/companies/{domain}/research-full")
+def research_fully(run_id: str, domain: str,
+                   idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key")) -> dict[str, Any]:
+    """Research a limited-research company in full (research_gate): one paid re-research,
+    job discovery and re-score for this company under its run. ``all`` means the run that
+    scored it last. Needs an Idempotency-Key, so a repeated click buys nothing twice."""
+    if not idempotency_key:
+        raise HTTPException(400, detail={"error": "idempotency_key_required",
+                                         "message": "this request requires an Idempotency-Key header"})
+    conn = db.connect()
+    try:
+        company = db.get_company(conn, domain)
+        if not company:
+            raise HTTPException(404, f"{domain} not found")
+        if run_id == "all":
+            run_id = next((r["run_id"] for r in db.latest_scores_per_domain(conn) if r["domain"] == domain), "")
+        if not run_id or not any(r["domain"] == domain for r in db.get_scores(conn, run_id)):
+            raise HTTPException(404, f"{domain} was not scored in this run")
+        record = company.research_outcomes.get(research_gate.KEY) or {}
+        if not (research_gate.is_limited(company.research_outcomes) or research_gate.full_requested(company)):
+            raise HTTPException(400, "this company was already researched in full")
+        # Saved before the job is queued: a worker may take the job at once.
+        company.research_outcomes[research_gate.KEY] = {**record, "full_requested": True}
+        db.upsert_company(conn, company)
+        try:
+            return _start_scoped_resume(conn, run_id, [company.domain], 1, idempotency_key)
+        except HTTPException:
+            company.research_outcomes[research_gate.KEY] = record
+            db.upsert_company(conn, company)
+            raise
     finally:
         conn.close()
 

@@ -67,6 +67,11 @@ DEFAULT_CAMPAIGN_TIMEOUT_SECONDS = 300.0
 # that in fact finished moments later. Default now matches the campaign ceiling
 # (the Cloud Run request limit), and is overridable for ops.
 DEFAULT_IMPORT_TIMEOUT_SECONDS = 300.0
+# The limit above is how long a job may go without PROGRESS. This is the most one wait may last however busy the
+# job stays (a large selection drafts one email at a time, so a total limit alone reports working jobs as failed).
+DEFAULT_IMPORT_MAX_SECONDS = 3600.0
+# Status reads that may fail in a row (a busy or restarting server) before the wait gives up.
+MAX_POLL_FAILURES = 5
 
 
 def _timeout_env(name: str, default: float) -> float:
@@ -173,7 +178,9 @@ class OutreachClient:
         puts every imported eligible company into that campaign as a Manual
         Review card (idempotent -- a company that already has one is left alone),
         so a single call both caches the prospects and reconciles the campaign.
-        `timeout` defaults to OUTREACH_IMPORT_TIMEOUT_SECONDS (300s)."""
+        `timeout` is how long the job may show no progress (OUTREACH_IMPORT_TIMEOUT_SECONDS, 300s); a job that
+        keeps advancing is waited for, up to OUTREACH_IMPORT_MAX_SECONDS. Giving up does not stop the job:
+        asking for the same import again reaches the one still running (Outreach's ``POST /import``)."""
         timeout = timeout if timeout is not None else _import_timeout()
         headers = {"Idempotency-Key": idempotency_key} if idempotency_key else None
         body: dict[str, Any] = {"run_id": run_id, "tiers": tiers}
@@ -187,8 +194,19 @@ class OutreachClient:
             raise OutreachClientError(f"POST /import did not return a job_id: {started}", retryable=True)
 
         deadline = time.monotonic() + timeout
+        ceiling = time.monotonic() + max(timeout, _timeout_env("OUTREACH_IMPORT_MAX_SECONDS", DEFAULT_IMPORT_MAX_SECONDS))
+        seen: Optional[tuple[Any, ...]] = None
+        failures = 0
         while True:
-            snap = self._get(f"/jobs/{job_id}")
+            try:
+                snap = self._get(f"/jobs/{job_id}")
+            except OutreachClientError as exc:
+                failures += 1
+                if not exc.retryable or failures >= MAX_POLL_FAILURES or time.monotonic() > deadline:
+                    raise
+                time.sleep(poll_interval)
+                continue
+            failures = 0
             status = snap.get("status")
             if status == "done":
                 return snap.get("result") or {}
@@ -196,9 +214,14 @@ class OutreachClient:
                 raise OutreachClientError(
                     f"Outreach import job failed: {snap.get('error')}", retryable=True,
                 )
-            if time.monotonic() > deadline:
+            progress = (status, snap.get("done"), snap.get("total"), snap.get("current_domain"))
+            if seen is not None and progress != seen:
+                deadline = time.monotonic() + timeout
+            seen = progress
+            if time.monotonic() > min(deadline, ceiling):
                 raise OutreachClientError(
-                    f"Outreach import job {job_id} did not finish within {timeout}s", retryable=True,
+                    f"Outreach import job {job_id} did not finish within {timeout}s without progress; it may still "
+                    "be running", retryable=True,
                 )
             time.sleep(poll_interval)
 

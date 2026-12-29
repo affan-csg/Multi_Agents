@@ -480,6 +480,10 @@ async def run(ctx: Context) -> None:
                 state["corpus_sha"] = corpus.sha
                 state["extracted_at"] = datetime.now(timezone.utc).isoformat()
 
+        # 1b. Jobs first (optional): a company that cannot reach Tier C is not searched.
+        searched = any(stage in state["done"] for stage in ("search", "search_b", "recover"))
+        gate = await _jobs_first(company, corpus.readable) if not searched else {}
+
         # 2. Search only for what is still open.
         def search_prompt(asked: tuple[str, ...], queries: int, questions: bool, note: str) -> str:
             chosen = coverage.plan(company, site_status=research._site_status.get()) if questions else None
@@ -500,7 +504,9 @@ async def run(ctx: Context) -> None:
             research._record_gap_results(company, asked, completed=completed)
 
         limit, queries = int(cap["search_fields"]), int(cap["search_queries"])
-        if corpus.readable:
+        if gate.get("limited"):
+            state["skipped"].append({"stage": "search", "why": "jobs_first_" + gate["reason"]})
+        elif corpus.readable:
             await search("search", search_fields(company, fields, limit, has_careers_page=has_careers_page),
                          queries, questions=True)
         else:
@@ -516,13 +522,16 @@ async def run(ctx: Context) -> None:
         # 3. One more search, only for scoring and hiring inputs: lost, or unsourced.
         ungrounded = state["ungrounded"]
         # A company every answer places outside the run is never selected from it: its second search is not bought.
-        if placed_outside(RUN_STATES.get(), stated_hq):
+        if gate.get("limited"):
+            pass    # recorded above
+        elif placed_outside(RUN_STATES.get(), stated_hq):
             state["skipped"].append({"stage": "recover", "why": "outside_run_states"})
         else:
             await search("recover", recovery_fields(company, ungrounded=ungrounded), int(cap["recovery_queries"]),
                          questions=False, note=_RECOVERY_NOTE if ungrounded else "")
 
         _forget_answered_omissions(company, state["asked"])
+        _close_full_request(company, state["done"])
         note_spend()
         # What is still open and no request ever asked about, so a gap is never silent.
         state["not_searched"] = [f for f in fields if not settled(company, f) and f not in state["asked"]]
@@ -534,6 +543,31 @@ async def run(ctx: Context) -> None:
               spent_usd=state["spent_usd"], search_queries=state["search_queries"],
               requests=state["requests"], pages=state["pages"],
               skipped=[s["why"] for s in state["skipped"]])
+
+
+async def _jobs_first(company: Company, site_readable: bool) -> dict[str, Any]:
+    """The jobs-first record for this company (research_gate), empty when the switch is off."""
+    from .. import research_gate
+
+    previous = company.research_outcomes.get(research_gate.KEY)
+    if research_gate.full_requested(company):
+        record = {"limited": False, "full_requested": True, "full_because": "requested"}
+    elif not research_gate.enabled():
+        if not previous:
+            return {}
+        record = {"limited": False, "full_because": "switch_off"}
+    else:
+        record = await research_gate.check(company, site_readable=site_readable, settled=settled)
+    company.research_outcomes[research_gate.KEY] = record
+    return record
+
+
+def _close_full_request(company: Company, done: list[str]) -> None:
+    """A "research fully" request is met once a search has answered; until then it stays for a retry."""
+    from .. import research_gate
+
+    if research_gate.full_requested(company) and ("search" in done or "search_b" in done):
+        company.research_outcomes[research_gate.KEY] = {"limited": False, "full_because": "requested"}
 
 
 # A field whose outcome is one of these has been answered: its value, or that there is none.

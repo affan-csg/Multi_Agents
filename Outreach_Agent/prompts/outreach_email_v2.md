@@ -36,7 +36,8 @@ You may state ONLY facts that appear in the FACT SHEET below, and ONLY things ab
 6. Never say that hiring, finding or filling anyone is hard, slow, competitive or time-consuming, and never describe what companies or teams usually face. You do not know that about this company.
 7. One ask only. Do not ask for a call twice.
 8. The subject is at most {{max_subject}} characters, specific to this company (not "Quick question" or "Hiring support"), with no colon-labels and no markdown.
-9. Do NOT write a greeting, a sign-off, or a signature: they are added for you. Write only the paragraphs between them.
+9. Lead with the hiring need. Do not describe the company back to its own reader ("Your company operates as ...", their marketing wording), and do not say where you saw something ("named in your job postings", "on your job sources"): just name the role and what it involves.
+10. Do NOT write a greeting, a sign-off, or a signature: they are added for you. Write only the paragraphs between them.
 
 Two examples of the SHAPE and TONE wanted. Their companies, roles and facts are made up; never reuse their wording or their facts.
 

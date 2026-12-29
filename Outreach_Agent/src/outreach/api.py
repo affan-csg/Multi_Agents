@@ -483,8 +483,11 @@ def start_import(req: ImportRequest, idempotency_key: Optional[str] = Header(def
                 ingest._campaign_for_adding(conn, req.campaign_id)
             except ingest.AddProspectsError as exc:
                 raise HTTPException(exc.status, str(exc))
+            running = jobs.active_import(conn, req.model_dump())
         finally:
             conn.close()
+        if running:
+            return {"job_id": running["job_id"]}      # the same import is under way: wait for that one
     job = _new_job(kind="import", payload=req.model_dump(), campaign_id=req.campaign_id, idempotency_key=idempotency_key)
     if job.start_allowed:
         _MAIN_LOOP.run_in_executor(None, _run_import_job, job, req)

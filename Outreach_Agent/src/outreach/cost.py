@@ -30,6 +30,9 @@ So the billed breakdown is:
     cached =  cached                         @ cached_input_per_million
     output = (candidates + thoughts)         @ output_per_million
 
+A reply served by Flex PayGo (``traffic_type`` ON_DEMAND_FLEX) has its token cost
+multiplied by ``flex_price_multiplier``; searches are not discounted.
+
 Grounding (Google Search) is billed per REQUEST per month with a free tier,
 NOT per token; its count comes from ``grounding_request_count`` (read from the
 candidate's ``grounding_metadata.web_search_queries``), and the per-call cost is
@@ -189,7 +192,17 @@ def _model_rates(pricing: dict[str, Any], model: Optional[str]) -> Optional[dict
     return None
 
 
-def estimate_cost(tokens: TokenCounts, model: Optional[str]) -> Optional[float]:
+FLEX_PRICE_MULTIPLIER = 0.5      # Flex PayGo: half the standard token price
+
+
+def is_flex(traffic_type: Any) -> bool:
+    """Whether a response's ``usage_metadata.traffic_type`` says Flex served it. Read from the
+    reply, never from a setting: a request served at the standard rate is priced at it."""
+    return str(getattr(traffic_type, "value", traffic_type) or "").upper() == "ON_DEMAND_FLEX"
+
+
+def estimate_cost(tokens: TokenCounts, model: Optional[str],
+                  traffic_type: Any = None) -> Optional[float]:
     """Dollar ESTIMATE for one call's TOKEN cost (grounding excluded -- it is a
     monthly, per-request charge reconciled elsewhere). Returns ``None`` when
     there is no price for the model or no token data to price, so the caller can
@@ -223,6 +236,8 @@ def estimate_cost(tokens: TokenCounts, model: Optional[str]) -> Optional[float]:
         + cached * cache_rate / 1_000_000
         + output * out_rate / 1_000_000
     )
+    if is_flex(traffic_type):
+        cost *= float(load_pricing().get("flex_price_multiplier", FLEX_PRICE_MULTIPLIER))
     return round(cost, 6)
 
 

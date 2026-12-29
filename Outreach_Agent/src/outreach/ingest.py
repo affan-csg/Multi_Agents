@@ -613,7 +613,14 @@ def _create_items(
             personalized_from=draft.personalized_from,
             to_email=recipients.address(p),
         )
-        db.create_item(conn, item)
+        try:
+            db.create_item(conn, item)
+        except db.SupabaseError:
+            # One card per company per campaign: another request made this one while it was being drafted.
+            # Theirs stands; the rest of the batch goes on.
+            if any(i.campaign_id == campaign.campaign_id for i in db.items_for_domains(conn, [p.research_domain])):
+                continue
+            raise
         created.append(item)
         # The first draft, kept for good: every later edit, the approval and the send are snapshots beside it.
         from .learning import snapshots as lifecycle

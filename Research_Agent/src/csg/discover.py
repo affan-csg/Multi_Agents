@@ -30,14 +30,15 @@ import inspect
 import os
 import uuid
 from types import SimpleNamespace
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Optional
 
-from . import contacts as contacts_mod, db, export, geo_scope, job_search, pipeline, qualify as qualify_mod, snapshots, handoff, run_budget, site_screen
+from . import contacts as contacts_mod, db, export, geo_scope, job_search, pipeline, qualify as qualify_mod, snapshots, handoff, run_budget, site_screen, research_gate
 from .discovery import pipeline_v2
 from .dedupe import Match, normalize_domain
-from .config import Config
+from .config import Config, load_config
 from .db import SupabaseConn
 from .discovery import (DiscoveryError, WebSearchProvider, deduplicate_and_resolve,
                         enrich_company_firmographics)
@@ -327,6 +328,11 @@ def _enrichment_checkpoint_is_reusable(checkpoint: Optional[dict[str, Any]]) -> 
     return stored_enrichment_is_terminal(summary) and not reason
 
 
+def _checkpoint_is_limited(checkpoint: Optional[dict[str, Any]]) -> bool:
+    company = ((checkpoint or {}).get("payload") or {}).get("company") or {}
+    return research_gate.is_limited(company.get("research_outcomes"))
+
+
 def _site_checkpoint_company(payload: dict[str, Any]) -> Optional[Company]:
     saved = payload.get("company")
     if not isinstance(saved, dict):
@@ -423,6 +429,8 @@ class DiscoveryStats:
     advancement_error: Optional[str] = None
     duplicates_existing: int = 0
     company_outcomes: list[dict[str, Any]] = field(default_factory=list)
+    run_started_at: Optional[str] = None          # the run's own start, which dates its campaign
+    selected_tier_counts: dict = field(default_factory=dict)
     discovery_target: int = 0
     """The number of eligible new companies this run was asked to find."""
     eligible_found: int = 0
@@ -560,7 +568,7 @@ class DiscoveryStats:
 
 def _needs_enrichment(existing: Optional[Company]) -> bool:
     """Enrich unless persisted field outcomes prove the research is terminal."""
-    if existing is None:
+    if existing is None or research_gate.full_requested(existing):
         return True
     return not stored_enrichment_is_terminal(
         existing.research_outcomes.get("_summary"),
@@ -731,6 +739,8 @@ async def _enrich_all(
             ):
                 setattr(company, field, getattr(existing, field))
         checkpoint = checkpoint_load(f"enrich:{c.domain}") if checkpoint_load else None
+        if research_gate.full_requested(existing) and _checkpoint_is_limited(checkpoint):
+            checkpoint = None   # an earlier job's limited research does not answer "research fully"
         if _enrichment_checkpoint_is_reusable(checkpoint):
             company = _restore_checkpoint_company(checkpoint or {}, company)
             skipped += 1
@@ -1625,6 +1635,7 @@ async def run_discovery(
             if stats.qualify or stats.contacts:
                 if ensure_owned:
                     ensure_owned()
+                describe_run(conn, rid, stats)
                 await _call_with_compatible_kwargs(
                     _handoff_to_outreach,
                     cfg, rid, stats, on_progress,
@@ -1842,6 +1853,7 @@ async def _auto_qualify_and_contact(
     stats.advanced_domains = domains
     stats.not_advanced_beyond_cap = [r["domain"] for r in selection.beyond]
     stats.auto_qualify_top_n = len(domains)
+    stats.selected_tier_counts = dict(Counter(r.get("tier") for r in selection.selected))
     stats.auto_qualify_skipped_tier = 0
     if not domains:
         return
@@ -1894,12 +1906,37 @@ async def _auto_qualify_and_contact(
     stats.exports = _export_files(conn, run_id)
 
 
+def describe_run(conn: Any, run_id: str, stats: DiscoveryStats) -> None:
+    """Fill in the run's start and (when the caller does not know it) its region, for naming its campaign.
+
+    A run row holds no region: it is the one the run's discovery job was asked for, else the region most of the
+    companies it scored carry (a command-line run has no job). Reads only and never raises: a name is not worth
+    failing a hand-off over."""
+    try:
+        rows = conn.select("runs", run_id=f"eq.{run_id}", select="started_at", limit=1)
+        stats.run_started_at = rows[0].get("started_at") if rows else None
+        if stats.region:
+            return
+        jobs_ = conn.select("agent_jobs", run_id=f"eq.{run_id}", kind="eq.discover", select="request_payload", limit=1)
+        region = (jobs_[0].get("request_payload") or {}).get("region") if jobs_ else None
+        if region:
+            stats.region = load_config().resolve_region(region) or region
+            return
+        regions = Counter(r.get("region") for r in db.get_scores(conn, run_id) if r.get("region"))
+        if regions:
+            stats.region = regions.most_common(1)[0][0]
+    except Exception as exc:
+        print(f"  [WARN] could not read the run's region and date: {type(exc).__name__}: {exc}")
+
+
 def _campaign_name(run_id: str, stats: DiscoveryStats, imported_count: int) -> str:
     """Build a human-readable campaign name from what this run actually found,
     instead of exposing the internal run_id (e.g. 'disc-20260918-034949') as
     the name -- a person scanning the campaign list needs to recognize a
     campaign by region/date/size at a glance, not decode a job id."""
     tiers = stats.pipeline.tiers if stats.pipeline else {}
+    if not tiers:   # a continued run scores nothing: count the tiers of the companies it selected
+        tiers = stats.selected_tier_counts
     tier_a, tier_b = tiers.get("A", 0), tiers.get("B", 0)
     counted = (("A", tier_a), ("B", tier_b))
     if stats.auto_qualify_tiers == "ABC":   # the only selection that can hand over Tier C companies
@@ -1907,12 +1944,19 @@ def _campaign_name(run_id: str, stats: DiscoveryStats, imported_count: int) -> s
     tier_bits = [f"{n} Tier {t}" for t, n in counted if n]
     tier_summary = " + ".join(tier_bits) if tier_bits else f"{imported_count} prospects"
 
-    try:
-        when = datetime.strptime(run_id, "disc-%Y%m%d-%H%M%S")
-    except ValueError:
-        when = datetime.now()
+    when = None
+    if stats.run_started_at:
+        try:
+            when = datetime.fromisoformat(str(stats.run_started_at).replace("Z", "+00:00"))
+        except ValueError:
+            pass
+    if when is None:
+        try:
+            when = datetime.strptime(run_id, "disc-%Y%m%d-%H%M%S")
+        except ValueError:
+            when = datetime.now()
 
-    region = stats.region or "Unknown region"
+    region = stats.region or "Research run"
     return f"{region} — {tier_summary} ({when.strftime('%b')} {when.day}, {when.year})"
 
 
@@ -2141,6 +2185,10 @@ def run_handoff_import(
                 domains=selected, campaign_id=campaign_id,
             )
         except Exception as exc:
+            # A wait that gave up (or a passing outage) is asked again: Outreach answers a repeat of an import
+            # that is still running with that same job, so this resumes the wait instead of starting a second one.
+            if getattr(exc, "retryable", False) and attempt + 1 < HANDOFF_IMPORT_ATTEMPTS:
+                continue
             setattr(exc, "stage", "import")
             raise
         if ensure_owned:

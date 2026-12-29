@@ -13,6 +13,7 @@ scoring that follows is deterministic and free.
 from __future__ import annotations
 
 import asyncio
+from collections import Counter
 import json
 import uuid
 from pathlib import Path
@@ -652,8 +653,24 @@ def advance_cmd(
             console.print(f"[red]{exc}[/red]")
             raise typer.Exit(1)
         console.print(f"qualification: {stats.qualify}\ncontacts: {stats.contacts}\nOutreach: {stats.outreach}")
+        if (stats.outreach or {}).get("status") == "incomplete":
+            console.print(f"[yellow]The hand-off is not finished.[/yellow] [bold]csg complete-handoff {run_id}[/bold] "
+                          "finishes it: nothing already done is repeated.")
     finally:
         conn.close()
+
+
+def _handoff_name(conn, run_id: str, selected: list[str], tiers: list[str]) -> str:
+    """The same "region, tiers, date" name the automatic hand-off gives (used only if the run has no campaign yet)."""
+    stats = discover_mod.DiscoveryStats(run_id=run_id, auto_qualify_tiers="ABC" if "C" in tiers else None)
+    discover_mod.describe_run(conn, run_id, stats)
+    try:
+        chosen = set(selected)
+        stats.selected_tier_counts = dict(Counter(r.get("tier") for r in db.get_scores(conn, run_id)
+                                                  if r["domain"] in chosen))
+    except Exception:
+        pass                       # the name then counts the companies instead of their tiers
+    return discover_mod._campaign_name(run_id, stats, len(selected))
 
 
 @app.command("complete-handoff")
@@ -698,6 +715,7 @@ def complete_handoff(
                      else handoff.ADVANCING_TIERS)
         if any(advanced.tiers_for(d) == "ABC" for d in selected):
             tiers = list(handoff.SELECTABLE_TIERS)
+        campaign_name = _handoff_name(conn, run_id, selected, tiers)
     finally:
         conn.close()
 
@@ -706,7 +724,7 @@ def complete_handoff(
     try:
         result = discover_mod.run_handoff_import(
             client, run_id=run_id, selected=selected, tiers=tiers,
-            campaign_name=f"{run_id} hand-off", attempt_id=uuid.uuid4().hex,
+            campaign_name=campaign_name, attempt_id=uuid.uuid4().hex,
         )
     except OutreachClientError as exc:
         console.print(f"[red]Outreach could not be reached:[/red] {exc} "

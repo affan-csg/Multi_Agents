@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import os
 import uuid
 from typing import Any, Optional
@@ -45,6 +45,38 @@ def create(
         conn.insert(TABLE, [row])
     row["_created"] = True
     return row
+
+
+def active_import(conn: SupabaseConn, payload: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """The import into this campaign that asks for exactly the same work and is still alive, or None.
+
+    A caller that stopped waiting asks again; starting a second job beside the first would draft every company
+    twice. Alive means queued, or running, within one lease: a job left behind longer than that is the recovery
+    scan's to finish, and a new request is not held up by it."""
+    select = getattr(conn, "select", None)
+    if not callable(select) or not payload.get("campaign_id"):
+        return None
+
+    def same(other: dict[str, Any]) -> bool:
+        def normal(value: Any) -> Any:
+            return sorted(value) if isinstance(value, list) else value
+        return all(normal(payload.get(k)) == normal(other.get(k)) for k in set(payload) | set(other))
+
+    rows = select(TABLE, kind="eq.import", campaign_id=f"eq.{payload['campaign_id']}",
+                  status="in.(pending,running)", order="created_at.desc", limit=10)
+    now = utcnow()
+    for row in rows:
+        stamp = row.get("lease_until") if row.get("status") == "running" else row.get("updated_at")
+        if not stamp or not same(row.get("request_payload") or {}):
+            continue
+        until = datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+        if row.get("status") != "running":
+            until += timedelta(seconds=LEASE_SECONDS)
+        if until.tzinfo:                        # the database answers with an offset; utcnow() is naive UTC
+            until = until.astimezone(timezone.utc).replace(tzinfo=None)
+        if until > now:
+            return row
+    return None
 
 
 def get(conn: SupabaseConn, job_id: str) -> Optional[dict[str, Any]]:

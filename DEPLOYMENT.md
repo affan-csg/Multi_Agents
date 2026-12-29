@@ -351,6 +351,8 @@ Turning V2 off does not undo these. The only way back is to roll the revision ba
 | Variable | Service | Default | Meaning |
 |---|---|---|---|
 | `RESEARCH_PIPELINE` | worker and API | unset | `v2` enables the pipeline |
+| `RESEARCH_JOBS_FIRST` | worker and API | unset (off) | V2 only: skip the searches for a company that cannot reach Tier C (`Research_Agent/docs/jobs_first_plan.md`); the company page then offers "Research fully" |
+| `RESEARCH_JOBS_FIRST_NO_SOURCE` | worker and API | unset | `limit` also skips a company for which no job source was found; openings are not ruled out |
 | `RESEARCH_MAX_USD_PER_COMPANY` | worker and API | unset (no limit) | optional: estimated research spend allowed per company (V2) |
 | `RESEARCH_RUN_MAX_USD` | worker and API | unset (no limit) | optional: estimated spend limit for one run, both pipelines |
 | `RESEARCH_V2_MAX_REQUESTS` | worker and API | 6 | research requests per company (V2); a count, not a spending limit |
@@ -358,6 +360,17 @@ Turning V2 off does not undo these. The only way back is to roll the revision ba
 | `OUTREACH_GEMINI_DAILY_MAX_USD` | API | unset | daily limit for drafting and replies; independent of V2 |
 
 By default spending never stops research, so watch the AI Usage tab and keep a budget alert on the Google Cloud billing account. If a limit is set, its amounts are estimates at list price, not the bill, and a reply larger than expected can pass it by the difference. A service that was given `RESEARCH_RUN_MAX_USD` or `RESEARCH_MAX_USD_PER_COMPANY` keeps it until it is removed (`--remove-env-vars`). Other tuning variables are listed in `Research_Agent/.env.example`.
+
+### Flex processing (off by default)
+
+`RESEARCH_GEMINI_FLEX=true` on the research worker (and `multi-agents`) sends research calls as Flex PayGo: token prices are halved, search queries are not, and no request, prompt or acceptance rule changes. It covers research calls only, not discovery, job search, qualification or Outreach.
+
+- Check the key first: `python scripts/probe_flex.py` (one paid request) must print `ON_DEMAND_FLEX`.
+- A request is waited for `RESEARCH_GEMINI_FLEX_TIMEOUT_SECONDS` (default 900, at most 1800), so a run can take much longer. Giving up early would pay twice.
+- Flex is throttled more than standard. A refused request follows the existing retry, then the company is queued and resumed like any rate limit; it is not moved to the standard rate.
+- The AI Usage tab prices a row at the Flex rate only when the reply says Flex served it (`pricing_version` ends in `+flex`). No migration.
+
+`RESEARCH_OPT_RETRY_KEY_FIELDS=true` narrows the prompt's "search again" instruction to scoring and hiring inputs. It was tested on five companies and saved no search queries: leave it unset.
 
 ### Enable for a controlled rollout
 

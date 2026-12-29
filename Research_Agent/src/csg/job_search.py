@@ -195,7 +195,7 @@ async def _generate(company: Company, prompt: str, run_id: Optional[str]) -> Any
                    prompt=prompt if isinstance(prompt, str) else None) as usage:
             response = await generate_content_async(
                 send, call_kind="job_discovery", run_id=run_id, domain=company.domain,
-                timeout_seconds=TIMEOUT_SECONDS)
+                timeout_seconds=research.flex_deadline(TIMEOUT_SECONDS))
             usage.record_response_meta(response)
             return response
     finally:

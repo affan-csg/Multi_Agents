@@ -108,8 +108,12 @@ class _Usage:
             model_version = getattr(response, "model_version", None)
             if isinstance(model_version, str):
                 self.response_model = model_version
-            self.est_cost_usd = _cost.estimate_cost(counts, self.model)
+            traffic = getattr(meta, "traffic_type", None)
+            self.est_cost_usd = _cost.estimate_cost(counts, self.model, traffic)
             self.pricing_version = _cost.pricing_version()
+            if _cost.is_flex(traffic):
+                # Marks the row as priced at the Flex rate (no new column).
+                self.pricing_version = f"{self.pricing_version}+flex"
         except Exception:
             pass  # after-call capture must never surface to the caller
 

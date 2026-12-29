@@ -11,6 +11,7 @@ import { OpenRolesTable } from "../../components/OpenRolesTable";
 import { jobDiscoveryView, unknownAtsChip, type JobDiscoveryInput } from "../../jobDiscovery";
 import { companyTypeLabel } from "./companyType";
 import { acceptedDepthValue, describeField } from "./fieldGaps";
+import { LimitedResearch } from "./LimitedResearch";
 
 function provenanceTitle(p: ProvenanceValue<unknown>, supported?: boolean): string {
   const parts = [supported ? "Verified" : "Unverified"];
@@ -171,6 +172,12 @@ export function CompanyDetail({ runId, domain, busy, onBack, onQualify, onContac
           </div>
 
           {company.description && <p className="detail-description">{company.description}</p>}
+
+          <LimitedResearch
+            runId={runId}
+            domain={domain}
+            outcomes={company.research_outcomes as Record<string, unknown> | null | undefined}
+          />
 
           <dl className="fact-grid">
             {company.employee_count ? (

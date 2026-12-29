@@ -3790,6 +3790,9 @@ def _grounding_rejections(
             continue
         claim = item.get("claim") or {}
         evidence_field = str(item.get("field") or "research_evidence").strip()
+        if not isinstance(claim, dict):
+            # "claim": 74 is a claim about the item's own field, and is held to that field's rules.
+            claim = {evidence_field: claim}
         if not cited_url_is_grounded(item.get("source_url")):
             problems.setdefault(
                 evidence_field,
@@ -3846,6 +3849,31 @@ _call_policy: "contextvars.ContextVar[dict[str, Any]]" = contextvars.ContextVar(
     "research_call_policy", default={})
 
 
+FLEX_SWITCH = "RESEARCH_GEMINI_FLEX"
+FLEX_TIMEOUT = "RESEARCH_GEMINI_FLEX_TIMEOUT_SECONDS"
+FLEX_TIMEOUT_DEFAULT = 900.0
+FLEX_TIMEOUT_MAX = 1800.0       # the longest request Flex PayGo serves
+
+
+def flex_enabled() -> bool:
+    return os.environ.get(FLEX_SWITCH, "").strip().lower() in {"1", "true", "yes"}
+
+
+def flex_timeout_seconds() -> float:
+    """How long a Flex request is waited for. Flex answers can take many minutes; giving up
+    early would pay for the request, then pay again for the retry."""
+    try:
+        value = float(os.environ.get(FLEX_TIMEOUT, "") or FLEX_TIMEOUT_DEFAULT)
+    except ValueError:
+        return FLEX_TIMEOUT_DEFAULT
+    return min(value, FLEX_TIMEOUT_MAX) if value > 0 else FLEX_TIMEOUT_DEFAULT
+
+
+def flex_deadline(seconds: float) -> float:
+    """The queue's deadline for a request: under Flex, never less than the Flex wait."""
+    return max(seconds, flex_timeout_seconds()) if flex_enabled() else seconds
+
+
 def _request_config() -> dict[str, Any]:
     """The one request shape every research call uses.
 
@@ -3863,8 +3891,18 @@ def _request_config() -> dict[str, Any]:
         del config["tools"]
     if policy.get("json"):
         config["response_mime_type"] = "application/json"
-    if os.environ.get("RESEARCH_GEMINI_FLEX", "").strip().lower() in {"1", "true", "yes"}:
-        config["http_options"] = {"headers": {"X-Vertex-AI-LLM-Shared-Request-Type": "flex"}}
+    if flex_enabled():
+        # Half-price tokens, slower (searches are billed as before). The client and server limit
+        # is set past the queue's own deadline, so the queue is what ends a request.
+        try:
+            stage_seconds = float(os.environ.get("RESEARCH_ENRICH_TIMEOUT_SECONDS", "") or 0)
+        except ValueError:
+            stage_seconds = 0.0
+        config["http_options"] = {
+            "headers": {"X-Vertex-AI-LLM-Request-Type": "shared",
+                        "X-Vertex-AI-LLM-Shared-Request-Type": "flex"},
+            "timeout": int((flex_deadline(stage_seconds) + LATE_RESPONSE_GRACE_SECONDS) * 1000),
+        }
     level = os.environ.get("RESEARCH_GEMINI_THINKING_LEVEL", "").strip().lower()
     level = level or policy.get("thinking", "")
     if not level and cost_controls.enabled(cost_controls.LOW_THINKING):
@@ -4013,6 +4051,7 @@ async def _fetch_stage(
     replies: list[dict[str, Any]] = []
     retry_error: Optional[str] = None
     journal = reply_journal.current()
+    timeout_seconds = flex_deadline(timeout_seconds)
 
     try:
         from .gemini_keys import gemini_client_profile, make_gemini_client
@@ -4907,6 +4946,7 @@ def _render_prompt(
         core_schema=core, depth_schema=depth,
         field_rules=_field_rules_text(fields),
     ).replace("exact supporting excerpt", "exact supporting excerpt (at most 25 words)")
+    prompt = _apply_retry_rule(prompt)
     if os.environ.get("RESEARCH_COMPACT_ANSWERS", "").lower() in {"1", "true", "yes"}:
         # Grounded claims are validated against the provider's own support
         # segments and the model's *_excerpt copies are discarded, so asking
@@ -4922,6 +4962,15 @@ def _render_prompt(
     return prompt
 
 
+def _apply_retry_rule(prompt: str) -> str:
+    line = next((text for text in _PROMPT_TEMPLATE.splitlines()
+                 if text.startswith("- If your initial search for a field returns no results")), None)
+    if line is None:
+        return prompt
+    # The template is formatted, so the line reads in the prompt as it does here.
+    return prompt.replace(line, cost_controls.retry_rule(line))
+
+
 def _render_gap_prompt(domain: str, name: str, fields: tuple[str, ...], context: str) -> str:
     """The follow-up prompt: the missing fields, plus dated recent changes."""
     scope = _stage_scope_text(fields) if fields else ""
@@ -4931,10 +4980,10 @@ def _render_gap_prompt(domain: str, name: str, fields: tuple[str, ...], context:
         research_fields.schema_lines(fields).lstrip(",\n"),
         coverage.changes_schema(),
     ) if part)
-    return _PROMPT_TEMPLATE.format(
+    return _apply_retry_rule(_PROMPT_TEMPLATE.format(
         domain=domain, name=name, stage_scope=scope.strip(), known_facts=context,
         core_schema=body, depth_schema="", field_rules=_field_rules_text(fields) if fields else "",
-    ).replace("exact supporting excerpt", "exact supporting excerpt (at most 25 words)")
+    ).replace("exact supporting excerpt", "exact supporting excerpt (at most 25 words)"))
 
 
 def _without_settled_fields(company: Company, data: dict[str, Any], asked: tuple[str, ...]) -> dict[str, Any]:

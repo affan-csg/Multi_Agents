@@ -263,7 +263,7 @@ _HIRING_NEGATION = re.compile(
     re.IGNORECASE)
 _JARGON = re.compile(
     r"\b(?:ICP|Tier\s?[A-D]|fit score|lead score|prospect score|qualification|qualified (?:lead|prospect)|"
-    r"scored (?:highly|as)|ranked (?:A|B)\b|research agent|outreach agent|needs[_ ]review|manual review)\b",
+    r"scored (?:highly|as)|ranked (?:A|B)\b|research agent|outreach agent|needs[_ ]review|manual review|job sources?)\b",
     re.IGNORECASE)
 _STOCK = (
     "hope this finds you well", "hope this email finds you", "hope this message finds you", "hope this note finds you",
@@ -274,6 +274,8 @@ _STOCK = (
     "unlock the", "revolutioni", "take your business to the next level", "i came across your company",
     "i hope you don't mind", "pick your brain", "low-hanging fruit", "move the needle", "at the end of the day",
     "leverage our",
+    # Filler that tells the reader what they already know.
+    "your company operates as", "named in your job posting", "named in your current job posting",
 )
 # The stock way to open a cold email, whatever the person or tense ("I'm reaching out", "we are reaching out", "just
 # wanted to reach out", "I'd love to reach out", "writing to introduce myself"). Matched on text normalised by
@@ -879,7 +881,7 @@ def check_unchecked(conn: Any, cfg: Config, campaign_id: str) -> dict[str, Any]:
 
 #: Bump when the deterministic checks change (a new or narrowed rule in this module, or in how the fact sheet they
 #: measure a draft against is built, ``context.py``), so results recorded by an older version are known to be out of date. The positioning guide's own content is fingerprinted separately.
-CHECKER_VERSION = 5
+CHECKER_VERSION = 6
 
 
 def rules_fingerprint(guide: Optional[positioning_mod.Positioning] = None) -> str:

@@ -152,7 +152,7 @@ class FactSheet:
         else:
             lines.append("(none recorded)")
         lines.append("")
-        lines.append("CURRENT OPEN ROLES (from the company's own job sources):")
+        lines.append("CURRENT OPEN ROLES (listed by the company):")
         if self.roles:
             for r in self.roles:
                 bits = [b for b in (r.location, r.employment_type, r.age_phrase()) if b]
@@ -530,7 +530,7 @@ def build(prospect: ImportedProspect, *, max_roles: int = MAX_ROLES, now: Option
     if isinstance(intel, dict) and not none_relevant:
         count = intel.get("open_roles")
         if isinstance(count, int) and count > 0:
-            add(f"{count} open role{'s' if count != 1 else ''} found on the company's own job sources", "job postings")
+            add(f"{count} open role{'s' if count != 1 else ''} currently listed by the company", "job postings")
         stack = [t.get("name") for t in (intel.get("technologies") or []) if isinstance(t, dict) and t.get("name")]
         if stack:
             add("Technologies named in its current job postings: " + ", ".join(stack[:6]), "job postings")

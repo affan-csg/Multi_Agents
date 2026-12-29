@@ -114,7 +114,7 @@ def _fallback_template(prospect: ImportedProspect, signature: str) -> DraftedMes
     that leaves an item in needs_review (see
     ingest.create_campaign_from_prospects)."""
     prospect = verified.view(prospect)
-    name = prospect.contact_name or "there"
+    name = context.first_name(prospect) or "there"
     company = prospect.name or prospect.research_domain
     industry = prospect.industry
 

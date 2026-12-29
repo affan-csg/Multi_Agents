@@ -42,6 +42,10 @@ pricing_version: "2026-12-28-vertex-confirmed"
 # first, e.g. "gemini-3.8-flash-preview" falls back to "gemini-3.8-flash").
 default_model: "gemini-3.8-flash"
 
+# A reply Flex PayGo served (usage_metadata.traffic_type ON_DEMAND_FLEX) costs this share of the
+# token rates below. Searches are not discounted.
+flex_price_multiplier: 0.5
+
 models:
   gemini-3.8-flash:
     input_per_million: 1.50          # confirmed: $24.395262 / 16,263,729 tokens

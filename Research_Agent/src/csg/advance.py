@@ -124,8 +124,8 @@ async def run(
         tiers = limit = None
     current = check(conn, run_id, tiers, limit)
     cfg = load_config()
-    region = (conn.select("runs", run_id=f"eq.{run_id}", limit=1)[0] or {}).get("region") or ""
-    stats = discover.DiscoveryStats(region=region, run_id=run_id)
+    stats = discover.DiscoveryStats(run_id=run_id)
+    discover.describe_run(conn, run_id, stats)
     top_n, mode, cap = _request(current["tiers"], limit)
     stats.auto_qualify_tiers = mode
 

@@ -101,6 +101,20 @@ _LEADER = re.compile(r"\b(chief|vp|svp|evp|vice president|head|director|cto|cio)
 _COMPANY_HEAD = re.compile(r"(\bceo\b|chief executive|\bfounder\b|co founder|cofounder|\bowner\b|managing director|"
                            r"\bcoo\b|chief operating|(?<!vice )\bpresident\b)")
 _PROCUREMENT = re.compile(r"\b(procurement|vendor management|strategic sourcing|supplier)\b")
+# Addresses that belong to an inbox rather than a person. Hunter lists them with no name and no title.
+_HIRING_INBOXES = frozenset({"careers", "career", "jobs", "job", "recruiting", "recruitment", "talent", "hiring", "hr"})
+_SHARED_INBOXES = frozenset({
+    "info", "sales", "support", "hello", "hi", "contact", "contactus", "press", "media", "legal", "compliance",
+    "privacy", "security", "billing", "accounts", "finance", "marketing", "admin", "office", "help", "helpdesk",
+    "team", "partners", "partnerships", "abuse", "webmaster", "noreply", "no-reply", "feedback", "enquiries",
+    "inquiries", "investors"})
+
+
+def _inbox(contact: dict[str, Any]) -> str:
+    """The mailbox name, only for a contact with no person behind it (no name, no title); else empty."""
+    if any(str(contact.get(k) or "").strip() for k in ("position", "first_name", "last_name")):
+        return ""
+    return str(contact.get("email") or "").strip().lower().partition("@")[0]
 
 
 @dataclass(frozen=True)
@@ -119,7 +133,7 @@ def _clean_title(value: Any) -> str:
 
 def classify(contact: dict[str, Any]) -> Relevance:
     """How close this person is to deciding on a recruiting partner, from their title (department is the
-    fallback when there is no title). Never looks at the address: relevance and deliverability are separate."""
+    fallback when there is no title). The address is read only to tell a shared inbox from a person: relevance and deliverability stay separate."""
     raw = str(contact.get("position") or "").strip()
     title = _clean_title(raw)
     shown = f" ({raw})" if raw else ""
@@ -127,6 +141,11 @@ def classify(contact: dict[str, Any]) -> Relevance:
     def done(score: int, category: str, why: str) -> Relevance:
         return Relevance(score, category, score >= SUITABLE_MIN, why + shown)
 
+    inbox = _inbox(contact)
+    if inbox in _HIRING_INBOXES:
+        return done(25, "hiring_inbox", "A shared hiring inbox, not a person")
+    if inbox in _SHARED_INBOXES:
+        return done(2, "shared_mailbox", "A shared company inbox, not a person who hires")
     if not title:
         department = str(contact.get("department") or "").strip().lower()
         if department == "hr":
@@ -250,7 +269,8 @@ def prospect_contact(prospect: Optional[ImportedProspect]) -> dict[str, Any]:
     for contact in (prospect.raw_prospect or {}).get("contacts") or []:
         if isinstance(contact, dict) and same_address(contact.get("email"), prospect.contact_email):
             return contact
-    return {"email": prospect.contact_email, "position": prospect.contact_position}
+    return {"email": prospect.contact_email, "position": prospect.contact_position,
+            "first_name": prospect.contact_name}
 
 
 def suitability(prospect: Optional[ImportedProspect]) -> Optional[Relevance]:

@@ -1185,6 +1185,13 @@ export const researchApi = {
   resumeRun: (runId: string) =>
     req<{ job_id: string; run_id: string; stalled_count: number }>(`/runs/${runId}/resume`, { method: "POST" }),
 
+  /** Research a limited-research company in full: one paid job. The key makes a repeat the same job. */
+  researchFully: (runId: string, domain: string, idempotencyKey: string) =>
+    req<{ job_id: string; run_id: string }>(
+      `/runs/${runId}/companies/${encodeURIComponent(domain)}/research-full`,
+      { method: "POST", headers: { "Idempotency-Key": idempotencyKey } },
+    ),
+
   runCompanies: (runId: string, filter: CompanyFilter = {}) => {
     const params = new URLSearchParams();
     if (filter.tier) params.set("tier", filter.tier);

@@ -83,7 +83,7 @@ def test_job_intelligence_adds_counts_and_technologies():
         "open_roles": 7, "technologies": [{"name": "Kubernetes", "postings": 3}, {"name": "AWS", "postings": 2}]}})
     sheet = context.build(_prospect(raw_prospect=raw), now=NOW)
     texts = [f.text for f in sheet.facts]
-    assert "7 open roles found on the company's own job sources" in texts
+    assert "7 open roles currently listed by the company" in texts
     assert any("Kubernetes, AWS" in t for t in texts) and sheet.technologies == ("Kubernetes", "AWS")
 
 
