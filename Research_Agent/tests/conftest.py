@@ -27,6 +27,18 @@ def offline_site_screen(monkeypatch):
     monkeypatch.setattr(site_screen, "screen", screen)
 
 
+# The free headquarters check reads the company's own pages: only with a test's own fetcher.
+@pytest.fixture(autouse=True)
+def offline_hq_screen(monkeypatch):
+    from csg import hq_screen
+    real = hq_screen.screen
+
+    async def screen(candidates, scope, fetcher=None):
+        return await real(candidates, scope, fetcher) if fetcher is not None else {}
+
+    monkeypatch.setattr(hq_screen, "screen", screen)
+
+
 # --- ATS detection retry delay -----------------------------------------------
 # A board check that failed on a throttle or an outage is asked once more after a pause
 # (csg.ats.diagnostics). Tests answer 429/5xx from fakes, so they never wait for it.

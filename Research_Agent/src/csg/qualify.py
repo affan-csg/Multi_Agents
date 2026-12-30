@@ -29,7 +29,8 @@ from . import found_values, db, geo_scope, run_budget, snapshots, handoff, model
 from .config import asset_path
 from .db import SupabaseConn
 from .gemini_queue import GeminiQuotaBlocked, GeminiRetryLater, generate_content
-from .usage_tracker import operation, repeating, classify_error, gemini_token_details, track
+from .usage_tracker import (classify_error, gemini_token_details, is_deadline_exceeded, operation,
+                            repeating, track)
 
 PROMPT_PATH = asset_path("prompts", "qualify.md")
 GEMINI_MODEL = model_guard.GEMINI_MODEL  # central guard; never drifts
@@ -265,6 +266,7 @@ async def _retrying(
     backend: _Backend, prompt: str, *, run_id: str | None, domain: str | None,
 ) -> _Qualification:
     last_exc: Optional[Exception] = None
+    deadline_retried = False
     for attempt in range(MAX_RETRIES):
         try:
             parameters = inspect.signature(backend.complete).parameters
@@ -278,6 +280,10 @@ async def _retrying(
             last_exc = exc
             if not backend.is_retryable(exc) or attempt == MAX_RETRIES - 1:
                 raise
+            deadline = is_deadline_exceeded(exc)
+            if deadline and deadline_retried:
+                raise       # ended by Google twice: each try can take minutes and may be billed
+            deadline_retried = deadline_retried or deadline
             exponential = BASE_RETRY_DELAY * (2 ** attempt)
             advertised = _retry_after(exc)
             base = advertised if advertised is not None else exponential
@@ -285,7 +291,7 @@ async def _retrying(
             print(f"[qualify] {type(exc).__name__}, retrying in {delay:.1f}s "
                   f"(attempt {attempt + 1}/{MAX_RETRIES})", file=sys.stderr)
             await asyncio.sleep(delay)
-            repeating("rate_limit_or_server_error")
+            repeating("deadline_exceeded" if deadline else "rate_limit_or_server_error")
     assert last_exc is not None
     raise last_exc
 

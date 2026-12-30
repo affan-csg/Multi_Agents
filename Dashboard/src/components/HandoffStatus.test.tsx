@@ -99,6 +99,16 @@ describe("HandoffStatus", () => {
     expect(result.message).toContain("2 Tier A/B beyond the Top N not advanced");
   });
 
+  it("reports how many were selected, and who was left out for where they are", () => {
+    const { message } = describeDiscoverResult({
+      discovered: 40, scored: 40, tiers: { B: 3 }, advanced_domains: ["a.example", "b.example"], selected_tier_counts: { B: 1, C: 1 },
+      held_for_review: { "far.example": [{ code: "out_of_region", detail: "headquartered in Florida" }] },
+    });
+    expect(message).toContain("2 companies selected for Outreach: 1 Tier B + 1 Tier C");
+    expect(message).toContain("1 company scored but not selected because of location: far.example (headquartered in Florida)");
+    expect(message).not.toContain("left out of qualification");
+  });
+
   it("reports held and unrecorded companies in the run summary", () => {
     const result = describeDiscoverResult({
       discovered: 2, scored: 2, lineage_missing: 1,

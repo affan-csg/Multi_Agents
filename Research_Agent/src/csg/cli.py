@@ -301,10 +301,17 @@ def _discovery_target_lines(stats) -> list[str]:
         return []
     lines = [f"[bold]found[/bold] {stats.eligible_found} of {stats.discovery_target} requested new companies "
              f"[dim]({_STOP_REASON_TEXT.get(reason, reason)}; {stats.discovery_rounds} search round(s))[/dim]"]
-    skipped = stats.excluded_before_discovery or {}
+    skipped = dict(stats.excluded_before_discovery or {})
+    outside = skipped.pop("out_of_region", 0)
     if any(skipped.values()):
         lines.append("[dim]skipped as already researched: "
                      + ", ".join(f"{count} {name.replace('_', ' ')}" for name, count in skipped.items() if count)
+                     + "[/dim]")
+    if outside:
+        named = ", ".join(f"{c['domain']} ({c['reason']})" for c in stats.left_out_by_location[:10])
+        more = outside - min(len(stats.left_out_by_location), 10)
+        lines.append(f"[dim]left out before research because of location: {outside}"
+                     + (f": {named}" if named else "") + (f", and {more} more" if named and more > 0 else "")
                      + "[/dim]")
     return lines
 
@@ -605,6 +612,9 @@ def select_top(
             row = rows.get(domain)
             console.print(f"  {i:>2}. {row['tier']} {row['score']:>5.1f}  {domain}" if row
                           else f"  {i:>2}. [yellow]score record missing[/yellow]  {domain}")
+        for domain, reasons in selection.missing.items():
+            if domain not in rows and domain not in selection.domains:
+                console.print(f"[dim]not selected: {domain}, {reasons[0]['detail']}[/dim]")
         if selection.beyond:
             console.print(f"[dim]beyond the cap, not advanced: "
                           f"{', '.join(r['domain'] for r in selection.beyond)}[/dim]")
@@ -1134,7 +1144,10 @@ def contacts(
 
     tiers = list(tier.upper()) if tier else handoff.manual_tiers(conn, rid)
     rows = [r for r in db.get_scores(conn, rid) if r["tier"] in tiers]
-    domains = [r["domain"] for r in rows]
+    outside = db.outside_marks(conn, rid, [r["domain"] for r in rows])
+    for d, why in outside.items():
+        console.print(f"[dim]not searched: {d} is {why}[/dim]")
+    domains = [r["domain"] for r in rows if r["domain"] not in outside]
     pending = domains if force else [d for d in domains if not db.has_acceptable_contact(conn, d)]
 
     if not pending:

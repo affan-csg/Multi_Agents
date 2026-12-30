@@ -13,6 +13,7 @@ const REASON_LABEL: Record<string, string> = {
   researched_in_state: "already researched in this state",
   same_search_unlocated: "already found by this region's search (no known state)",
   researched_in_region: "already researched for this region (wherever its headquarters is)",
+  out_of_region: "headquartered outside this run's region",
   same_company_in_batch: "the same company as another one found in this run",
   no_confirmed_job_signal: "no confirmed current job signal",
   no_open_postings: "no open postings were found",

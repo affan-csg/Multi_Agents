@@ -343,12 +343,19 @@ class AdvanceRequest(BaseModel):
     limit: Optional[int] = None
 
 
-def _contact_targets(conn: Any, run_id: str, req: ContactsRequest) -> list[str]:
+def _contact_candidates(conn: Any, run_id: str, req: ContactsRequest) -> tuple[list[str], dict[str, str]]:
+    """The companies to search in Hunter, and the ones left out because this run found them outside its states."""
     wanted = None if req.domains is None else {normalize_domain(d) for d in req.domains}
     # Named companies are searched whatever their eligible tier; a whole-run search keeps to the run's tiers.
     tiers = req.tiers or (list(handoff.SELECTABLE_TIERS) if wanted is not None else handoff.manual_tiers(conn, run_id))
-    return [r["domain"] for r in db.get_scores(conn, run_id)
-            if r["tier"] in tiers and (wanted is None or r["domain"] in wanted)]
+    domains = [r["domain"] for r in db.get_scores(conn, run_id)
+               if r["tier"] in tiers and (wanted is None or r["domain"] in wanted)]
+    outside = db.outside_marks(conn, run_id, domains)
+    return [d for d in domains if d not in outside], outside
+
+
+def _contact_targets(conn: Any, run_id: str, req: ContactsRequest) -> list[str]:
+    return _contact_candidates(conn, run_id, req)[0]
 
 
 class SuppressRequest(BaseModel):
@@ -612,7 +619,7 @@ def _run_contacts_job(job: Job, run_id: str, req: ContactsRequest) -> None:
         heartbeat = _start_job_heartbeat(job, worker_id)
         job.publish(worker_id, status="running")
 
-        domains = _contact_targets(conn, run_id, req)
+        domains, outside = _contact_candidates(conn, run_id, req)
         pending = domains if req.force else [d for d in domains if not db.has_acceptable_contact(conn, d)]
         job.publish(worker_id, total=len(pending))
 
@@ -630,6 +637,8 @@ def _run_contacts_job(job: Job, run_id: str, req: ContactsRequest) -> None:
             checkpoint_load=load_checkpoint, checkpoint_save=save_checkpoint,
             quota=contacts_mod.account_quota(),
         ))
+        if outside:
+            stats["skipped_out_of_region"] = sorted(outside)
         job.publish(worker_id, status="done", result=stats)
     except contacts_mod.ContactDiscoveryError as exc:
         job.publish(worker_id, status="error", error=str(exc))
@@ -2624,10 +2633,11 @@ def start_contacts(run_id: str, req: ContactsRequest, idempotency_key: Optional[
     conn = db.connect()
     try:
         req.tiers = req.tiers or handoff.manual_tiers(conn, run_id)
-        domains = _contact_targets(conn, run_id, req)
+        domains, outside = _contact_candidates(conn, run_id, req)
         pending = domains if req.force else [d for d in domains if not db.has_acceptable_contact(conn, d)]
         if not pending:
-            return {"job_id": None, "message": "nothing to look up"}
+            left_out = "; ".join(f"{d} is {why}" for d, why in outside.items())
+            return {"job_id": None, "message": "nothing to look up" + (f": {left_out}" if left_out else "")}
     finally:
         conn.close()
 

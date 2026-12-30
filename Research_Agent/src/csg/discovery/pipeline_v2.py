@@ -38,7 +38,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Optional
 
 from .. import claim_matching, coverage, recency, research_fields
-from .. import geo_scope
+from .. import geo_scope, refresh
 from ..diagnostics import log_event
 from ..models import Company
 from ..usage_tracker import spend_meter
@@ -317,7 +317,7 @@ class Context:
     timeout_seconds: float
     late_grace_seconds: Optional[float]
     record: Callable[[str, dict[str, Any], float], bool]
-    ask_with_retry: Callable[[str, Callable[[], Awaitable[dict[str, Any]]]], Awaitable[dict[str, Any]]]
+    ask_with_retry: Callable[..., Awaitable[dict[str, Any]]]
 
 
 # The states the current run covers, set by discovery around its research. Empty: nothing is excluded.
@@ -357,6 +357,8 @@ async def run(ctx: Context) -> None:
         "asked": list(previous.get("asked") or []) if resuming else [],
         "ungrounded": bool(previous.get("ungrounded")) if resuming else False,
     }
+    if resuming and previous.get("unpriced_requests"):
+        state["unpriced_requests"] = previous["unpriced_requests"]
     company.research_outcomes["_v2"] = state
     # A restarted run: what the finished requests said is put back in the queue for the
     # end of the run, so nothing is bought twice and nothing paid for is dropped.
@@ -369,7 +371,12 @@ async def run(ctx: Context) -> None:
                 pool[name]["verification"] = None
         recovery.accept_model_reported(company, answer["data"], answer["fields"], answer["redirects"])
 
-    fields = all_fields()
+    # Reused research is asked only for what is out of date, and for the required fields an earlier run left
+    # owing (csg/refresh.py). Those get the one search that run skipped, not the whole round again.
+    refreshing = refresh.pending(company)
+    owing = refresh.missing(company)
+    fields = refreshing or all_fields()
+    searching = tuple(f for f in fields if f not in owing)
     # What each answer said the headquarters is, to stop early for a company outside the run.
     stated_hq: list[Any] = [(a.get("data") or {}).get("headquarters") for a in state["pending"]]
     corpus = build_corpus(ctx.documents, total=int(cap["page_chars"]), per_page=int(cap["chars_per_page"]))
@@ -421,6 +428,9 @@ async def run(ctx: Context) -> None:
                     research._call_policy.reset(token)
                 fetched.clear()
                 fetched.update(reply)
+                if (reply.get("result") or {}).get("reason") == "timeout":
+                    # Ended without usage data: spent_usd cannot include it, so say so.
+                    state["unpriced_requests"] = int(state.get("unpriced_requests") or 0) + 1
                 stated_hq.append((reply.get("data") or {}).get("headquarters"))
                 grounding = company.research_outcomes.get("_grounding")
                 grounding = dict(grounding) if isinstance(grounding, dict) else None
@@ -449,7 +459,9 @@ async def run(ctx: Context) -> None:
                 answered.update(result)
                 return result
 
-            result = await (ctx.ask_with_retry(stage, once) if retry else once())
+            # A stage that is not repeated for a poor answer is still repeated once when Google
+            # ended the request without one.
+            result = await ctx.ask_with_retry(stage, once, deadline_only=not retry)
             if not result["reason"]:
                 state["done"].append(stage)
                 state["asked"] = list(dict.fromkeys((*state["asked"], *asked)))
@@ -466,7 +478,7 @@ async def run(ctx: Context) -> None:
             return not result["reason"]
 
         # 1. Read the company's own pages (no search), unless they are unchanged.
-        unchanged = (not resuming and corpus.readable and previous.get("corpus_sha") == corpus.sha
+        unchanged = (not resuming and not (refreshing and searching) and corpus.readable and previous.get("corpus_sha") == corpus.sha
                      and _recent(previous.get("extracted_at"), FIELD_AGE_DAYS["news"]))
         if unchanged:
             state["skipped"].append({"stage": "extract", "why": "pages_unchanged"})
@@ -476,13 +488,13 @@ async def run(ctx: Context) -> None:
             if await ask("extract", fields, extraction_prompt(company, ctx.name, fields, corpus), {
                 "search": False, "reask": False, "thinking": "low",
                 "max_output_tokens": int(cap["extract_output_tokens"]), "json": True,
-            }, retry=False):
+            }, retry=False) and not refreshing:
                 state["corpus_sha"] = corpus.sha
                 state["extracted_at"] = datetime.now(timezone.utc).isoformat()
 
         # 1b. Jobs first (optional): a company that cannot reach Tier C is not searched.
         searched = any(stage in state["done"] for stage in ("search", "search_b", "recover"))
-        gate = await _jobs_first(company, corpus.readable) if not searched else {}
+        gate = await _jobs_first(company, corpus.readable) if not searched and not refreshing else {}
 
         # 2. Search only for what is still open.
         def search_prompt(asked: tuple[str, ...], queries: int, questions: bool, note: str) -> str:
@@ -507,16 +519,16 @@ async def run(ctx: Context) -> None:
         if gate.get("limited"):
             state["skipped"].append({"stage": "search", "why": "jobs_first_" + gate["reason"]})
         elif corpus.readable:
-            await search("search", search_fields(company, fields, limit, has_careers_page=has_careers_page),
-                         queries, questions=True)
+            await search("search", search_fields(company, searching, limit, has_careers_page=has_careers_page),
+                         queries, questions=not refreshing)
         else:
             # Nothing to read: the two halves get their own searches.
             first = tuple(dict.fromkeys(
-                f for s in ("identity", "financials") for f in research._STAGE_FIELDS[s]))
+                f for s in ("identity", "financials") for f in research._STAGE_FIELDS[s] if f in searching))
             await search("search", search_fields(company, first, limit), queries, questions=False,
                          note=_BLOCKED_NOTE)
             await search("search_b", search_fields(
-                company, tuple(f for f in fields if f not in first), limit), queries, questions=True,
+                company, tuple(f for f in searching if f not in first), limit), queries, questions=not refreshing,
                 note=_BLOCKED_NOTE)
 
         # 3. One more search, only for scoring and hiring inputs: lost, or unsourced.
@@ -527,8 +539,16 @@ async def run(ctx: Context) -> None:
         elif placed_outside(RUN_STATES.get(), stated_hq):
             state["skipped"].append({"stage": "recover", "why": "outside_run_states"})
         else:
-            await search("recover", recovery_fields(company, ungrounded=ungrounded), int(cap["recovery_queries"]),
-                         questions=False, note=_RECOVERY_NOTE if ungrounded else "")
+            wanted = tuple(dict.fromkeys((
+                *(f for f in owing if not settled(company, f)),
+                *(f for f in recovery_fields(company, ungrounded=ungrounded) if f in searching))))
+            await search("recover", wanted[:max(int(cap["recovery_fields"]), 1)], int(cap["recovery_queries"]),
+                         questions=False, note=_RECOVERY_NOTE if ungrounded or owing else "")
+        if refreshing and "recover" not in state["done"] and (
+                any(not settled(company, f) for f in owing) or (not owing and refresh.owed(previous))):
+            # Still owed: a capped or failed request, or a run that may not buy it. The next run at home can.
+            state["skipped"].append({"stage": "recover", "why": "unfinished"})
+            state["ungrounded"] = state["ungrounded"] or bool(refresh.earlier_ungrounded(company))
 
         _forget_answered_omissions(company, state["asked"])
         _close_full_request(company, state["done"])
@@ -541,7 +561,8 @@ async def run(ctx: Context) -> None:
     recency.reconcile(company)
     log_event("research_v2_cost", domain=company.domain, run_id=ctx.run_id,
               spent_usd=state["spent_usd"], search_queries=state["search_queries"],
-              requests=state["requests"], pages=state["pages"],
+              requests=state["requests"], unpriced_requests=state.get("unpriced_requests", 0),
+              pages=state["pages"],
               skipped=[s["why"] for s in state["skipped"]])
 
 

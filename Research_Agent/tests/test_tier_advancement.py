@@ -479,6 +479,7 @@ def test_ten_companies_with_n_5_qualify_look_up_and_record_exactly_the_top_five(
 
 
 def test_a_resumed_run_keeps_the_selection_it_already_recorded(monkeypatch):
+    monkeypatch.setattr(db, "outside_marks", lambda *args, **kwargs: {})      # nobody is outside the run here
     preset = {handoff.ADVANCEMENT_KEY: {"status": "done", "payload": {"domains": ["a1.com", "b1.com"]}}}
     cps = _Checkpoints(preset)
     seen = {}
@@ -615,6 +616,8 @@ class _Store:
                     key = params["checkpoint_key"].split(".", 1)[1]
                     return [dict(c, job_id=j, checkpoint_key=k) for (j, k), c in store.checkpoints.items()
                             if j in ids and k == key]
+                if table == "companies":                 # which companies the run placed outside its region: none
+                    return []
                 assert table == jobs.TABLE
                 return [j for j in reversed(store.jobs) if j["run_id"] == params["run_id"].split(".", 1)[1]]
 

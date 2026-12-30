@@ -387,7 +387,28 @@ def _provider_error_details(exc: Exception, provider: str) -> dict[str, Any]:
         "response": body,
         "retry_after": retry_after,
         "quota_type": quota_type,
+        # No usage data came back, so the row's empty cost means "not reported", not "free".
+        **({"cost_unknown": True} if is_deadline_exceeded(exc) else {}),
     }
+
+
+def is_deadline_exceeded(exc: Optional[BaseException]) -> bool:
+    """True when Google itself ended a Gemini request at its own time limit (504
+    DEADLINE_EXCEEDED). The request is over and no answer will follow, so asking again cannot
+    produce two. Our own timeouts and other sites' 504 pages are not this. Never raises."""
+    if exc is None:
+        return False
+    try:
+        if str(getattr(exc, "status", None) or "").upper() == "DEADLINE_EXCEEDED":
+            return True
+        if "504 DEADLINE_EXCEEDED" in str(exc):
+            return True
+        if getattr(exc, "code", None) == 504:
+            from google.genai import errors
+            return isinstance(exc, errors.APIError)     # a 504 without a readable body
+    except Exception:
+        pass
+    return False
 
 
 def classify_error(exc: Exception) -> str:
@@ -416,6 +437,8 @@ def classify_error(exc: Exception) -> str:
     status_code = status_code or getattr(exc, "status_code", None) or getattr(exc, "code", None)
     if status_code == 432:
         return "quota_exhausted"
+    if is_deadline_exceeded(exc):
+        return "timeout"
     try:
         import httpx
         if isinstance(exc, (httpx.ConnectTimeout, httpx.ReadTimeout, httpx.PoolTimeout)):

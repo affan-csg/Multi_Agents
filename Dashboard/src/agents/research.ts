@@ -60,6 +60,9 @@ export interface ExcludedBeforeDiscovery {
   researched_in_region?: number;
   /** A second record of a company this run's search already returned (same domain, alias or name). */
   same_company_in_batch?: number;
+  /** Headquartered outside the states this run covers, by its own site or its stored research; named in
+   *  `left_out_by_location`. It stays available to a run of its own region. */
+  out_of_region?: number;
   /** Qualified in any earlier run, suppressed or disqualified. */
   settled?: number;
 }
@@ -119,12 +122,14 @@ export interface RunResult {
   /** "A" / "AB" / "ABC" when the run selected by tier; null or absent for a count. */
   auto_qualify_tiers?: "A" | "AB" | "ABC" | null;
   auto_qualify_skipped_tier?: number;
-  /** Tier A/B companies left out of auto-qualification (a missing stored record), with the reasons. */
+  /** Companies left out of the selection (headquartered outside the run's region, a missing stored record), with the reasons. */
   held_for_review?: Record<string, HandoffReason[]>;
   /** Top-N companies that advanced although a readiness check found something. Informational. */
   advanced_with_notes?: Record<string, HandoffReason[]>;
   /** The run's Top-N selection, in rank order: the only companies qualified, looked up and handed to Outreach. */
   advanced_domains?: string[] | null;
+  /** How many of the selected companies are in each tier. `tiers` counts everything scored, so it can be higher. */
+  selected_tier_counts?: Record<string, number>;
   /** Selected companies with no usable contact email: saved, not handed over. */
   needs_contact?: string[];
   /** Tier A/B companies ranked below the cap: kept in the results, not advanced. */
@@ -148,6 +153,8 @@ export interface RunResult {
   discovery_error?: string | null;
   /** Candidates left out before research because they were already researched. */
   excluded_before_discovery?: ExcludedBeforeDiscovery;
+  /** Companies left out before research because of where they are headquartered, and what says so. */
+  left_out_by_location?: { domain: string; name?: string | null; reason?: string; url?: string; excerpt?: string; basis?: string }[];
   /** Eligible companies that matched a stored company with no known state. */
   unlocated_matches?: number;
   existing_matches?: Array<{ domain: string; matched_by: "domain" | "name" }>;
@@ -1399,7 +1406,16 @@ export interface AdvanceOverview {
   recorded: boolean;
   /** Companies in the recorded selection; 0 while none is recorded. */
   selected: number;
+  /** Companies of each tier a selection can take: those in `outside_region` are not counted. */
   available: { A: number; B: number; C: number };
+  outside_region?: OutsideRegion[];
+}
+
+/** A scored company of an eligible tier that the run leaves out because of where it is headquartered. */
+export interface OutsideRegion {
+  domain: string;
+  tier: string;
+  reason: string;
 }
 
 /** What continuing a finished run would do (GET /runs/{id}/advance). */

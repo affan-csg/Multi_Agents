@@ -18,7 +18,7 @@ from csg.config import load_config
 from csg.discovery import exclusion, web_search
 from csg.discovery.base import CompanyCandidate
 from csg.discovery.exclusion import (
-    EXCLUDED_REGION, EXCLUDED_SAME_SEARCH, EXCLUDED_SETTLED, EXCLUDED_STATE, FRESH, OWN_RUN, REELIGIBLE,
+    EXCLUDED_OUTSIDE, EXCLUDED_REGION, EXCLUDED_SAME_SEARCH, EXCLUDED_SETTLED, EXCLUDED_STATE, FRESH, OWN_RUN, REELIGIBLE,
     ExclusionCounts, ResearchedIndex,
 )
 from csg.geo_scope import run_scope
@@ -58,8 +58,8 @@ def _decide(index, domain, name=None, conn=None):
     # Found by this run's own region: researched once for it, wherever its headquarters turned out to be.
     ("other-state.com", EXCLUDED_REGION, False),
     ("foreign.com", EXCLUDED_REGION, False),
-    # Found by another region, headquartered outside this run's states: free to research here.
-    ("other-region-tx.com", REELIGIBLE, False),
+    # Found by another region, headquartered outside this run's states: left out before research.
+    ("other-region-tx.com", EXCLUDED_OUTSIDE, False),
     ("same-search.com", EXCLUDED_SAME_SEARCH, True),
     ("other-search.com", REELIGIBLE, True),
     ("no-location.com", REELIGIBLE, True),
@@ -98,7 +98,7 @@ def test_the_same_stored_company_is_judged_per_run_region():
     verdicts = {r: ResearchedIndex(rows, run_scope(cfg, r)).classify(FakeConn(), [SimpleNamespace(domain="fl.com", name=None)])[0].verdict
                 for r in ("Southeast", "East Coast", "Midwest", "Atlanta Metro")}
     assert verdicts == {"Southeast": EXCLUDED_STATE, "East Coast": EXCLUDED_STATE,
-                        "Midwest": REELIGIBLE, "Atlanta Metro": REELIGIBLE}
+                        "Midwest": EXCLUDED_OUTSIDE, "Atlanta Metro": REELIGIBLE}   # no known states: no outside
 
 
 def test_kill_switch_mode_judges_only_by_the_settled_rule():
@@ -187,21 +187,24 @@ def test_next_round_asks_for_more_when_few_answers_were_useful():
 
 # -- prompts ----------------------------------------------------------------------------
 
+ONLY_HERE = (
+    " The company's own headquarters must be in Georgia: a branch office, remote staff or a job there does not "
+    "count. Give the headquarters as your sources state it, and an empty string when they do not.")
 GOLDEN_GA_100 = [
     "List 55 technology companies headquartered in Georgia (Atlanta, Alpharetta, Savannah, Augusta). "
     "Target roughly 30-3000 employees. Prioritise companies that build software and employ an engineering "
     "team working in AI/ML, MLOps, data engineering, platform and security engineering, cybersecurity and "
     "GRC, DevOps. Prefer companies with roughly $10M+ in revenue or meaningful venture funding. "
-    "Exclude staffing agencies, recruiting firms, and consultancies."
+    "Exclude staffing agencies, recruiting firms, and consultancies." + ONLY_HERE +
     "\n\nReturn ONLY a valid JSON array, no prose: "
-    '[{"name": "CompanyName", "domain": "company.com", "industry": "..."}]',
-    "List 55 companies in Georgia (Atlanta, Alpharetta, Savannah, Augusta) with open ENGINEERING and "
+    '[{"name": "CompanyName", "domain": "company.com", "headquarters": "City, State", "industry": "..."}]',
+    "List 55 companies headquartered in Georgia (Atlanta, Alpharetta, Savannah, Augusta) with open ENGINEERING and "
     "technical roles right now -- software engineers, AI/ML, MLOps, data engineering, platform and security "
     "engineering, cybersecurity and GRC, DevOps -- on their careers page or job board. Roughly 30-3000 "
     "employees. The company must be hiring for technical/engineering positions, not only sales, marketing, "
-    "support or other non-technical roles. Exclude staffing agencies, recruiting firms, and job boards."
+    "support or other non-technical roles. Exclude staffing agencies, recruiting firms, and job boards." + ONLY_HERE +
     "\n\nReturn ONLY a valid JSON array, no prose: "
-    '[{"name": "CompanyName", "domain": "company.com", "industry": "..."}]',
+    '[{"name": "CompanyName", "domain": "company.com", "headquarters": "City, State", "industry": "..."}]',
 ]
 
 

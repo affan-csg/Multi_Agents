@@ -426,7 +426,7 @@ def test_the_resume_command_lists_then_finishes_a_runs_saved_companies(env, monk
 def test_a_stored_company_a_run_goes_on_with_is_named_for_the_run_before_anything_is_scored(env, monkeypatch):
     """An existing row is not re-inserted, so it is named explicitly: a stop before scoring still leaves the record."""
     env.region_states = {"GA": {"GA"}}
-    _seed(env, "old.com", "Old Works", hq_state="TX", region="TX", status="discovered")      # stored by another run, re-eligible here
+    _seed(env, "old.com", "Old Works", hq_state=None, region="TX", status="discovered")      # stored by another run, re-eligible here
     env.conn.tables["companies"][0]["research_outcomes"] = db.with_run_claim({}, "disc-earlier")
     env.found = [("old.com", "Old Works")]
 

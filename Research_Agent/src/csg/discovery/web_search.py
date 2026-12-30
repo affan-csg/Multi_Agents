@@ -20,7 +20,7 @@ from .base import DiscoveryProvider, CompanyCandidate
 from .gemini_keys import GeminiKeyPool, is_connection_error
 from ..gemini_queue import GeminiQuotaBlocked, GeminiRetryLater, generate_content
 from ..http import Fetcher
-from ..usage_tracker import gemini_token_details, operation, repeating, track
+from ..usage_tracker import gemini_token_details, is_deadline_exceeded, operation, repeating, track
 from .. import cost_controls, model_guard
 from . import pipeline_v2
 
@@ -100,8 +100,10 @@ def build_discovery_prompts(cfg, region: str, target: int, *, round_index: int =
 
     per_query = cost_controls.discovery_query_size(target, max(target // 2 + 5, 10))
     shape = ('\n\nReturn ONLY a valid JSON array, no prose: '
-             '[{"name": "CompanyName", "domain": "company.com", "industry": "..."}]')
+             '[{"name": "CompanyName", "domain": "company.com", "headquarters": "City, State", "industry": "..."}]')
 
+    only_here = (f" The company's own headquarters must be in {label}: a branch office, remote staff or a job there"
+                 f" does not count. Give the headquarters as your sources state it, and an empty string when they do not.")
     extra = _round_focus(round_index, label, top_areas, size)
     if exclude:
         extra += ("\n\nThese companies have already been researched; do not include any of them: "
@@ -112,14 +114,14 @@ def build_discovery_prompts(cfg, region: str, target: int, *, round_index: int =
          f"Target roughly {band}. Prioritise companies that build software and "
          f"employ an engineering team working in {areas}.{money} "
          f"Exclude staffing agencies, recruiting firms, and consultancies."
-         + extra + shape),
-        (f"List {per_query} companies in {where} with open ENGINEERING and "
+         + only_here + extra + shape),
+        (f"List {per_query} companies headquartered in {where} with open ENGINEERING and "
          f"technical roles right now -- software engineers, {areas} -- on their "
          f"careers page or job board. Roughly {band}. The company must be hiring "
          f"for technical/engineering positions, not only sales, marketing, "
          f"support or other non-technical roles. "
          f"Exclude staffing agencies, recruiting firms, and job boards."
-         + extra + shape),
+         + only_here + extra + shape),
     ]
 
 
@@ -139,6 +141,15 @@ def _round_focus(round_index: int, label: str, top_areas, size: dict) -> str:
     return " " + steps[(round_index - 1) % len(steps)]
 
 
+
+
+def _stated_headquarters(entry: dict) -> str | None:
+    """The headquarters one answer names, as "City, State[, Country]"; None when it names none."""
+    raw = entry.get("headquarters") or entry.get("hq")
+    if isinstance(raw, dict):
+        raw = ", ".join(str(raw[k]).strip() for k in ("city", "state", "country") if raw.get(k))
+    text = " ".join(raw.split()) if isinstance(raw, str) else ""
+    return text[:120] if text and text.lower() not in ("unknown", "n/a", "none", "null", "city, state") else None
 
 
 def _clean_domain(domain: str) -> str | None:
@@ -200,7 +211,7 @@ class WebSearchProvider(DiscoveryProvider):
         from .gemini_keys import make_gemini_client
 
         contents = (prompt + '\n\nReturn ONLY a valid JSON array like: '
-                    '[{"name": "CompanyName", "domain": "company.com"}, ...]')
+                    '[{"name": "CompanyName", "domain": "company.com", "headquarters": "City, State"}, ...]')
         if pipeline_v2.enabled():
             contents += "\n\n" + pipeline_v2.discovery_rule()
         elif budget := cost_controls.search_budget_rule("discovery"):
@@ -228,10 +239,16 @@ class WebSearchProvider(DiscoveryProvider):
                 return _with_network_retry(key)
 
         def _with_network_retry(key: str):
+            deadline_retried = False
             for i in range(self._NETWORK_RETRIES + 1):
                 try:
                     return call(key)
                 except Exception as exc:
+                    if is_deadline_exceeded(exc) and not deadline_retried and i < self._NETWORK_RETRIES:
+                        deadline_retried = True
+                        print("  [WebSearchProvider] Google ended the search at its deadline; asking once more")
+                        repeating("deadline_exceeded")
+                        continue
                     if is_connection_error(exc) and i < self._NETWORK_RETRIES:
                         print(f"  [WebSearchProvider] transient network error "
                               f"({type(exc).__name__}), retrying ({i + 1}/{self._NETWORK_RETRIES})")
@@ -318,6 +335,7 @@ class WebSearchProvider(DiscoveryProvider):
                         source=self.name,
                         source_url=f"https://{domain}",
                         location=region,
+                        headquarters=_stated_headquarters(entry),
                         industry=entry.get("industry"),
                         discovered_at=datetime.now(timezone.utc),
                     ))

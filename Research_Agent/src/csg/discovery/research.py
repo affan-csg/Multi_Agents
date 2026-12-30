@@ -40,7 +40,7 @@ from .. import headcount, source_authority
 from ..aliases import resolve_identity, stored_aliases
 from . import grounding_trace, pipeline_v2, rendered_pages, reply_journal
 from .. import claim_quality, evidence_strength, reconciliation
-from .. import research_fields
+from .. import refresh, research_fields
 from .. import cost_controls
 from .. import consistency, coverage, recency, source_links, titles
 from .. import model_guard
@@ -4195,7 +4195,7 @@ async def _fetch_stage(
         if response is None:
             if isinstance(last_exc, (GeminiQuotaBlocked, GeminiRetryLater)):
                 raise last_exc
-            from ..usage_tracker import classify_error
+            from ..usage_tracker import classify_error, is_deadline_exceeded
             classified = classify_error(last_exc) if last_exc is not None else "other"
             reason = {
                 "quota_exhausted": "all Gemini keys exhausted",
@@ -4207,12 +4207,16 @@ async def _fetch_stage(
             return {
                 "failed": True,
                 "replies": replies,
-                "result": _stage_result(
-                    classified if classified in {
-                        "quota_exhausted", "connection_error", "timeout", "rate_limited",
-                    } else "request_error",
-                    attempts_used, set(),
-                ),
+                "result": {
+                    **_stage_result(
+                        classified if classified in {
+                            "quota_exhausted", "connection_error", "timeout", "rate_limited",
+                        } else "request_error",
+                        attempts_used, set(),
+                    ),
+                    # Google ended the request: ``ask_with_retry`` asks once more.
+                    **({"deadline_exceeded": True} if is_deadline_exceeded(last_exc) else {}),
+                },
             }
 
         async def _interpret(reply: Any) -> dict[str, Any]:
@@ -5525,6 +5529,10 @@ async def enrich_company_firmographics(
     v2 = pipeline_v2.enabled()
     order = (*_STAGE_ORDER, *_FOLLOW_UP_STAGES, *(pipeline_v2.STAGES if v2 else ()))
     resumed = {stage for stage in (resume_stages or ()) if stage in order}
+    # A refresh of stored research asks only for what is out of date, stage by stage (csg/refresh.py).
+    refreshing = set(refresh.pending(company))
+    if refreshing:
+        resumed |= {stage for stage in _STAGE_ORDER if not refreshing.intersection(_STAGE_FIELDS[stage])}
     if v2:
         resumed = set()   # this path keeps its own record of finished requests
     # Metrics of the attempt being resumed: a reused stage keeps the calls and
@@ -5604,21 +5612,29 @@ async def enrich_company_firmographics(
         return _record_stage_result(stage, result, stage_started)
 
     async def ask_with_retry(
-        stage: str, ask: Callable[[], Awaitable[dict[str, Any]]],
+        stage: str, ask: Callable[[], Awaitable[dict[str, Any]]], *, deadline_only: bool = False,
     ) -> dict[str, Any]:
-        """Ask, and ask once more when the answer was lost in passing."""
+        """Ask, and ask once more when the answer was lost in passing.
+
+        A request Google ended at its own deadline is repeated once at most, however many
+        retries are configured: each one can take ten minutes and may be billed.
+        ``deadline_only`` is for a stage whose other failures are not worth a second request."""
         with operation():   # re-asks share one request id and count up
             result = await ask()
+            deadline_retried = False
             for _retry in range(STAGE_RETRIES):
-                if result["reason"] not in _RETRYABLE_STAGE_REASONS:
+                deadline = bool(result.get("deadline_exceeded"))
+                if (result["reason"] not in _RETRYABLE_STAGE_REASONS
+                        or (deadline_only and not deadline) or (deadline and deadline_retried)):
                     break
+                deadline_retried = deadline_retried or deadline
                 journal = reply_journal.current()
                 if journal:
                     journal.settle(stage)  # an unusable saved reply must not be read again
                 log_event("research_stage_retry", domain=company.domain, run_id=run_id,
-                          stage=stage, reason=result["reason"])
+                          stage=stage, reason=result["reason"], deadline_exceeded=deadline)
                 print(f"  [WARN] {stage} research for {company.domain} got {result['reason']}; asking once more")
-                repeating("stage_retry")
+                repeating("deadline_exceeded" if deadline else "stage_retry")
                 again = await ask()
                 result = {**again, "calls": result["calls"] + again["calls"]}
             return result
@@ -5917,7 +5933,8 @@ async def enrich_company_firmographics(
                 stage_callback(label, None)
 
     pending_stages = [
-        (stage, _STAGE_FIELDS[stage]) for stage in _STAGE_ORDER if stage not in resumed
+        (stage, tuple(f for f in _STAGE_FIELDS[stage] if not refreshing or f in refreshing))
+        for stage in _STAGE_ORDER if stage not in resumed
     ]
     # A finished follow-up is only worth repeating if a stage is being redone.
     gap_done = GAP_FILL_STAGE in resumed and not pending_stages
@@ -5955,8 +5972,8 @@ async def enrich_company_firmographics(
     if not v2:
         await recover("stages")
         await reground_ungrounded_stages()
-    gap_calls = 0 if gap_done or v2 else RESEARCH_GAP_CALL_BUDGET + RESEARCH_GAP_RECOVERY_CALLS
-    if coverage.ENABLED and not v2:
+    gap_calls = 0 if gap_done or v2 or refreshing else RESEARCH_GAP_CALL_BUDGET + RESEARCH_GAP_RECOVERY_CALLS
+    if coverage.ENABLED and not v2 and not refreshing:
         # Planned follow-ups for what is missing, old or contradictory: one about
         # people, one about the business. Not worth asking when no stage got an
         # answer at all.

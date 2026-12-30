@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { researchApi, type AdvanceOverview, type AdvancePlan, type AdvanceTiers } from "../agents/research";
 import { useCachedFetch, invalidate } from "../hooks/useCachedFetch";
-import { canContinue, limitValue, planSummary, showContinue } from "../continueRun";
+import { canContinue, limitValue, outsideNotice, planSummary, showContinue } from "../continueRun";
 import { Icon } from "./ui";
 
 interface Props {
@@ -21,10 +21,19 @@ export function ContinueRun({ runId, onStarted }: Props) {
     active ? `advance-plan:${active}` : null,
     () => researchApi.advanceOverview(active as string),
   );
-  if (!active || !plan || !showContinue(plan)) return null;
+  if (!active || !plan) return null;
+  const outside = outsideNotice(plan);
+  const notice = outside && (
+    <div className="qualify-failed-banner">
+      <Icon name="info" size={16} />
+      <span>{outside}</span>
+    </div>
+  );
+  if (!showContinue(plan)) return notice;
 
   return (
     <>
+      {notice}
       <div className="qualify-failed-banner">
         <Icon name="info" size={16} />
         <span>
@@ -97,7 +106,7 @@ function ContinueDialog({ runId, initial, onClose, onStarted }: {
             : initial.original_tiers
             ? `The run was started with ${TIER_LABEL[initial.original_tiers]}.`
             : "This run recorded no tier choice, so choose one."}{" "}
-          Scored: {initial.available.A} Tier A, {initial.available.B} Tier B, {initial.available.C} Tier C.
+          Can be selected: {initial.available.A} Tier A, {initial.available.B} Tier B, {initial.available.C} Tier C.
         </p>
         {!fixed && (
           <>

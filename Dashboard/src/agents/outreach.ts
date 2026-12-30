@@ -121,6 +121,8 @@ export interface Campaign {
   selection: Record<string, unknown>;
   created_at: string | null;
   notes: string | null;
+  /** Companies the campaign holds now (the campaigns list only; absent on an older server). */
+  item_count?: number;
 }
 
 export interface OutreachItem {

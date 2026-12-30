@@ -344,7 +344,7 @@ Turning V2 off does not undo these. The only way back is to roll the revision ba
 - **Outreach verified facts.** Drafts, replies and follow-ups use only company claims Research marks as supported (`field_support`). Prospects cached earlier have no marks, so those claims are left out until the run is imported again (`POST /outreach/import`). An approved, unsent, model-written email that may rest on an omitted claim returns to review once.
 - **Outreach role selection and draft checks.** Hybrid titles are judged by the job description. Stored quality results show as stale until refreshed.
 - **Research labels.** A value reads Verified only when its evidence supports it; qualification notes use only such values.
-- **Research eligibility.** A company that research or discovery places outside the run's states is not selected, qualified or handed over. A company's own page that states its headquarters counts as evidence, and renamed companies are recognised.
+- **Research eligibility.** A company that research or discovery places outside the run's states (by its accepted headquarters; an office there does not count) is not selected, qualified, searched for contacts or handed over, so a run can score more Tier A/B/C companies than its campaign holds. The run summary and the Companies page name each one with the reason. A company's own page that states its headquarters counts as evidence, and renamed companies are recognised.
 
 ### Settings
 
@@ -353,6 +353,8 @@ Turning V2 off does not undo these. The only way back is to roll the revision ba
 | `RESEARCH_PIPELINE` | worker and API | unset | `v2` enables the pipeline |
 | `RESEARCH_JOBS_FIRST` | worker and API | unset (off) | V2 only: skip the searches for a company that cannot reach Tier C (`Research_Agent/docs/jobs_first_plan.md`); the company page then offers "Research fully" |
 | `RESEARCH_JOBS_FIRST_NO_SOURCE` | worker and API | unset | `limit` also skips a company for which no job source was found; openings are not ruled out |
+| `RESEARCH_DISCOVERY_CHECK_HQ` | worker and API | on | reads a discovered company's own site before research and leaves out one headquartered outside the run's region; `false` turns it off. Free, up to 4 minutes per search round |
+| `RESEARCH_REFRESH_OUTDATED` | worker and API | on | a reused company's out-of-date values, and the required values an out-of-region run left unfinished, are asked for (paid, only those values); `false` reuses stored research as it is |
 | `RESEARCH_MAX_USD_PER_COMPANY` | worker and API | unset (no limit) | optional: estimated research spend allowed per company (V2) |
 | `RESEARCH_RUN_MAX_USD` | worker and API | unset (no limit) | optional: estimated spend limit for one run, both pipelines |
 | `RESEARCH_V2_MAX_REQUESTS` | worker and API | 6 | research requests per company (V2); a count, not a spending limit |
@@ -367,6 +369,7 @@ By default spending never stops research, so watch the AI Usage tab and keep a b
 
 - Check the key first: `python scripts/probe_flex.py` (one paid request) must print `ON_DEMAND_FLEX`.
 - A request is waited for `RESEARCH_GEMINI_FLEX_TIMEOUT_SECONDS` (default 900, at most 1800), so a run can take much longer. Giving up early would pay twice.
+- Google can end a request itself after about 10 minutes (504 `DEADLINE_EXCEEDED`). It is asked once more, never twice (`RESEARCH_STAGE_RETRIES=0` switches this off for research stages). In `api_usage` the ended attempt has no cost and `error_details.cost_unknown`; compare such rows with the Google bill, because Google does not say whether it charges for them.
 - Flex is throttled more than standard. A refused request follows the existing retry, then the company is queued and resumed like any rate limit; it is not moved to the standard rate.
 - The AI Usage tab prices a row at the Flex rate only when the reply says Flex served it (`pricing_version` ends in `+flex`). No migration.
 

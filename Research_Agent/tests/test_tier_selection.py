@@ -46,6 +46,7 @@ def _domains(rows):
 def no_postings(monkeypatch):
     """The readiness notes read a company's stored postings; there are none here."""
     monkeypatch.setattr(db, "get_validated_postings", lambda *args, **kwargs: [])
+    monkeypatch.setattr(db, "outside_marks", lambda *args, **kwargs: {})        # nobody is outside the run here
 
 
 # --- the selection ---------------------------------------------------------------------------------
@@ -542,12 +543,12 @@ def test_every_other_hand_off_still_asks_for_tier_a_and_b_only(tiers):
     assert [call[2] for call in _handed_over(tiers)] == [("A", "B"), ("A", "B")]
 
 
-def test_the_campaign_name_counts_tier_c_only_for_the_abc_selection():
+def test_the_campaign_name_counts_the_companies_handed_over_not_everything_scored():
     from types import SimpleNamespace
 
-    stats = discover.DiscoveryStats(region="Georgia", run_id="disc-20261218-101500")
-    stats.pipeline = SimpleNamespace(tiers={"A": 2, "B": 3, "C": 4, "D": 1})
-    assert "2 Tier A + 3 Tier B (" in discover._campaign_name("disc-20261218-101500", stats, 5)
-    assert "Tier C" not in discover._campaign_name("disc-20261218-101500", stats, 5)
-    stats.auto_qualify_tiers = "ABC"
-    assert "2 Tier A + 3 Tier B + 4 Tier C" in discover._campaign_name("disc-20261218-101500", stats, 9)
+    stats = discover.DiscoveryStats(region="Georgia", run_id="disc-20261218-101500", auto_qualify_tiers="ABC")
+    stats.pipeline = SimpleNamespace(tiers={"B": 10, "C": 2, "D": 28})      # four of the ten were left out
+    stats.selected_tier_counts = {"B": 6, "C": 2}
+    assert "Georgia — 6 Tier B + 2 Tier C (" in discover._campaign_name("disc-20261218-101500", stats, 8)
+    stats.selected_tier_counts = {"B": 5, "C": 2}                           # one selected company has no score row
+    assert "Georgia — 8 prospects (" in discover._campaign_name("disc-20261218-101500", stats, 8)

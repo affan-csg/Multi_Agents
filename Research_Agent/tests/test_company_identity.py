@@ -16,7 +16,7 @@ from csg import discover
 from csg.discovery import exclusion, identity
 from csg.discovery.base import CompanyCandidate
 from csg.discovery.exclusion import (
-    EXCLUDED_REGION, EXCLUDED_SAME_SEARCH, EXCLUDED_SETTLED, EXCLUDED_STATE, FRESH, REELIGIBLE, ResearchedIndex,
+    EXCLUDED_OUTSIDE, EXCLUDED_REGION, EXCLUDED_SAME_SEARCH, EXCLUDED_SETTLED, EXCLUDED_STATE, FRESH, REELIGIBLE, ResearchedIndex,
 )
 from csg.geo_scope import row_location, run_scope
 from csg.models import Company
@@ -162,7 +162,7 @@ REGION_ROWS = [
     ("ny-hq.com", EXCLUDED_REGION),               # this region's search found it: HQ elsewhere does not matter
     ("uk-hq.com", EXCLUDED_REGION),               # ... nor an HQ outside the US
     ("no-state.com", EXCLUDED_SAME_SEARCH),       # ... nor an unknown one
-    ("east.com", REELIGIBLE),                     # another region's company, HQ not here: free to research
+    ("east.com", EXCLUDED_OUTSIDE),               # another region's company, HQ not here: this run never needs it
     ("east-ca.com", EXCLUDED_STATE),              # another region's company that is headquartered here: already researched here
     ("unknown-region.com", REELIGIBLE),           # no stored region and no state: nothing can be claimed
     ("unknown-region-ca.com", EXCLUDED_STATE),    # no stored region, but a stated state this run covers
@@ -219,7 +219,7 @@ def test_a_second_run_of_the_same_region_researches_nothing_it_already_researche
     env.region_states = {"West Coast": {"CA", "WA"}}
     _seed(env, "ny-hq.com", "New York Works", hq_state="NY", region="West Coast")
     _seed(env, "nowhere.com", "Nowhere Works", hq_state=None, region="West Coast")
-    _seed(env, "east.com", "East Works", hq_state="NY", region="East Coast")
+    _seed(env, "east.com", "East Works", hq_state=None, region="East Coast")
     env.found = [("ny-hq.com", "New York Works"), ("nowhere.com", "Nowhere Works"), ("east.com", "East Works"),
                  ("new.com", "Brand New Works")]
     stats = env.run("disc-west", region="West Coast", limit=2)

@@ -152,6 +152,25 @@ describe("discovery found-versus-requested", () => {
     expect(text).toContain("1 company matched a stored company with no known state and stayed eligible");
   });
 
+  it("names the companies left out for their headquarters, apart from those already researched", () => {
+    const run = {
+      region: "GA", discovery_target: 10, eligible_found: 10, discovery_stop_reason: "target_reached" as const,
+      excluded_before_discovery: { researched_in_state: 1, out_of_region: 7 },
+    };
+    const reason = "headquartered in Connecticut, outside the states this run covers";
+    const { parts } = describeDiscoveryTarget({
+      ...run, left_out_by_location: Array.from({ length: 7 }, (_, i) => ({ domain: `c${i}.com`, reason })),
+    });
+    expect(parts).toContain("Skipped 1 already researched in this state");
+    const text = parts.find((p) => p.includes("because of location")) ?? "";
+    expect(text).toContain(`7 companies left out before research because of location: c0.com (${reason}); c1.com`);
+    expect(text).toContain("c4.com");
+    expect(text).not.toContain("c5.com");
+    expect(text).toContain("; and 2 more");
+    // A run saved before the names were kept still shows the count.
+    expect(describeDiscoveryTarget(run).parts).toContain("7 companies left out before research because of location");
+  });
+
   it("names the round limit", () => {
     const { parts } = describeDiscoveryTarget({
       discovery_target: 50, eligible_found: 20, discovery_rounds: 8, discovery_stop_reason: "round_limit",

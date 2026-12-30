@@ -14,6 +14,7 @@ const REASON_LABEL: Record<string, string> = {
   research_contradicted_by_source: "Source page disagrees",
   job_data_conflict: "Conflicting job data",
   selection_unreadable: "Top-N selection could not be read",
+  out_of_region: "Outside the run's region",
 };
 
 /** Why a company is not ready for Outreach. A ready company shows nothing, except the

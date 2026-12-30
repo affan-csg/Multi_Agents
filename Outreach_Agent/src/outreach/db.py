@@ -14,6 +14,7 @@ concept.
 from __future__ import annotations
 
 import os
+from collections import Counter
 from datetime import datetime, timezone
 from typing import Any, Optional
 
@@ -461,6 +462,12 @@ def list_items(conn: SupabaseConn, campaign_id: Optional[str] = None, stage: Opt
         params["stage"] = f"eq.{stage}"
     rows = conn.select("outreach_items", **params)
     return [OutreachItem(**r) for r in rows]
+
+
+def item_counts(conn: SupabaseConn) -> dict[str, int]:
+    """How many companies each campaign holds now, for the campaigns list. One short column is read."""
+    rows = _every_row(conn, "outreach_items", order="item_id", select="campaign_id")
+    return dict(Counter(r["campaign_id"] for r in rows))
 
 
 def campaigns_with_unsent_items(conn: SupabaseConn) -> set[str]:

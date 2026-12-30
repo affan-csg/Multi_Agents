@@ -38,6 +38,7 @@ def _flaky(monkeypatch, fail_times):
 @pytest.fixture(autouse=True)
 def _no_posting_reads(monkeypatch):
     monkeypatch.setattr(t.db, "get_validated_postings", lambda *a, **k: [])
+    monkeypatch.setattr(t.db, "outside_marks", lambda *a, **k: {})           # nobody is outside the run here
 
 
 # --- the reported failure ------------------------------------------------------------------

@@ -798,9 +798,13 @@ def delete_prospect(domain: str, acknowledge_engaged: bool = False) -> dict[str,
 
 @app.get("/campaigns")
 def list_campaigns() -> list[dict[str, Any]]:
+    """Every campaign, newest first, with ``item_count``: the companies it holds now. A campaign's name is written
+    once (and can be edited), so the count is what stays true when companies are added or removed."""
     conn = db.connect()
     try:
-        return [c.model_dump(mode="json") for c in db.list_campaigns(conn)]
+        counts = db.item_counts(conn)
+        return [{**c.model_dump(mode="json"), "item_count": counts.get(c.campaign_id, 0)}
+                for c in db.list_campaigns(conn)]
     finally:
         conn.close()
 

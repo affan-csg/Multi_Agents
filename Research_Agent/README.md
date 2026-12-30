@@ -550,14 +550,51 @@ in the meantime):
 | scored under this same run id, named for this run on the saved company (`research_outcomes._run_claims`; no job needed), or already researched by this run's job (an `enrich:` checkpoint) | kept (a resume or re-run of the run; a worker that stopped before scoring loses nothing) |
 | qualified in any run, suppressed, or disqualified | left out, in every state |
 | in a state this run covers (qualified or not) | left out: `researched_in_state` |
+| in a state this run covers, but only ever found by a region that does not cover that state, so never considered at home | eligible; stored research is reused |
 | of no known state, and this same region's search already surfaced it | left out: `same_search_unlocated` |
 | found by this run's own region, wherever its headquarters is (another state, outside the US) | left out: `researched_in_region` |
-| found by another region, with a headquarters outside this run's states | eligible again; stored research is reused |
+| found by another region, with a headquarters outside this run's states | left out: `out_of_region` (its site is read again first when the stored headquarters is over a year old or low-confidence) |
 | of no known state, found under another region (or none) | eligible again; counted as `unlocated_matches` |
 
 A region is never researched twice for one company, whatever its headquarters
-turned out to be; another region may still research it. A company with no stored
-region claims nothing: only its stated state can exclude it.
+turned out to be; the region its headquarters is in may still take it, with its
+stored research. When it does, the company's stored region becomes that region, so
+the next run there sees it as already researched. A company with no stored region
+claims nothing: only its stated state can exclude it.
+
+**Headquarters are checked before research** ([hq_screen.py](src/csg/hq_screen.py)).
+Discovery asks for companies *headquartered* in the region and for each one's
+headquarters. That answer is not proof, so the company's own site is then read
+(home page and up to four contact, about or legal pages; robots-respecting, no
+model, no cost):
+
+| What is found | Result |
+|---|---|
+| the site says its headquarters is in the region | kept, researched first |
+| the site says its headquarters is elsewhere | left out: `out_of_region`, with the page and sentence in `left_out_by_location` |
+| the site shows an address elsewhere that matches the headquarters the search named, and none in the region | left out: `out_of_region` |
+| only the search places it elsewhere | held back; researched only if the run would otherwise end short |
+| nothing says, or the site cannot be read | kept; research decides, as before |
+
+A company left out does not use up the requested number. An office in the region
+is not a headquarters there. A region with no configured states excludes nobody.
+`RESEARCH_DISCOVERY_CHECK_HQ=false` turns off the site check.
+
+**Reused research is refreshed only where it is out of date**
+([refresh.py](src/csg/refresh.py)). Each accepted value has an age limit (who and
+where the company is: 365 days; news and hiring plans: 90; the rest: 180). Only
+values past it are asked for again; a value the new answer does not confirm, or a
+failed request, keeps what was stored. Openings are read fresh on every run.
+
+A company left out of an earlier run for its location also missed that run's last
+search (V2). The run that covers its headquarters buys that one search, for the
+required fields still owed and nothing else: a required value that is absent or was
+refused, a scoring or hiring input held only on the model's word because the earlier
+searches returned no source records, and a headquarters accepted on weak evidence.
+A field already searched for and not found is not asked again. A second unproven
+answer does not replace the first, and a search that failed stays owed. Scoring,
+qualification and the hand-off checks are the same as for any other company.
+`RESEARCH_REFRESH_OUTDATED=false` turns both off and reuses stored research as it is.
 
 **One company, one record.** Inside a discovery batch a second domain, proven
 alias or name of a company the batch already holds is left out before research

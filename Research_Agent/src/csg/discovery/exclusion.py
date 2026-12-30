@@ -10,8 +10,12 @@ A candidate that matches a stored company is judged in this order:
   1. the run's own company (scored under this run id)   -> kept, as on a resume
   2. settled anywhere (qualified in any run, suppressed,
      disqualified)                                        -> excluded (``settled``)
-  3. stored state is one this run covers                  -> excluded
+  3. stored state is one this run covers, and a run that
+     covers it has already researched the company          -> excluded
                                                              (``researched_in_state``)
+     (one only found by a region that does not cover its
+     state was never considered for its own state: it is
+     eligible here, once, with its stored research reused)
   4. stored location unknown and the same search region
      already surfaced it                                  -> excluded
                                                              (``same_search_unlocated``)
@@ -19,9 +23,14 @@ A candidate that matches a stored company is judged in this order:
      headquarters turned out to be (another state, outside
      the US)                                              -> excluded
                                                              (``researched_in_region``)
-  6. anything else (another region's company whose
-     headquarters is not in this run's states, or one
-     with no stored region and no known state)            -> eligible again
+  6. accepted headquarters outside this run's states      -> excluded
+                                                             (``out_of_region``); an
+                                                             outdated or low-confidence
+                                                             one is checked on the
+                                                             company's own site first
+                                                             (``Decision.hq_doubt``)
+  7. anything else (no known state, another region's or
+     none)                                                -> eligible again
                                                              (``reeligible``): the
                                                              pre-existing behavior, with
                                                              its stored research reused
@@ -31,7 +40,7 @@ where the company is: a discovery region or a city hub is where Gemini looked, n
 where a company is. They say that this region's search already researched it, and a
 region is never researched twice for one company. A company stored under another
 region, or under no region, is not claimed by them (``same_region`` needs a stored
-region); different regions stay free to research it.
+region); the regions that cover its headquarters stay free to consider it.
 
 The domain is the identity. A domain a company is proven to own (a stored alias) is the
 same identity. A name is only a fallback and is honored only where a same-named company
@@ -43,12 +52,13 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field, replace
+from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable, Optional
 
 from .. import db
 from ..aliases import stored_aliases
 from ..dedupe import normalize_domain, normalize_name
-from ..geo_scope import Location, RunScope, row_location
+from ..geo_scope import Location, RunScope, describe_outside, row_location
 
 FRESH = "fresh"
 OWN_RUN = "own_run"
@@ -57,10 +67,17 @@ EXCLUDED_SETTLED = "settled"
 EXCLUDED_STATE = "researched_in_state"
 EXCLUDED_SAME_SEARCH = "same_search_unlocated"
 EXCLUDED_REGION = "researched_in_region"
+EXCLUDED_OUTSIDE = "out_of_region"
 EXCLUDED_SAME_BATCH = "same_company_in_batch"
 
 ELIGIBLE = frozenset({FRESH, OWN_RUN, REELIGIBLE})
-EXCLUDED = frozenset({EXCLUDED_SETTLED, EXCLUDED_STATE, EXCLUDED_SAME_SEARCH, EXCLUDED_REGION})
+EXCLUDED = frozenset({EXCLUDED_SETTLED, EXCLUDED_STATE, EXCLUDED_SAME_SEARCH, EXCLUDED_REGION, EXCLUDED_OUTSIDE})
+
+# Why a stored headquarters is not taken as settled where the company is.
+DOUBT_OUTDATED = "outdated"
+DOUBT_LOW_CONFIDENCE = "low_confidence"
+# How long an accepted headquarters is relied on (the age at which research is refreshed, csg/refresh.py).
+HQ_AGE_DAYS = 365
 
 _COLUMNS = "domain,name,region,hq_state,headquarters,last_checked"
 # The proven aliases live inside research_outcomes, which is far too large to read for every
@@ -95,6 +112,7 @@ class Stored:
     last_checked: Optional[str]
     aliases: tuple[str, ...] = ()      # domains this company is proven to own
     group: tuple[str, ...] = ()        # this company and every stored company it is the same as
+    hq_doubt: Optional[str] = None     # DOUBT_*: the stored headquarters is worth checking again
 
 
 @dataclass(frozen=True)
@@ -109,6 +127,10 @@ class Decision:
     domain: str                  # the stored domain when matched, else the candidate's
     matched_by: Optional[str] = None
     unlocated: bool = False      # matched a company whose state is unknown
+    # Eligible for now, but its stored headquarters is outside the run and in doubt (DOUBT_*).
+    hq_doubt: Optional[str] = None
+    outside: Optional[str] = None      # what the stored headquarters says, when it is outside the run
+    at_home: bool = False              # its stored headquarters is in a state this run covers
 
     @property
     def eligible(self) -> bool:
@@ -124,7 +146,7 @@ class ExclusionCounts:
     settled: int = 0
     same_company_in_batch: int = 0   # a second record of a company this batch already holds
     unlocated_matches: int = 0   # eligible, but matched a company with no known state
-    out_of_region: int = 0       # discovery itself placed it in a state this run does not cover
+    out_of_region: int = 0       # headquartered in a state (or country) this run does not cover
 
     def add(self, decision: Decision) -> None:
         if decision.verdict == EXCLUDED_STATE:
@@ -135,6 +157,8 @@ class ExclusionCounts:
             self.researched_in_region += 1
         elif decision.verdict == EXCLUDED_SETTLED:
             self.settled += 1
+        elif decision.verdict == EXCLUDED_OUTSIDE:
+            self.out_of_region += 1
         elif decision.verdict == REELIGIBLE and decision.unlocated:
             self.unlocated_matches += 1
 
@@ -162,6 +186,22 @@ def _row_aliases(row: dict[str, Any]) -> tuple[str, ...]:
     return tuple(stored_aliases(row)) if isinstance(row.get("research_outcomes"), dict) else ()
 
 
+def _hq_doubt(row: dict[str, Any], now: datetime) -> Optional[str]:
+    """Whether the accepted headquarters is too old, or too weakly sourced, to leave a company out on its own."""
+    envelope = row.get("headquarters")
+    if not isinstance(envelope, dict):
+        return None
+    try:
+        at = datetime.fromisoformat(str(envelope.get("fetched_at")).replace("Z", "+00:00"))
+    except ValueError:
+        at = None
+    if at is not None:
+        at = at if at.tzinfo else at.replace(tzinfo=timezone.utc)
+        if now - at > timedelta(days=HQ_AGE_DAYS):
+            return DOUBT_OUTDATED
+    return DOUBT_LOW_CONFIDENCE if envelope.get("confidence") == "low" else None
+
+
 class ResearchedIndex:
     """Every stored company, indexed for matching one discovery run's candidates.
 
@@ -178,10 +218,11 @@ class ResearchedIndex:
         self._by_alias: dict[str, Stored] = {}
         self._by_name: dict[str, list[Stored]] = {}
         built: list[Stored] = []
+        now = datetime.now(timezone.utc)
         for row in sorted(rows, key=lambda r: r["domain"]):
             key = normalize_name(row.get("name"))
             stored = Stored(row["domain"], row.get("name"), key, row_location(row, scope.resolve),
-                            row.get("last_checked"), _row_aliases(row))
+                            row.get("last_checked"), _row_aliases(row), hq_doubt=_hq_doubt(row, now))
             built.append(stored)
             self._by_domain.setdefault(normalize_domain(row["domain"]), stored)
         # Companies proven to be one (an alias that is itself a stored company) share a group.
@@ -266,13 +307,17 @@ class ResearchedIndex:
         if settled.intersection(stored.group or (stored.domain,)):
             return Decision(EXCLUDED_SETTLED, **base)
         if not self.legacy:
-            if self.scope.covers(stored.location):
+            if self.scope.already_researched(stored.location):
                 return Decision(EXCLUDED_STATE, **base)
             if self.scope.same_search(stored.location):
                 return Decision(EXCLUDED_SAME_SEARCH, **base)
             if self.scope.same_region(stored.location):
                 return Decision(EXCLUDED_REGION, **base)
-        return Decision(REELIGIBLE, **base)
+            outside = describe_outside(self.scope, stored.location)
+            if outside:
+                return Decision(REELIGIBLE if stored.hq_doubt else EXCLUDED_OUTSIDE, **base,
+                                hq_doubt=stored.hq_doubt, outside=outside)
+        return Decision(REELIGIBLE, **base, at_home=self.scope.covers(stored.location))
 
     def classify(self, conn: Any, candidates: list[Any]) -> list[Decision]:
         """A decision per candidate (anything with `.domain` and `.name`), using one
@@ -290,7 +335,7 @@ class ResearchedIndex:
             return []
         chosen = [s for s in self._by_domain.values()
                   if s.domain not in self._own
-                  and (self.scope.covers(s.location) or self.scope.same_search(s.location)
+                  and (self.scope.already_researched(s.location) or self.scope.same_search(s.location)
                        or self.scope.same_region(s.location))]
         chosen.sort(key=lambda s: s.domain)
         chosen.sort(key=lambda s: s.last_checked or "", reverse=True)

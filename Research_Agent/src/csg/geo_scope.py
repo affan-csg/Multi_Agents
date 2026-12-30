@@ -96,6 +96,7 @@ class Location:
     kind: str                    # "state" | "elsewhere" | "unlocated"
     state: Optional[str] = None  # set only when kind == "state"
     region: str = ""             # the stored discovery region key; not a location
+    found_in: str = field(default="", compare=False)   # that region's own name, to look up its states
 
 
 def row_location(row: dict[str, Any], resolve: Optional[Callable[[Optional[str]], str]] = None) -> Location:
@@ -110,16 +111,17 @@ def row_location(row: dict[str, Any], resolve: Optional[Callable[[Optional[str]]
     region keeps "": nothing is claimed about which search surfaced it.
     """
     raw_region = row.get("region")
-    region = region_key(resolve(raw_region) if resolve and raw_region else raw_region)
+    found_in = str((resolve(raw_region) if resolve and raw_region else raw_region) or "")
+    region = region_key(found_in)
     envelope = row.get("headquarters")
     value = envelope.get("value") if isinstance(envelope, dict) else None
     hq = value if isinstance(value, dict) else {}
     if is_us_country(hq.get("country")) is False:
-        return Location("elsewhere", None, region)
+        return Location("elsewhere", None, region, found_in)
     state = normalize_state(row.get("hq_state")) or normalize_state(hq.get("state"))
     if state:
-        return Location("state", state, region)
-    return Location("unlocated", None, region)
+        return Location("state", state, region, found_in)
+    return Location("unlocated", None, region, found_in)
 
 
 @dataclass(frozen=True)
@@ -130,10 +132,31 @@ class RunScope:
     states: frozenset[str]
     # Names a stored region the way this run names its own; None compares keys as stored.
     resolve: Optional[Callable[[Optional[str]], str]] = field(default=None, compare=False, repr=False)
+    # The states another region covers, by its name (empty when it has none, or nothing is known of it).
+    states_of: Optional[Callable[[str], frozenset[str]]] = field(default=None, compare=False, repr=False)
 
     def covers(self, location: Location) -> bool:
         """A company whose stored state is one this run covers."""
         return location.kind == "state" and location.state in self.states
+
+    def found_away_from_home(self, location: Location) -> bool:
+        """The region that found this company does not cover the state it is headquartered in, so no run that
+        does cover it has considered the company yet. A company with no stored region, or one whose region's
+        states are not known, says nothing."""
+        if location.kind != "state" or not location.found_in or self.states_of is None:
+            return False
+        theirs = self.states_of(location.found_in)
+        return bool(theirs) and location.state not in theirs
+
+    def already_researched(self, location: Location) -> bool:
+        """A company in this run's states that a run covering its state has already researched."""
+        return self.covers(location) and not self.found_away_from_home(location)
+
+    def is_outside(self, location: Location) -> bool:
+        """A stored headquarters outside every state this run covers. An unlocated company never is, and a run
+        that covers no states has no outside."""
+        return bool(self.states) and (location.kind == "elsewhere"
+                                      or (location.kind == "state" and location.state not in self.states))
 
     def same_region(self, location: Location) -> bool:
         """A company this run's own region already surfaced, wherever its headquarters is.
@@ -163,14 +186,40 @@ def outside_reason(scope: RunScope, row: dict[str, Any]) -> Optional[str]:
     Only an accepted headquarters says so. A company with no usable state stays
     eligible (nothing is claimed about where it is), and a run that covers no
     states excludes nothing."""
-    if not scope.states:
+    return describe_outside(scope, row_location(row, scope.resolve))
+
+
+def describe_outside(scope: RunScope, where: Location) -> Optional[str]:
+    """The one wording for a headquarters outside the run, wherever it was read; None when it is not."""
+    if not scope.is_outside(where):
         return None
-    where = row_location(row, scope.resolve)
     if where.kind == "elsewhere":
         return "headquartered outside the United States"
-    if where.kind == "state" and where.state not in scope.states:
-        return f"headquartered in {US_STATES[where.state]}, outside the states this run covers"
-    return None
+    return f"headquartered in {US_STATES[where.state]}, outside the states this run covers"
+
+
+def record(scope: RunScope, company: Any, run_id: str) -> Optional[str]:
+    """Write on the company what its accepted headquarters says about this run, and return the reason it is
+    outside (None when it is not). The one place the mark is made, for every path that saves a run's research.
+
+    A company this run marked earlier whose headquarters is now accepted inside the run (or no longer says) has
+    its mark lifted, kept as an explicit None. Nothing is written for any other company, and a run whose states
+    are unknown changes nothing.
+
+    A company another region found, headquartered outside that region, belongs to the first run that covers its
+    state: its region becomes this one, so this region does not research it a second time. Its earlier marks stay."""
+    if not scope.states:
+        return marked_outside(company, run_id)
+    row = company.model_dump(mode="json", include={"region", "hq_state", "headquarters"})
+    where = row_location(row, scope.resolve)
+    reason = describe_outside(scope, where)
+    if scope.covers(where) and scope.found_away_from_home(where):
+        company.region = scope.region
+    marks = company.research_outcomes.get(OUTSIDE_KEY)
+    marks = marks if isinstance(marks, dict) else {}
+    if reason or run_id in marks:
+        company.research_outcomes[OUTSIDE_KEY] = {**marks, run_id: reason}
+    return reason
 
 
 def marked_outside(company: Any, run_id: Optional[str]) -> Optional[str]:
@@ -189,16 +238,20 @@ def run_scope(cfg: Any, region: Optional[str]) -> RunScope:
     """
     resolve = getattr(cfg, "resolve_region", None)
     canonical = (resolve(region) if callable(resolve) else region) or ""
-    states: set[str] = set()
     configured = getattr(cfg, "region_states", None)
-    if callable(configured):
-        for raw in configured(canonical) or ():
-            code = normalize_state(raw)
-            if code:
-                states.add(code)
-    if not states:
-        single = normalize_state(canonical)
-        if single:
-            states.add(single)
-    return RunScope(region=canonical, key=region_key(canonical), states=frozenset(states),
-                    resolve=resolve if callable(resolve) else None)
+
+    def states_of(name: str) -> frozenset[str]:
+        states: set[str] = set()
+        if callable(configured):
+            for raw in configured(name) or ():
+                code = normalize_state(raw)
+                if code:
+                    states.add(code)
+        if not states:
+            single = normalize_state(name)
+            if single:
+                states.add(single)
+        return frozenset(states)
+
+    return RunScope(region=canonical, key=region_key(canonical), states=states_of(canonical),
+                    resolve=resolve if callable(resolve) else None, states_of=states_of)

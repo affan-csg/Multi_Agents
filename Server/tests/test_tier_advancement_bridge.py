@@ -393,6 +393,7 @@ def test_a_command_line_run_records_the_same_selection_and_imports_the_same_five
 
 
 def test_a_resumed_run_hands_over_its_original_five_even_if_n_changed(monkeypatch, research, outreach):
+    monkeypatch.setattr(discover.db, "outside_marks", lambda *a, **k: {})
     _select(research, top_n=TOP_N)
     stats = _select(research, top_n=2)                  # the resumed job is configured with a smaller N
 

@@ -607,6 +607,10 @@ def test_resume_stalled_retries_failed_only_and_preserves_success(monkeypatch):
         def commit(self):
             pass
 
+        def select(self, table, **_params):              # the run's discovery job (its region): none
+            assert table == "agent_jobs"
+            return []
+
     async def enrich(company, **_kwargs):
         provider_calls.append(company.domain)
         company.research_outcomes = {
@@ -1042,7 +1046,8 @@ def test_company_with_only_failed_qualification_is_still_eligible_in_another_sta
     env.run("disc-A")
     env.conn.upsert("qualification_attempts", [{"domain": "acme.com", "run_id": "disc-A", "status": "failed",
                                                 "attempt_count": 3}], on_conflict="domain,run_id")
-    env.companies[0]["hq_state"] = "GA"
+    env.companies[0]["hq_state"] = "TX"       # found by a Georgia search, headquartered in Texas
+    env.region_states = {"GA": {"GA"}, "TX": {"TX"}}
     env.found = [("acme.com", "Acme Staffing")]
     b = env.run("disc-B", region="TX")
     assert b.reeligible == 1 and env.pipeline_domains[-1] == ["acme.com"]
@@ -1314,13 +1319,16 @@ def test_finished_discovery_restores_how_it_was_found(env):
 # -- who is excluded ----------------------------------------------------------
 
 def test_known_state_decides_not_the_discovery_region(env):
-    # Found by ANOTHER region's search, and research placed its headquarters in Texas: a Georgia
-    # run does not look in Texas, so the company may be researched here.
+    # Found by ANOTHER region's search, and research placed its headquarters in Texas: a Georgia run
+    # leaves it out before research, and a Texas run may take it.
     _seed(env, "tx.com", "Lone Star Works", hq_state="TX", region="East Coast")
+    env.region_states = {"East Coast": {"NY", "FL"}}
     env.found = [("tx.com", "Lone Star Works")]
     stats = env.run("disc-GA")
-    assert stats.reeligible == 1 and stats.excluded_before_discovery["researched_in_state"] == 0
+    assert stats.reeligible == 0 and stats.excluded_before_discovery["out_of_region"] == 1
+    assert stats.excluded_before_discovery["researched_in_state"] == 0
     assert stats.excluded_before_discovery["researched_in_region"] == 0
+    assert env.run("disc-TX", region="TX").reeligible == 1
     assert [c["domain"] for c in env.companies] == ["tx.com"]           # same row, no second company
 
 
@@ -1347,7 +1355,9 @@ def test_company_headquartered_outside_the_us_is_never_in_a_us_state(env):
     _seed(env, "ca.com", "Maple Works", hq_state="Ontario", country="Canada", region="East Coast")
     env.found = [("ca.com", "Maple Works")]
     stats = env.run("disc-2")
-    assert stats.reeligible == 1 and stats.excluded_before_discovery["researched_in_state"] == 0
+    assert stats.reeligible == 0 and stats.excluded_before_discovery["researched_in_state"] == 0
+    assert stats.excluded_before_discovery["out_of_region"] == 1
+    assert env.run("disc-any", region="Ontario").reeligible == 1        # a run that covers no US state leaves nobody out
 
 
 def test_unlocated_company_is_left_out_only_of_the_search_that_surfaced_it(env):
@@ -1402,8 +1412,8 @@ def test_overlapping_regions_exclude_by_state_not_by_region_name(env):
     env.found = [("fl.com", "Sunshine Works")]
     assert env.run("disc-se", region="Southeast").excluded_before_discovery["researched_in_state"] == 1
     assert env.run("disc-ec", region="East Coast").excluded_before_discovery["researched_in_state"] == 1
-    assert env.run("disc-mw", region="Midwest").reeligible == 1
-    assert env.run("disc-ga", region="GA").reeligible == 1
+    assert env.run("disc-mw", region="Midwest").excluded_before_discovery["out_of_region"] == 1
+    assert env.run("disc-ga", region="GA").excluded_before_discovery["out_of_region"] == 1
 
 
 def test_a_company_saved_by_another_job_meanwhile_is_still_caught_in_step_1b(env, monkeypatch):

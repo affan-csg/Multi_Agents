@@ -25,7 +25,7 @@ from typing import Any, Iterable, Optional
 import httpx
 from dotenv import load_dotenv
 
-from . import db_usage, recipients
+from . import db_usage, geo_scope, recipients
 from .config import PROJECT_ROOT
 from .dedupe import normalize_domain
 from .diagnostics import log_event
@@ -718,6 +718,15 @@ def upsert_company(conn: SupabaseConn, c: Company) -> None:
                 RUN_CLAIMS_KEY: {"run_ids": saved_runs + [i for i in incoming_runs if i not in saved_runs]},
             }
 
+        # What another run recorded about the company's place is that run's, not this writer's to lose.
+        saved_marks = (existing.research_outcomes or {}).get(geo_scope.OUTSIDE_KEY)
+        if isinstance(saved_marks, dict):
+            incoming_marks = row["research_outcomes"].get(geo_scope.OUTSIDE_KEY)
+            row["research_outcomes"] = {
+                **row["research_outcomes"],
+                geo_scope.OUTSIDE_KEY: {**saved_marks, **(incoming_marks if isinstance(incoming_marks, dict) else {})},
+            }
+
     _PENDING_CLASSIFICATION_EVIDENCE[c.domain] = row["classification_evidence"]
     optional_fields = ("classification_evidence", "research_evidence", "research_outcomes")
     last_error: Optional[SupabaseError] = None
@@ -804,6 +813,26 @@ def claimed_by_run(conn: SupabaseConn, run_id: str, domains: list[str]) -> set[s
                    else run_claims(row.get("research_outcomes")))
             if run_id in (ids or []):
                 found.add(row["domain"])
+    return found
+
+
+def outside_marks(conn: SupabaseConn, run_id: str, domains: Iterable[str]) -> dict[str, str]:
+    """``{domain: reason}`` for the companies among ``domains`` that this run recorded as outside its states
+    (``geo_scope.record``). Asks only for that small record, never the whole research."""
+    wanted = list(dict.fromkeys(domains))
+    found: dict[str, str] = {}
+    for start in range(0, len(wanted), _CLAIMS_CHUNK):
+        part = f"in.({','.join(wanted[start:start + _CLAIMS_CHUNK])})"
+        try:
+            rows = conn.select("companies", domain=part, select=f"domain,marks:research_outcomes->{geo_scope.OUTSIDE_KEY}")
+        except SupabaseError:
+            rows = conn.select("companies", domain=part, select="domain,research_outcomes")
+        for row in rows:
+            marks = row.get("marks")
+            if not isinstance(marks, dict):
+                marks = (row.get("research_outcomes") or {}).get(geo_scope.OUTSIDE_KEY)
+            if isinstance(marks, dict) and marks.get(run_id):
+                found[row["domain"]] = marks[run_id]
     return found
 
 

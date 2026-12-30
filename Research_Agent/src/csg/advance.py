@@ -33,6 +33,19 @@ def _request(tiers: Optional[str], limit: Optional[int]) -> tuple[int, Optional[
     return 0, tiers, limit
 
 
+def _candidates(conn: Any, run_id: str, rows: list[dict[str, Any]], chosen: Any = ()) -> dict[str, Any]:
+    """The run's Tier A/B/C companies as a selection sees them: ``available`` counts the ones it can take, and
+    ``outside_region`` names the ones it leaves out for where they are (``handoff.select_run``), in rank order."""
+    found = [r for r in rows if handoff.advances(r, handoff.SELECTABLE_TIERS)]
+    outside = db.outside_marks(conn, run_id, [r["domain"] for r in found if r["domain"] not in set(chosen)])
+    return {
+        "available": {t: sum(1 for r in found if r["tier"] == t and r["domain"] not in outside)
+                      for t in handoff.SELECTABLE_TIERS},
+        "outside_region": [{"domain": r["domain"], "tier": r["tier"], "reason": outside[r["domain"]]}
+                           for r in found if r["domain"] in outside],
+    }
+
+
 def overview(conn: Any, run_id: str) -> dict[str, Any]:
     """What the Companies page needs to offer "Continue run": no company record is read."""
     rows = db.get_scores(conn, run_id)
@@ -40,7 +53,7 @@ def overview(conn: Any, run_id: str) -> dict[str, Any]:
     domains = payload.get("domains")
     return {"run_id": run_id, "original_tiers": handoff.run_tiers(conn, run_id),
             "recorded": isinstance(domains, list), "selected": len(domains) if isinstance(domains, list) else 0,
-            "available": {t: sum(1 for r in rows if handoff.advances(r, (t,))) for t in handoff.SELECTABLE_TIERS}}
+            **_candidates(conn, run_id, rows, domains if isinstance(domains, list) else ())}
 
 
 def plan(conn: Any, run_id: str, tiers: Optional[str] = None, limit: Optional[int] = None) -> dict[str, Any]:
@@ -61,10 +74,11 @@ def plan(conn: Any, run_id: str, tiers: Optional[str] = None, limit: Optional[in
 
     original = handoff.run_tiers(conn, run_id)
     checkpoint = handoff.recorded_checkpoint(conn, run_id, strict=True)
-    recorded = isinstance(((checkpoint or {}).get("payload") or {}).get("domains"), list)
-    available = {t: sum(1 for r in rows if handoff.advances(r, (t,))) for t in handoff.SELECTABLE_TIERS}
+    kept = ((checkpoint or {}).get("payload") or {}).get("domains")
+    recorded = isinstance(kept, list)
     out: dict[str, Any] = {
-        "run_id": run_id, "original_tiers": original, "recorded": recorded, "available": available,
+        "run_id": run_id, "original_tiers": original, "recorded": recorded,
+        **_candidates(conn, run_id, rows, kept if recorded else ()),
         "tiers": original if recorded else (tiers or original), "limit": limit, "companies": [],
         "unresearched": len(db.stalled_companies(conn, run_id)),
     }

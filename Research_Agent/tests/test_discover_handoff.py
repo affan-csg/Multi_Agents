@@ -309,8 +309,9 @@ def test_handoff_creates_campaign_then_imports_every_selected_company(monkeypatc
     _patch_outreach_client(monkeypatch, _FakeOutreachClient)
 
     stats = discover.DiscoveryStats(region="GA", run_id="run1")
-    stats.pipeline = discover.pipeline.Stats(tiers={"A": 1, "B": 1, "C": 0, "D": 0})
+    stats.pipeline = discover.pipeline.Stats(tiers={"A": 1, "B": 3, "C": 0, "D": 0})   # two Tier B were left out
     stats.advanced_domains = ["a.com", "b.com"]
+    stats.selected_tier_counts = {"A": 1, "B": 1}
     asyncio.run(discover._handoff_to_outreach(cfg, "run1", stats, on_progress=None))
 
     client = _FakeOutreachClient.instances[0]

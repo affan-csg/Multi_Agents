@@ -169,3 +169,158 @@ Both sets of replies were scored by the same offline replay.
   aodocs.com's search returned 72 grounding segments before and none this time.
 - Found and fixed: a `research_evidence` item whose `claim` was a bare number raised `TypeError` and
   discarded the paid reply (raxis.com recovery). It did not happen in the 40-company run.
+
+## Further architecture check (offline, 2026-12-29)
+
+Same 40-company run (saved copy: `Research_Agent/data/jobs_first/run40/`, git-ignored). No model calls.
+
+- **31 of 40 main searches returned no source records** (`grounding_chunks` absent) although 465 queries
+  were billed. Recovery searches: 8 of 31. This leaves values "model reported" and triggers recovery.
+- Developers report the same when the answer holds JSON (Google AI forum, unconfirmed by Google). Every
+  saved reply of ours holds a fenced JSON block, and 49% of 290 are still grounded, so it is a lead, not a
+  proven cause.
+- JSON is 63% of a search reply and largely repeats the prose: 93% of its source addresses and about 95% of
+  its values (evidence and recent-change arrays excluded) are already in the prose.
+- **Candidate design, not built:** search answers in prose only; a second request with no search tool
+  turns the prose into JSON; acceptance rules unchanged, using the search's source records. Token cost is
+  about the same. Any saving comes from fewer recovery runs: about $0.44 to $0.37 with Flex, $0.34 at best.
+- **Leadership searches:** median about 4 of a search's queries name executive titles. `leadership` is
+  displayed only; scoring, qualification, contacts and drafting do not read it. Asking less would save up to
+  about $0.04 per company and lower displayed depth. Prompt query limits are not reliably obeyed.
+- **$0.20-0.30 at list price is not reachable** with Gemini search grounding as it behaves today.
+- **Billed cost differs from list price.** With Flex and about 23 queries per company, after 5,000 free
+  queries a month: about $0.115 up to ~215 companies, $0.24 at 350, $0.27 at 400, $0.30 at 500.
+
+**Proposed probe (needs approval, about $2.30, stop at $3):** prose-only search for 10 companies whose saved
+search had no source records. Pass: at least 6 of 10 return them, with no fewer fields in the prose.
+
+### Probe result (2026-12-29, live, $2.72): did not pass
+
+Tested as a switch, `RESEARCH_V2_PROSE_SEARCH`; the code was removed afterwards and never committed. Flex, saved page
+extraction reused, database blanked. The $2.70 stop fired in the eighth company: 7 of 10 completed.
+Results: `Research_Agent/data/ab/prose10/` (git-ignored; its `run.py` needs the removed code). Baseline: the stored production
+records and usage of the same companies; both arms scored with the same job postings.
+
+| 7 companies | Stored baseline | Prose search |
+|---|---|---|
+| Main searches with source records (8 started) | 0 of 8 | 4 of 8 |
+| Accepted fields | 217 | 218 |
+| Verified fields | 59 | 55 |
+| Tiers | - | 7 of 7 identical |
+| Search queries | 128 | 131 |
+| Cost per company (Flex) | $0.360 (converted) | $0.365 |
+
+- Pass mark (6 of 10 with source records) not met. Plain-text answers still lost sources 4 times, so JSON
+  is not the only cause.
+- Verified fields: loyalhealth.com 16 to 5 (its site could not be read during the test, so it is not
+  comparable). Without it, 43 to 50.
+- Fewer recovery searches (3 runs, baseline 7) did not lower the total.
+- Companies were chosen because their search had no sources, which favours the test. One run per arm.
+- The $0.37 estimate above is **not supported**. The recommendation is V2 with Flex, about $0.44 (projected).
+
+## Architecture review (offline, 2026-12-30; nothing built, no model calls)
+
+Same 40-company run. Baseline: $0.555 list, $0.441 projected with Flex ($0.325 search queries, $0.115 tokens).
+
+Measured:
+- Main and second searches ran 687 queries; 205 name an executive role, 163 beyond one per call.
+  `research.py` tells the search to look up each missing role by name.
+- Leadership names: 181 from the company's own pages (no search), 116 from searches, 40 found only by
+  searches (5 citing the company's own domain).
+- The sources the main search cites for headcount, revenue and funding (companies that needed recovery) are
+  largely aggregators (PitchBook, Tracxn, CB Insights, LeadIQ). Replacing recovery with our own page fetch
+  is unlikely to work; their fetchability was not measured.
+- Without any search, this count is 109 of 258 verified fields lost (97 earlier): 36 cite the company's own
+  site, 19 a third party, 54 keep no address.
+
+| Approach | Per company | Complexity | Quality risk | Decision |
+|---|---|---|---|---|
+| Flex on (built) | $0.555 to $0.441 | none | none to content; slower | do, if not already on |
+| One leadership query, no per-role searching | -$0.03 to -$0.06 | low | fewer leader names (at most the 40); not scored | probe |
+| Medium thinking, recovery only | up to -$0.01 | low | unknown | probe later |
+| Read more own pages into extraction | about +$0.01 | medium | should add facts | quality only |
+| Batch | $0 beyond Flex (same 50%, queries not discounted) | high | none | no |
+| Explicit caching, reuse across runs | about $0 (companies are never researched twice) | medium | - | no |
+| Merge extraction and search | under $0.02 | medium | grounding of page facts | no |
+| Own pages + one narrow search for headcount, revenue, funding | $0.15-0.20 (estimate) | high | high: third-party and search-only facts lost | not recommended |
+| No search | under $0.10 | low | tiers drop, about 100 verified fields lost | no |
+
+First two together: about $0.38-0.41 (estimate). $0.20-0.30 at list price is not reachable without losing
+content. Google's Developer API page says response metadata can omit queries that are still billed, so
+reconcile our query counts with the Vertex SKU units.
+
+## Second architecture pass (offline, 2026-12-30; leadership research unchanged; nothing built)
+
+Target $0.20-0.30 per company needs about 6-13 search queries per company, against 23 today.
+
+- **Asking for less does not reliably cut queries.** Over 34 readable companies, the number of fields the
+  own-page extraction left open and the main search's query count do not correlate (r = -0.12; observational,
+  open fields are a proxy for what was asked). The narrower-retry live test agreed (98 queries vs 98).
+- **Own-page facts are already reused:** an accepted extraction value is not searched again. Extraction
+  rarely gives the scoring inputs: headcount 3 of 40, funding 9, revenue 0.
+- Of 109 verified fields lost without search, 59 had an extraction value; 44 of the 109 are page-confirmed
+  after a search said what to look for and where.
+- Vertex lists $14 per 1,000 queries for Gemini 3, for both Search grounding and Web Grounding for
+  Enterprise: no cheaper Google variant.
+- Recovery averages 6.1 queries with a budget line of 6; the main search averages 15 with a line of 12.
+
+| Candidate | Per company, at most | Risk |
+|---|---|---|
+| Recovery query budget 6 to 4 (`RESEARCH_V2_RECOVERY_QUERIES`, no code) | $0.022 | verified fields recovery adds (22 of 258 in total) |
+| Stop re-asking `hiring_trends` in recovery (verified 0 of 40; main search still asks) | $0.013 | low; saving may not appear |
+| One search instead of two for unreadable sites (6 of 40) | $0.028 | medium: those companies depend on search |
+| Medium thinking on recovery | $0.01 | unknown |
+
+The first two overlap. Together at most about $0.06: $0.441 to about $0.38. $0.20-0.30 is not supported by
+the data with per-query grounding. Billed cost differs from list price (see above).
+
+## Main and recovery searches (offline, 2026-12-30; nothing built)
+
+- **The main search prompt conflicts with itself.** `coverage.question_block` says "For each, run its own
+  search" for every open point; the budget line says at most 12. Main searches average 15 queries: about 5
+  name an executive role, 10 do not. This may explain why the budget and the narrower retry rule had no
+  effect; not proven.
+- **Page reading cannot replace search.** 442 cited claims (headcount, money, headquarters, investors,
+  founders) from the 40 main searches: our fetcher could not read any cited page for 385, read it without
+  finding the value for 30, found it for 27. One attempt from a laptop; some timeouts may be queueing.
+- **Recovery replay** (243 verified fields with it, 206 without): 37 lost across 13 companies, 15 of them
+  polygon.io (renamed; 9 cite massive.com). Elsewhere 22.
+- All 31 recovery runs followed a main search with no source records. 13 added a verified field: 13 of 27
+  where the company's site was readable, 0 of 4 where it was not.
+
+| Change | Per company | Evidence | Risk |
+|---|---|---|---|
+| Grouped query plan in place of one search per point; leadership wording unchanged | up to -$0.07 | query counts only | unknown until tested |
+| No recovery when the company's site is unreadable | about -$0.01 | 4 runs | small sample |
+| Extraction reads the new domain of a renamed company | under -$0.01 | one company | low |
+
+Best case about $0.36 from $0.441. $0.20-0.30 is not supported.
+
+### Grouped-search test (2026-12-30, live, $3.54): rejected
+
+Tested as a switch, `RESEARCH_V2_GROUPED_SEARCH`: five grouped searches in place of one search per point;
+leadership rules, recovery and acceptance rules unchanged. Flex, saved page extraction reused, database blanked.
+Removed afterwards, never committed. Patch and results: `Research_Agent/data/ab/grouped10/` (git-ignored).
+The $3.45 stop fired in the tenth company: 9 attempted, 8 completed (getfocalpoint.com's main search returned
+504; that request may have been billed and is not counted). Baseline: stored production records; both arms
+scored with the same job postings.
+
+| 8 companies | Baseline | Grouped |
+|---|---|---|
+| Search queries | 140 | 177 |
+| Search and recovery cost (Flex) | $2.69 | $3.41 |
+| Accepted fields | 258 | 255 |
+| Verified fields | 84 | 63 |
+| Verified hiring fields | 7 | 2 |
+| Leader names (kept from baseline) | 44 | 40 (36) |
+| Tiers and scores | - | 8 of 8 identical |
+
+- In the 6 companies whose site was as readable as in the baseline: queries 106 to 123, verified 64 to 63,
+  verified hiring fields 5 to 2, leader names 37 to 33. Most of the verified-field fall is loyalhealth.com and
+  askaridefense.com, whose sites needed two searches in this test.
+- The query target (at least 4 fewer per company) failed: queries rose. A grouped-search instruction does not
+  control how many searches Gemini runs.
+- Limits: one run per arm; the sent prompts were not logged, so the switch is confirmed by the startup check
+  and the pipeline test.
+- **Recommendation: keep V2 with Flex.** Prompt instructions have now failed three times to cut queries (search
+  budget, narrower retry, grouped plan).

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { AdvancePlan } from "./agents/research";
-import { canContinue, limitValue, planSummary, showContinue } from "./continueRun";
+import { canContinue, limitValue, outsideNotice, planSummary, showContinue } from "./continueRun";
 
 const plan = (over: Partial<AdvancePlan> = {}): AdvancePlan => ({
   run_id: "r", original_tiers: "ABC", recorded: false, tiers: "ABC", limit: null, unresearched: 0,
@@ -30,6 +30,14 @@ describe("continuing a run", () => {
     expect(canContinue(plan({ companies: [] }))).toBe(false);
     expect(canContinue(plan({ needs_tiers: true }))).toBe(false);
     expect(canContinue(undefined)).toBe(false);
+  });
+
+  it("names the companies left out for where they are", () => {
+    const run = { run_id: "r", original_tiers: null, recorded: true, selected: 8, available: { A: 0, B: 6, C: 2 } };
+    expect(outsideNotice(run)).toBeNull();                                   // an older server
+    expect(outsideNotice({ ...run, outside_region: [] })).toBeNull();
+    expect(outsideNotice({ ...run, outside_region: [{ domain: "far.example", tier: "B", reason: "headquartered in Florida" }] }))
+      .toBe("1 Tier A/B/C company was scored but cannot be selected in this run: far.example (headquartered in Florida).");
   });
 
   it("says what it will do", () => {

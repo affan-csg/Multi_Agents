@@ -353,6 +353,7 @@ export function Campaigns({ onOpenCampaign }: Props) {
               <thead>
                 <tr>
                   <th>Name</th>
+                  <th>Prospects</th>
                   <th>Channel</th>
                   <th>Research run</th>
                   <th>Created</th>
@@ -363,6 +364,7 @@ export function Campaigns({ onOpenCampaign }: Props) {
                 {campaigns.map((c) => (
                   <tr key={c.campaign_id} onClick={() => onOpenCampaign(c.campaign_id, c.name)}>
                     <td style={{ fontWeight: 550 }}>{c.name || c.campaign_id}</td>
+                    <td>{c.item_count ?? "—"}</td>
                     <td className="cell-muted">{c.channel}</td>
                     <td className="cell-muted">{c.research_run_id ? runLabelById.get(c.research_run_id) || c.research_run_id : "—"}</td>
                     <td className="cell-muted">{c.created_at ? new Date(c.created_at).toLocaleDateString() : "—"}</td>

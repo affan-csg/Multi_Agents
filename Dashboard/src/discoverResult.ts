@@ -106,6 +106,7 @@ export function describeDiscoveryTarget(run: Partial<RunResult>): { parts: strin
   const region = skipped.researched_in_region ?? 0;
   const sameBatch = skipped.same_company_in_batch ?? 0;
   const settled = skipped.settled ?? 0;
+  const outOfRegion = skipped.out_of_region ?? 0;
   const left: string[] = [];
   if (state) left.push(`${state} already researched in this state`);
   if (sameSearch) left.push(`${sameSearch} already found by this region's search with no known state`);
@@ -113,6 +114,12 @@ export function describeDiscoveryTarget(run: Partial<RunResult>): { parts: strin
   if (sameBatch) left.push(`${sameBatch} that were the same company as another one found in this run`);
   if (settled) left.push(`${settled} already qualified, suppressed or disqualified`);
   if (left.length) parts.push(`Skipped ${left.join(", ")}`);
+  if (outOfRegion) {
+    const placed = run.left_out_by_location ?? [];
+    const named = placed.slice(0, 5).map((c) => (c.reason ? `${c.domain} (${c.reason})` : c.domain)).join("; ");
+    const more = named && outOfRegion > 5 ? `; and ${outOfRegion - 5} more` : "";
+    parts.push(`${plural(outOfRegion, "company", "companies")} left out before research because of location${named ? `: ${named}${more}` : ""}`);
+  }
   if (run.unlocated_matches) {
     parts.push(`${plural(run.unlocated_matches, "company", "companies")} matched a stored company with no known state and stayed eligible`);
   }
@@ -259,7 +266,19 @@ export function describeDiscoverResult(
     parts.push(`${waiting.length} selected compan${waiting.length === 1 ? "y has" : "ies have"} no contact yet and wait${waiting.length === 1 ? "s" : ""} in Outreach's Manual Review as "Contact needed": ${named}`);
   }
 
-  const held = Object.keys((run.held_for_review as Record<string, unknown> | undefined) ?? {});
+  const selected = (run.advanced_domains ?? []).length;
+  if (selected) {
+    const counts = run.selected_tier_counts ?? {};
+    const byTier = ["A", "B", "C"].filter((t) => counts[t]).map((t) => `${counts[t]} Tier ${t}`).join(" + ");
+    parts.push(`${plural(selected, "company", "companies")} selected for Outreach${byTier ? `: ${byTier}` : ""}`);
+  }
+  const reasons = Object.entries(run.held_for_review ?? {});
+  const outside = reasons.filter(([, why]) => why.some((r) => r.code === "out_of_region"));
+  if (outside.length) {
+    parts.push(`${plural(outside.length, "company", "companies")} scored but not selected because of location: `
+      + outside.map(([domain, why]) => `${domain} (${why.find((r) => r.code === "out_of_region")?.detail})`).join("; "));
+  }
+  const held = reasons.filter((entry) => !outside.includes(entry)).map(([domain]) => domain);
   if (held.length) {
     const named = held.slice(0, 5).join(", ") + (held.length > 5 ? ", …" : "");
     parts.push(`${held.length} left out of qualification: ${named} (reasons on each company page)`);

@@ -35,7 +35,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Optional
 
-from . import contacts as contacts_mod, db, export, geo_scope, job_search, pipeline, qualify as qualify_mod, snapshots, handoff, run_budget, site_screen, research_gate
+from . import contacts as contacts_mod, db, export, geo_scope, job_search, pipeline, qualify as qualify_mod, snapshots, handoff, run_budget, site_screen, research_gate, hq_screen, refresh
 from .discovery import pipeline_v2
 from .dedupe import Match, normalize_domain
 from .config import Config, load_config
@@ -447,6 +447,9 @@ class DiscoveryStats:
     organisation and nothing states a change of name (site_screen)."""
     discovery_surplus: list[dict[str, Any]] = field(default_factory=list)
     """Eligible companies a search returned beyond the request (V2), reused by a later run."""
+    left_out_by_location: list[dict[str, Any]] = field(default_factory=list)
+    """Companies left out before research because they are headquartered outside the run: why, and the page
+    (or stored research) that says so. The count is `excluded_before_discovery["out_of_region"]`."""
     excluded_before_discovery: dict[str, int] = field(default_factory=dict)
     """Candidates left out before research, by reason: researched_in_state,
     same_search_unlocated (an unlocated company this region's search already
@@ -510,6 +513,7 @@ class DiscoveryStats:
             "discovery_exhausted": self.discovery_exhausted,
             "discovery_error": self.discovery_error,
             "excluded_before_discovery": self.excluded_before_discovery,
+            "left_out_by_location": self.left_out_by_location,
             "unlocated_matches": self.unlocated_matches,
             "same_company_in_batch": self.same_company_in_batch,
             "company_outcomes": [
@@ -557,6 +561,7 @@ class DiscoveryStats:
             "held_for_review": self.held_for_review,
             "advanced_with_notes": self.advanced_with_notes,
             "advanced_domains": self.advanced_domains,
+            "selected_tier_counts": self.selected_tier_counts,
             "needs_contact": self.needs_contact,
             "not_advanced_beyond_cap": self.not_advanced_beyond_cap,
             "advancement_recorded": self.advancement_recorded,
@@ -810,7 +815,17 @@ async def _enrich_all(
             company.company_type = existing.company_type
             company.classification_evidence = existing.classification_evidence
             company.description = existing.description
-            skipped += 1
+            company.research_outcomes = dict(existing.research_outcomes)
+            stale = refresh.begin(company, c.refresh_fields)
+            if stale:
+                missing = refresh.missing(company)
+                log_event("research_refresh", domain=c.domain, run_id=run_id, fields=list(stale),
+                          missing=list(missing))
+                print(f"  {c.domain}: stored research reused; asking only for {', '.join(stale)}"
+                      + (f" (never finished: {', '.join(missing)})" if missing else ""))
+                todo.append(company)
+            else:
+                skipped += 1
         else:
             todo.append(company)
         pairs.append((c, company))
@@ -938,6 +953,18 @@ async def _enrich_all(
                       f"{type(exc).__name__}: {exc}")
                 failures[reason] = failures.get(reason, 0) + 1
 
+            if refresh.pending(company):
+                # A refresh never costs a company what it had: whatever was not confirmed again is
+                # put back, and a request that failed leaves its stored research standing.
+                refresh.finish(company, failure=reason)
+                if reason:
+                    print(f"  [WARN] refreshing {company.domain} stopped ({reason}); its stored research is kept")
+                    log_event("research_refresh_failed", domain=company.domain, run_id=run_id, reason=reason)
+                    failures[reason] -= 1
+                    if not failures[reason]:
+                        del failures[reason]
+                    reason = None
+
             # The official-site pass runs after every terminal Gemini outcome,
             # including provider failures. It can add verified facts and
             # provenance, but failure_reason keeps an operational failure
@@ -1017,6 +1044,7 @@ def _discovery_stats_snapshot(stats: DiscoveryStats) -> dict[str, Any]:
         "discovery_exhausted": stats.discovery_exhausted,
         "discovery_error": stats.discovery_error,
         "excluded_before_discovery": stats.excluded_before_discovery,
+        "left_out_by_location": stats.left_out_by_location,
         "unlocated_matches": stats.unlocated_matches,
         "moved_domains": stats.moved_domains,
     }
@@ -1110,6 +1138,28 @@ def _saved_surplus(conn: Any, region: str) -> list[CompanyCandidate]:
     return []
 
 
+def _placed(
+    candidate: CompanyCandidate, decision: exclusion.Decision, verdict: Optional[hq_screen.Verdict],
+    scope: geo_scope.RunScope,
+) -> tuple[int, Optional[hq_screen.Verdict]]:
+    """(the order it is researched in, why it is left out for its location or None)."""
+    if decision.verdict == exclusion.OWN_RUN or decision.at_home:
+        return hq_screen.CONFIRMED, None
+    if verdict is not None and verdict.place == hq_screen.OUTSIDE:
+        return hq_screen.DOUBTFUL, verdict
+    inside = verdict is not None and verdict.place == hq_screen.INSIDE
+    if decision.outside:
+        # Its stored headquarters is outside, but weakly sourced or old.
+        if inside:
+            candidate.refresh_fields = ["headquarters"]
+        elif decision.hq_doubt == exclusion.DOUBT_OUTDATED:
+            return hq_screen.DOUBTFUL, None      # research asks for it again
+        else:
+            return hq_screen.DOUBTFUL, hq_screen.Verdict(
+                hq_screen.OUTSIDE, decision.outside, basis="stored_research")
+    return hq_screen.rank(candidate, verdict, scope), None
+
+
 async def _discover_candidates(
     provider: Any, conn: SupabaseConn, cfg: Config, region: str, limit: int, run_id: str,
     stats: DiscoveryStats, on_progress: Optional[ProgressFn],
@@ -1128,13 +1178,36 @@ async def _discover_candidates(
     prompt, until the target is reached, the region is exhausted (several rounds
     in a row add nothing), or the round budget is spent. A short result is a
     result, reported through `stats`, not an error.
+
+    Where a company is headquartered is settled here too, before anything is paid for
+    it (`hq_screen`): one its own site, or its accepted stored research, places outside
+    the run is left out and does not use up the target; the rest are taken confirmed
+    in-region companies first. One the search alone places elsewhere is held back and
+    researched only if the search ends short of the target.
     """
     stats.discovery_target = limit
+    scope = geo_scope.run_scope(cfg, region)
+
+    def leave_out(candidate: CompanyCandidate, why: hq_screen.Verdict) -> None:
+        stats.left_out_by_location.append(
+            {"domain": candidate.domain, "name": candidate.name,
+             **{k: v for k, v in why.as_dict().items() if k != "place"}})
+
     if not exclusion.enabled():
         stats.discovery_rounds, stats.discovery_stop_reason = 1, "single_pass"
-        return deduplicate_and_resolve(await provider.discover(region=region, limit=limit))[:limit]
+        once = deduplicate_and_resolve(await provider.discover(region=region, limit=limit))
+        checked = await hq_screen.screen(once, scope)
+        kept = []
+        for candidate in once:
+            verdict = checked.get(candidate.domain)
+            if verdict is not None and verdict.place == hq_screen.OUTSIDE:
+                leave_out(candidate, verdict)
+            else:
+                kept.append(candidate)
+        if stats.left_out_by_location:
+            stats.excluded_before_discovery = {"out_of_region": len(stats.left_out_by_location)}
+        return sorted(kept, key=lambda c: hq_screen.rank(c, checked.get(c.domain), scope))[:limit]
 
-    scope = geo_scope.run_scope(cfg, region)
     # What this run already saved is its own, scored or not: a rerun that searches again (no
     # discovery manifest to reuse) must not drop those companies as researched by someone else
     # and research others in their place.
@@ -1148,6 +1221,7 @@ async def _discover_candidates(
     eligible: list[CompanyCandidate] = []
     seen: set[str] = set()
     rejected: list[tuple[str, str]] = []
+    held_back: list[CompanyCandidate] = []      # the search places them elsewhere, and nothing confirms it
     rounds = stalled = 0
     if partial:
         eligible = [CompanyCandidate.model_validate(c) for c in partial.get("candidates", [])]
@@ -1157,6 +1231,8 @@ async def _discover_candidates(
             k: int(v) for k, v in (partial.get("counts") or {}).items()
             if k in exclusion.ExclusionCounts.__dataclass_fields__})
         rounds, stalled = int(partial.get("rounds", 0)), int(partial.get("stalled", 0))
+        held_back = [CompanyCandidate.model_validate(c) for c in partial.get("held_back", [])]
+        stats.left_out_by_location = list(partial.get("left_out_by_location", []))
     eligible_keys = {normalize_domain(c.domain) for c in eligible}
     same_batch = identity.IdentityRegistry()
     for held in eligible:
@@ -1165,19 +1241,75 @@ async def _discover_candidates(
     last_returned = last_added = 0
     stop: Optional[str] = None
 
+    async def admit(batch: list[CompanyCandidate], moved: dict[str, site_screen.Move]) -> int:
+        """Judge one batch and add what this run may research. Returns how many were added."""
+        usable = []
+        for candidate, decision in zip(batch, index.classify(conn, batch)):
+            move = moved.get(candidate.domain)
+            if move and decision.eligible:
+                # A company that moved may already be stored, or held, under its new domain.
+                known = index.match(move.target)
+                if ((known and known.stored.domain != decision.domain)
+                        or same_batch.check(move.target) is not None):
+                    counts.same_company_in_batch += 1
+                    rejected.append((candidate.name or candidate.domain, candidate.domain))
+                    continue
+                if not move.renamed:
+                    stats.moved_domains.append({"domain": candidate.domain, "moved_to": move.target})
+                    rejected.append((candidate.name or candidate.domain, candidate.domain))
+                    continue
+            counts.add(decision)
+            if not decision.eligible:
+                rejected.append((candidate.name or candidate.domain, candidate.domain))
+                if decision.verdict == exclusion.EXCLUDED_OUTSIDE:
+                    leave_out(candidate, hq_screen.Verdict(
+                        hq_screen.OUTSIDE, decision.outside or "", basis="stored_research"))
+            elif normalize_domain(decision.domain) not in eligible_keys:
+                usable.append((candidate, decision, move))
+        # Free, and before the target is filled: an out-of-state company takes nobody's place.
+        checked = await hq_screen.screen(
+            [c for c, d, _ in usable if d.verdict != exclusion.OWN_RUN and not d.at_home], scope)
+        ranked = []
+        for candidate, decision, move in usable:
+            order, why_out = _placed(candidate, decision, checked.get(candidate.domain), scope)
+            if why_out is not None:
+                counts.out_of_region += 1
+                rejected.append((candidate.name or candidate.domain, candidate.domain))
+                leave_out(candidate, why_out)
+            else:
+                ranked.append((order, candidate, decision, move))
+        added = 0
+        for order, candidate, decision, move in sorted(ranked, key=lambda item: item[0]):
+            key = normalize_domain(decision.domain)
+            if key in eligible_keys:
+                continue
+            if order == hq_screen.DOUBTFUL:
+                held_back.append(candidate)
+                rejected.append((candidate.name or candidate.domain, candidate.domain))
+                continue
+            if len(eligible) >= limit:
+                if pipeline_v2.enabled() and len(stats.discovery_surplus) < _SURPLUS_KEPT:
+                    stats.discovery_surplus.append(candidate.model_dump(mode="json"))
+                continue
+            # One company is researched once per batch, whichever of its domains or names came back.
+            if ((move and same_batch.check(move.target) is not None)
+                    or same_batch.claim(candidate.domain, candidate.name) is not None):
+                counts.same_company_in_batch += 1
+                rejected.append((candidate.name or candidate.domain, candidate.domain))
+                continue
+            if move:
+                same_batch.hold(candidate.domain, aliases=[move.target])
+            eligible_keys.add(key)
+            eligible.append(candidate)
+            added += 1
+        return added
+
     # Companies an earlier search of this region returned and did not need: judged like
     # any other candidate, so anything researched since is left out, and free.
     reused = _saved_surplus(conn, region) if pipeline_v2.enabled() and not partial else []
-    for candidate, decision in zip(reused, index.classify(conn, reused)):
-        state = geo_scope.normalize_state(candidate.location)
-        if state and scope.states and state not in scope.states:
-            continue
-        if len(eligible) >= limit:
-            stats.discovery_surplus.append(candidate.model_dump(mode="json"))
-        elif decision.eligible and same_batch.claim(candidate.domain, candidate.name) is None:
-            eligible.append(candidate)
-            eligible_keys.add(normalize_domain(decision.domain))
-            seen.add(candidate.domain)
+    if reused:
+        seen.update(c.domain for c in reused)
+        await admit(reused, {})
 
     def _report() -> None:
         stats.discovery_rounds = rounds
@@ -1223,50 +1355,8 @@ async def _discover_candidates(
         returned = deduplicate_and_resolve(found)
         batch = [c for c in returned if c.domain not in seen]
         seen.update(c.domain for c in batch)
-        added = 0
         moved = await site_screen.screen(batch) if pipeline_v2.enabled() else {}
-        for candidate, decision in zip(batch, index.classify(conn, batch)):
-            move = moved.get(candidate.domain)
-            if move and decision.eligible:
-                # A company that moved may already be stored, or held, under its new domain.
-                known = index.match(move.target)
-                if ((known and known.stored.domain != decision.domain)
-                        or same_batch.check(move.target) is not None):
-                    counts.same_company_in_batch += 1
-                    rejected.append((candidate.name or candidate.domain, candidate.domain))
-                    continue
-                if not move.renamed:
-                    stats.moved_domains.append({"domain": candidate.domain, "moved_to": move.target})
-                    rejected.append((candidate.name or candidate.domain, candidate.domain))
-                    continue
-            counts.add(decision)
-            if not decision.eligible:
-                rejected.append((candidate.name or candidate.domain, candidate.domain))
-                continue
-            key = normalize_domain(decision.domain)
-            if key in eligible_keys:
-                continue
-            if len(eligible) >= limit:
-                if pipeline_v2.enabled() and len(stats.discovery_surplus) < _SURPLUS_KEPT:
-                    stats.discovery_surplus.append(candidate.model_dump(mode="json"))
-                continue
-            # A state outside the run, named by discovery itself, is not worth researching.
-            # A city alone or no location says nothing, and research decides later.
-            state = geo_scope.normalize_state(candidate.location)
-            if scope.states and state and state not in scope.states:
-                counts.out_of_region += 1
-                rejected.append((candidate.name or candidate.domain, candidate.domain))
-                continue
-            # One company is researched once per batch, whichever of its domains or names came back.
-            if same_batch.claim(candidate.domain, candidate.name) is not None:
-                counts.same_company_in_batch += 1
-                rejected.append((candidate.name or candidate.domain, candidate.domain))
-                continue
-            if move:
-                same_batch.hold(candidate.domain, aliases=[move.target])
-            eligible_keys.add(key)
-            eligible.append(candidate)
-            added += 1
+        added = await admit(batch, moved)
         rounds += 1
         last_returned, last_added = len(returned), added
         stalled = 0 if added else stalled + 1
@@ -1278,9 +1368,19 @@ async def _discover_candidates(
             "partial": True, "rounds": rounds, "stalled": stalled, "seen": sorted(seen),
             "candidates": [c.model_dump(mode="json") for c in eligible],
             "rejected": [list(r) for r in rejected],
+            "held_back": [c.model_dump(mode="json") for c in held_back],
+            "left_out_by_location": stats.left_out_by_location,
             "counts": {k: getattr(counts, k) for k in exclusion.ExclusionCounts.__dataclass_fields__},
         }):
             raise asyncio.CancelledError()
+
+    # The search ended short: the companies it placed elsewhere without anything confirming it are
+    # researched after all, so one it was wrong about is not missed. Research has the last word.
+    for candidate in held_back:
+        if len(eligible) >= limit:
+            break
+        if same_batch.claim(candidate.domain, candidate.name) is None:
+            eligible.append(candidate)
 
     stats.discovery_stop_reason = stop
     stats.discovery_exhausted = stop == "exhausted"
@@ -1513,11 +1613,7 @@ async def run_discovery(
                 ensure_owned()
             # Research may place a company outside the run. It is stored and scored as ever;
             # the mark keeps it out of this run's selection, qualification and contact search.
-            outside = geo_scope.outside_reason(run_states, company.model_dump(mode="json"))
-            if outside:
-                marks = company.research_outcomes.get(geo_scope.OUTSIDE_KEY)
-                company.research_outcomes[geo_scope.OUTSIDE_KEY] = {
-                    **(marks if isinstance(marks, dict) else {}), rid: outside}
+            geo_scope.record(run_states, company, rid)
             # The run's name goes on the company as it is saved, in the same write, so a stop
             # after this point still leaves a record of whose company it is (see db.RUN_CLAIMS_KEY).
             company.research_outcomes = db.with_run_claim(company.research_outcomes, rid)
@@ -1744,7 +1840,11 @@ async def resume_stalled(
             for summary in stats.enrichment_summary.values()
         )
 
+        # The same geography check a first pass makes: research that arrives on a resume may be the first
+        # to say where the company is.
+        run_states = geo_scope.run_scope(cfg, run_region(conn, rid) or stats.region)
         for c in companies:
+            geo_scope.record(run_states, c, rid)
             db.upsert_company(conn, c)
         conn.commit()
 
@@ -1906,6 +2006,12 @@ async def _auto_qualify_and_contact(
     stats.exports = _export_files(conn, run_id)
 
 
+def run_region(conn: Any, run_id: str) -> Optional[str]:
+    """The region the run's discovery job was asked for; None for a run with no such job (a command-line run)."""
+    jobs_ = conn.select("agent_jobs", run_id=f"eq.{run_id}", kind="eq.discover", select="request_payload", limit=1)
+    return (jobs_[0].get("request_payload") or {}).get("region") if jobs_ else None
+
+
 def describe_run(conn: Any, run_id: str, stats: DiscoveryStats) -> None:
     """Fill in the run's start and (when the caller does not know it) its region, for naming its campaign.
 
@@ -1917,8 +2023,7 @@ def describe_run(conn: Any, run_id: str, stats: DiscoveryStats) -> None:
         stats.run_started_at = rows[0].get("started_at") if rows else None
         if stats.region:
             return
-        jobs_ = conn.select("agent_jobs", run_id=f"eq.{run_id}", kind="eq.discover", select="request_payload", limit=1)
-        region = (jobs_[0].get("request_payload") or {}).get("region") if jobs_ else None
+        region = run_region(conn, run_id)
         if region:
             stats.region = load_config().resolve_region(region) or region
             return
@@ -1930,19 +2035,21 @@ def describe_run(conn: Any, run_id: str, stats: DiscoveryStats) -> None:
 
 
 def _campaign_name(run_id: str, stats: DiscoveryStats, imported_count: int) -> str:
-    """Build a human-readable campaign name from what this run actually found,
+    """Build a human-readable campaign name from what this run hands over,
     instead of exposing the internal run_id (e.g. 'disc-20260918-034949') as
     the name -- a person scanning the campaign list needs to recognize a
-    campaign by region/date/size at a glance, not decode a job id."""
-    tiers = stats.pipeline.tiers if stats.pipeline else {}
-    if not tiers:   # a continued run scores nothing: count the tiers of the companies it selected
-        tiers = stats.selected_tier_counts
-    tier_a, tier_b = tiers.get("A", 0), tiers.get("B", 0)
-    counted = (("A", tier_a), ("B", tier_b))
-    if stats.auto_qualify_tiers == "ABC":   # the only selection that can hand over Tier C companies
-        counted += (("C", tiers.get("C", 0)),)
-    tier_bits = [f"{n} Tier {t}" for t, n in counted if n]
-    tier_summary = " + ".join(tier_bits) if tier_bits else f"{imported_count} prospects"
+    campaign by region/date/size at a glance, not decode a job id.
+
+    The counts are the tiers of the companies selected (``imported_count`` of them), never of
+    everything the run scored: a scored company may be outside the run's region or beyond its
+    Top N. When the tiers do not add up to the selection (a missing score row), only the number
+    is given."""
+    tiers = stats.selected_tier_counts
+    tier_bits = [f"{tiers[t]} Tier {t}" for t in handoff.SELECTABLE_TIERS if tiers.get(t)]
+    if tier_bits and sum(tiers.values()) == imported_count:
+        tier_summary = " + ".join(tier_bits)
+    else:
+        tier_summary = f"{imported_count} prospect{'' if imported_count == 1 else 's'}"
 
     when = None
     if stats.run_started_at:

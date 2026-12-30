@@ -457,7 +457,7 @@ class Selection:
     top_n: int
     selected: list[dict[str, Any]]
     beyond: list[dict[str, Any]]
-    missing: dict[str, Any]         # candidates with no stored company record (not selectable)
+    missing: dict[str, Any]         # candidates that cannot be selected, with why (no stored record, outside the run)
     reused: bool                    # True when it was already recorded and is being kept
     # The exact company list of a selection that was already recorded. It is the list
     # itself, never rebuilt from today's score rows: a score row that has since been
@@ -503,10 +503,16 @@ def select_run(conn: Any, run_id: str, top_n: int, *, rows: Optional[list[dict[s
         unscored = {d: [{"code": "score_record_missing",
                          "detail": "recorded in the run's selection, but its score record is missing"}]
                     for d in kept if d not in by_domain}
+        mode = recorded["payload"].get("tiers")
+        wider = TIER_MODES.get(mode, ()) if isinstance(mode, str) else ()
+        rest = [r for r in rows if r["domain"] not in chosen and advances(r, (*ADVANCING_TIERS, *wider))]
+        # Left out for where it is, not for its rank: said the same way as when the selection was made.
+        outside = db.outside_marks(conn, run_id, [r["domain"] for r in rest])
         return Selection(run_id, int(recorded["payload"].get("top_n") or len(kept)),
                          [by_domain[d] for d in kept if d in by_domain],
-                         [r for r in rows if advances(r) and r["domain"] not in chosen], unscored, True,
-                         recorded_domains=list(kept), tiers=recorded["payload"].get("tiers"))
+                         [r for r in rest if r["domain"] not in outside],
+                         {**unscored, **{d: [_reason("out_of_region", why)] for d, why in outside.items()}}, True,
+                         recorded_domains=list(kept), tiers=mode)
     missing: dict[str, Any] = {}
 
     def has_company(row: dict[str, Any]) -> bool:
@@ -516,7 +522,7 @@ def select_run(conn: Any, run_id: str, top_n: int, *, rows: Optional[list[dict[s
             return False
         outside = geo_scope.marked_outside(company, run_id)
         if outside:          # takes no place in the selection, so nothing is spent on it
-            missing[row["domain"]] = [{"code": "out_of_region", "detail": outside}]
+            missing[row["domain"]] = [_reason("out_of_region", outside)]
             return False
         return True
 

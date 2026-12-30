@@ -122,5 +122,6 @@ def test_a_retry_for_one_company_spends_searches_on_that_company_only(monkeypatc
     monkeypatch.setattr(db, "get_scores", lambda conn, run_id: [
         {"domain": "a.example", "tier": "A"}, {"domain": "b.example", "tier": "B"},
         {"domain": "c.example", "tier": "C"}])
+    monkeypatch.setattr(db, "outside_marks", lambda *a, **k: {})
     req = api.ContactsRequest(domains=domains)
     assert api._contact_targets(None, "r1", req) == expected
