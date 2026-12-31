@@ -151,9 +151,19 @@ async def check(company: Company, *, site_readable: bool, settled) -> dict[str, 
 
 
 async def _check(company: Company, site_readable: bool, settled) -> dict[str, Any]:
-    from . import ats, db, js_render, research_jobs
+    from . import db
+
+    cfg, checked, result = await look(company)
+    return decide(cfg, checked, result, site_readable=site_readable, settled=settled, now=db.utcnow())
+
+
+async def look(company: Company) -> tuple[Config, Company, Any]:
+    """Job discovery on a copy of ``company``: the copy, and what was found, labelled as scoring
+    expects. No model call (no searcher is handed over) and nothing stored."""
+    from . import ats, js_render, research_jobs
     from .http import Fetcher
     from .jobs_discovery import discover_jobs
+    from .pipeline import label_postings
 
     cfg = load_config()
     h = cfg.http
@@ -167,4 +177,5 @@ async def _check(company: Company, site_readable: bool, settled) -> dict[str, An
             found = await ats.detect_for_company(fetcher, checked, lead_urls=research_jobs.lead_urls(checked))
             result = await discover_jobs(fetcher, checked, found)
         ats.diagnostics.attach(checked, log, ats_result=found, ledger=result.ledger)
-    return decide(cfg, checked, result, site_readable=site_readable, settled=settled, now=db.utcnow())
+    label_postings(cfg, result.postings)
+    return cfg, checked, result

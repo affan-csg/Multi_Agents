@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import {
-  Area,
-  AreaChart,
+  Bar,
+  BarChart,
   CartesianGrid,
   Legend,
   ResponsiveContainer,
@@ -23,26 +23,34 @@ import { ChartCardSkeleton, EmptyState, Icon, StatCard, formatDate } from "../..
 const PROVIDER_COLOR: Record<string, string> = {
   gemini: "#5145e8",
   hunter: "#2d9cdb",
+  exa: "#eda100",
+  serper: "#e87ba4",
 };
 
 const PROVIDER_LABEL: Record<string, string> = {
   gemini: "Gemini",
   hunter: "Hunter.io",
+  exa: "Exa",
+  serper: "Serper",
 };
 
 const PROVIDER_ROLE: Record<string, string> = {
   gemini: "Firmographic research + discovery search + qualification (grounded search, token-metered)",
   hunter: "Contact discovery — Domain Search API (search-metered, hard 25/month on free tier)",
+  exa: "Web search for research — leaders and funding, with page text (priced per search)",
+  serper: "Web search for research — everything else, Google results (priced per search)",
 };
 
 const PROVIDER_TONE: Record<string, "accent" | "mint" | "violet" | "amber"> = {
   gemini: "accent",
   hunter: "amber",
+  exa: "mint",
+  serper: "violet",
 };
 
-const PROVIDERS = ["gemini", "hunter"] as const;
-// Gemini is token-metered; Hunter is a pure search/lookup API with no token
-// concept -- hide the "Total tokens" fact for it instead of always showing a
+const PROVIDERS = ["gemini", "hunter", "exa", "serper"] as const;
+// Gemini is token-metered; the others are pure search/lookup APIs with no token
+// concept -- hide the "Total tokens" fact for them instead of always showing a
 // confusing "0".
 const TOKEN_METERED = new Set(["gemini"]);
 
@@ -138,9 +146,9 @@ export function UsageTab() {
   }
 
   const providers = data?.providers;
-  const totalRequests = providers
-    ? PROVIDERS.reduce((sum, key) => sum + providers[key].requests, 0)
-    : 0;
+  // Exa and Serper appear once they have been used: both are off by default.
+  const shown = PROVIDERS.filter((key) => providers?.[key] && (key === "gemini" || key === "hunter" || providers[key].requests > 0));
+  const totalRequests = shown.reduce((sum, key) => sum + (providers?.[key]?.requests ?? 0), 0);
 
   if (!providers || totalRequests === 0) {
     return (
@@ -162,11 +170,11 @@ export function UsageTab() {
   }
 
   // Merge each provider's daily buckets into one series per date for the
-  // stacked-area "requests over time" chart -- Recharts wants one row per
+  // stacked "requests over time" chart -- Recharts wants one row per
   // x-value with a key per series, not one array per provider.
   const byDate = new Map<string, Record<string, number>>();
-  for (const key of PROVIDERS) {
-    for (const bucket of providers[key].daily) {
+  for (const key of shown) {
+    for (const bucket of providers[key]?.daily ?? []) {
       const row = byDate.get(bucket.date) ?? { date: bucket.date } as unknown as Record<string, number>;
       row[key] = bucket.requests;
       byDate.set(bucket.date, row);
@@ -190,14 +198,14 @@ export function UsageTab() {
       <DatabaseUsageCard />
       {filterBar}
       <p className="card-sub" style={{ marginTop: -8, marginBottom: 20 }}>
-        Requests, tokens, retries, and 429s for every Gemini and Hunter.io call made
+        Requests, tokens, retries, and 429s for every {new Intl.ListFormat("en").format(shown.map((key) => PROVIDER_LABEL[key]))} call made
         during research (discovery, enrichment, qualify) and contact finding, {windowDescription}.
         Recorded best-effort — a logging failure never affects an actual research run.
       </p>
 
       <div className="stat-grid" style={{ marginBottom: 20 }}>
-        {PROVIDERS.map((key) => {
-          const p = providers[key];
+        {shown.map((key) => {
+          const p = providers[key]!;
           const rate = successRate(p);
           return (
             <StatCard
@@ -230,22 +238,23 @@ export function UsageTab() {
           <EmptyState icon="chart" message="Not enough history yet to chart." />
         ) : (
           <ResponsiveContainer width="100%" height={260}>
-            <AreaChart data={timeSeries} margin={{ top: 4, right: 8, bottom: 4, left: -18 }}>
+            <BarChart data={timeSeries} margin={{ top: 4, right: 8, bottom: 4, left: -18 }}>
               <CartesianGrid stroke={GRID} vertical={false} />
               <XAxis dataKey="date" tickLine={false} axisLine={false} tick={{ ...AXIS, fontSize: 11 }} />
               <YAxis tickLine={false} axisLine={false} tick={AXIS} allowDecimals={false} />
               <Tooltip contentStyle={tooltipStyle} />
               <Legend wrapperStyle={{ fontSize: 12 }} formatter={(v) => PROVIDER_LABEL[v as string] || v} />
-              <Area type="monotone" dataKey="gemini" stackId="1" stroke={PROVIDER_COLOR.gemini} fill={PROVIDER_COLOR.gemini} fillOpacity={0.18} />
-              <Area type="monotone" dataKey="hunter" stackId="1" stroke={PROVIDER_COLOR.hunter} fill={PROVIDER_COLOR.hunter} fillOpacity={0.18} />
-            </AreaChart>
+              {shown.map((key) => (
+                <Bar key={key} dataKey={key} name={PROVIDER_LABEL[key]} stackId="1" fill={PROVIDER_COLOR[key]} stroke="#fff" strokeWidth={1} maxBarSize={36} />
+              ))}
+            </BarChart>
           </ResponsiveContainer>
         )}
       </div>
 
       <div className="settings-grid">
-        {PROVIDERS.map((key) => {
-          const p = providers[key];
+        {shown.map((key) => {
+          const p = providers[key]!;
           return (
             <div className="card" key={key}>
               <h3 className="card-title">
@@ -291,6 +300,12 @@ export function UsageTab() {
                   <span className="drawer-fact-label">Avg latency</span>
                   <span className="drawer-fact-value">{p.avg_latency_ms != null ? `${p.avg_latency_ms.toLocaleString()} ms` : "—"}</span>
                 </div>
+                {(key === "exa" || key === "serper") && (
+                  <div>
+                    <span className="drawer-fact-label">Estimated cost</span>
+                    <span className="drawer-fact-value">${(p.est_cost_usd ?? 0).toFixed(2)}</span>
+                  </div>
+                )}
                 {TOKEN_METERED.has(key) && (
                   <div>
                     <span className="drawer-fact-label">Total tokens</span>

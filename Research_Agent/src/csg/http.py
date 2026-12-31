@@ -11,6 +11,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import tempfile
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -47,6 +48,24 @@ def observed_fetches(max_cache_age_seconds: float) -> Iterator[dict[str, float]]
         yield seen
     finally:
         _OBSERVED.reset(token)
+
+
+# A reading that must leave no trace for later ones writes here instead of the shared cache.
+_SCRATCH: ContextVar[Optional[Path]] = ContextVar("csg_scratch_cache", default=None)
+
+
+@contextmanager
+def scratch_cache() -> Iterator[Path]:
+    """Responses fetched inside the block are kept in a temporary folder, deleted afterwards.
+
+    What the shared cache already holds is still read. Nothing is added to it: a page that failed
+    here is not remembered as failed, nor one that answered as read, by whoever asks for it next."""
+    with tempfile.TemporaryDirectory(prefix="csg-scratch-", ignore_cleanup_errors=True) as folder:
+        token = _SCRATCH.set(Path(folder))
+        try:
+            yield Path(folder)
+        finally:
+            _SCRATCH.reset(token)
 
 
 def _observe(url: str, fetched_at: float) -> None:
@@ -132,6 +151,10 @@ class Fetcher:
         return hashlib.sha256(raw.encode()).hexdigest()
 
     def _cache_path(self, key: str) -> Path:
+        """Where the entry is read from: the scratch copy inside ``scratch_cache``, when it has one."""
+        scratch = _SCRATCH.get()
+        if scratch is not None and (scratch / (key + ".json")).exists():
+            return scratch / (key + ".json")
         return self.cache_dir / (key + ".json")
 
     def _read_cache(self, key: str) -> Optional[dict[str, Any]]:
@@ -153,7 +176,7 @@ class Fetcher:
 
     def _write_cache(self, key: str, url: str, status: int, body: str,
                      final_url: Optional[str] = None) -> None:
-        path = self._cache_path(key)
+        path = (_SCRATCH.get() or self.cache_dir) / (key + ".json")
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(

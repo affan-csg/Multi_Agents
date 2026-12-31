@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import type { UsageSummary } from "../../agents/research";
 import { usd, num, combineGemini, combineGrounding, mergeBreakdown, retryOverheadPct,
-  usageRange, percentChange, periodKey, trend, unitCosts, spendSpike, usageAlerts, withSearches, runLabel } from "./aiUsage";
+  usageRange, percentChange, periodKey, trend, unitCosts, spendSpike, usageAlerts, withSearches, runLabel,
+  combineServices, serviceTrend, logFigures } from "./aiUsage";
 import type { GroundingUsage } from "../../agents/research";
 
 function summary(over: Partial<UsageSummary["providers"]["gemini"]> = {},
@@ -258,5 +259,73 @@ describe("one selected run", () => {
     expect(runLabel({ run_id: "disc-1", label: "GA Outreach 29 Dec", started_at: started }))
       .toBe("GA Outreach 29 Dec · 2026-12-28");
     expect(runLabel({ run_id: "disc-1" })).toBe("disc-1");
+  });
+});
+
+describe("four services", () => {
+  const block = (over = {}) => ({ requests: 0, failures: 0, retry_attempts: 0, searches: 0, prompt_tokens: 0,
+    completion_tokens: 0, thinking_tokens: 0, cached_tokens: 0, tool_tokens: 0, total_tokens: 0, cost_usd: 0, ...over });
+  const day = (date: string, est_cost_usd: number, requests = 1, failures = 0, grounding_requests = 0) =>
+    ({ date, requests, failures, total_tokens: 0, est_cost_usd, grounding_requests });
+  const withProviders = (): UsageSummary => {
+    const s = summary({ daily: [day("2026-12-30", 1, 1, 0, 100)] }, {
+      grounding: { requests: 100, free_requests_per_month: 5000, per_thousand_after: 14, months_covered: 1,
+        free_allowance_total: 5000, billable_requests: 0, est_cost_usd: 1.4, by_month: [], full_month_window: false },
+      services: { gemini: block({ requests: 4, retry_attempts: 1, cost_usd: 1 }),
+        google_search: block({ requests: 2, searches: 100, cost_usd: 1.4 }),
+        exa: block({ requests: 3, failures: 1, searches: 2, cost_usd: 0.014 }),
+        serper: block({ requests: 16, searches: 16, cost_usd: 0.016 }),
+        total: block({ requests: 23, failures: 1, retry_attempts: 1, searches: 118, cost_usd: 2.43 }) },
+    });
+    s.providers.exa = { ...s.providers.hunter, daily: [day("2026-12-30", 0.014, 3, 1)] };
+    s.providers.serper = { ...s.providers.hunter, daily: [day("2026-12-31", 0.016, 16)] };
+    return s;
+  };
+
+  it("adds both agents and keeps each request in the total once", () => {
+    const outreach = summary({}, { services: { gemini: block({ requests: 2, cost_usd: 0.5 }), google_search: block(),
+      exa: block(), serper: block(), total: block({ requests: 2, cost_usd: 0.5 }) } });
+    const s = combineServices(withProviders(), outreach);
+    expect([s.gemini.requests, s.exa.searches, s.serper.searches, s.google_search.searches]).toEqual([6, 2, 16, 100]);
+    expect([s.total.requests, s.total.searches, s.total.retry_attempts]).toEqual([25, 118, 1]);
+    expect(s.total.cost_usd).toBeCloseTo(2.93, 6);
+    expect(s.gemini.cost_usd + s.google_search.cost_usd + s.exa.cost_usd + s.serper.cost_usd).toBeCloseTo(2.93, 6);
+  });
+  it("reads a server that does not send services yet", () => {
+    const old = summary({ requests: 5, est_cost_usd: 2, grounding_requests: 100, prompt_tokens: 7 },
+      { grounding: withProviders().grounding });
+    const s = combineServices(old, null);
+    expect([s.total.requests, s.total.prompt_tokens, s.google_search.searches]).toEqual([5, 7, 100]);
+    expect(s.total.cost_usd).toBeCloseTo(3.4, 6);
+  });
+  it("draws the same money by service and by agent", () => {
+    const by = serviceTrend(withProviders(), null, "day");
+    expect(by).toEqual([
+      { date: "2026-12-30", gemini: 1, google_search: expect.closeTo(1.4, 9), exa: 0.014, serper: 0 },
+      { date: "2026-12-31", gemini: 0, google_search: 0, exa: 0, serper: 0.016 }]);
+    const agents = trend(withProviders(), null, "day");
+    expect(agents.map((p) => p.research)).toEqual([expect.closeTo(2.414, 6), expect.closeTo(0.016, 6)]);
+    expect(agents.map((p) => p.searches)).toEqual([102, 16]);
+  });
+  it("never shows a search price as a token cost", () => {
+    const row = { provider: "exa", success: true, grounding_requests: null, est_cost_usd: 0.007 };
+    expect(logFigures(row)).toEqual({ searches: 1, tokenCost: null });
+    expect(logFigures({ ...row, success: false, est_cost_usd: null }).searches).toBe(0);
+    expect(logFigures({ ...row, provider: "gemini", grounding_requests: 3 })).toEqual({ searches: 3, tokenCost: 0.007 });
+    expect(withSearches(row, 14)).toBe(0.007);
+  });
+  it("adds Exa and Serper to a group's total and merges them across agents", () => {
+    const row = { group: "acme.com", requests: 1, failures: 0, retry_attempts: 0, prompt_tokens: 0, completion_tokens: 0,
+      thinking_tokens: 0, cached_tokens: 0, tool_tokens: 0, total_tokens: 0, grounding_requests: 10, est_cost_usd: 0.1,
+      exa_searches: 3, exa_cost_usd: 0.021, serper_searches: 16, serper_cost_usd: 0.016 };
+    const old = { ...row, exa_searches: undefined, exa_cost_usd: undefined, serper_searches: undefined, serper_cost_usd: undefined };
+    const [merged] = mergeBreakdown(summary({}, { breakdown: [row] }), summary({}, { breakdown: [old] }));
+    expect([merged.exa_searches, merged.serper_searches, merged.grounding_requests]).toEqual([3, 16, 20]);
+    expect(withSearches(merged, 14)).toBeCloseTo(0.2 + 0.28 + 0.037, 6);
+  });
+  it("divides what research runs spent by the runs", () => {
+    const units = { total_usd: 10, drafting_usd: 0, researched_companies: 80, qualified_prospects: 0, drafts: 0 };
+    expect(unitCosts(summary({}, { units: { ...units, research_runs: 2, run_usd: 9 } }), null).perRun).toBe(4.5);
+    expect(unitCosts(summary({}, { units }), null).perRun).toBeNull();
   });
 });

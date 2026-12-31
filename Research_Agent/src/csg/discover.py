@@ -35,7 +35,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Optional
 
-from . import contacts as contacts_mod, db, export, geo_scope, job_search, pipeline, qualify as qualify_mod, snapshots, handoff, run_budget, site_screen, research_gate, hq_screen, refresh
+from . import contacts as contacts_mod, db, export, geo_scope, job_search, jobs_first_monitor, pipeline, qualify as qualify_mod, snapshots, handoff, run_budget, site_screen, research_gate, hq_screen, refresh
 from .discovery import pipeline_v2
 from .dedupe import Match, normalize_domain
 from .config import Config, load_config
@@ -480,6 +480,9 @@ class DiscoveryStats:
     across every key) shows up here as a large count under its real cause
     instead of N silent per-company server-log lines all reading the same
     generic "request failed"."""
+    jobs_first_monitor: Optional[dict[str, Any]] = None
+    """What jobs-first rules would have saved and missed (jobs_first_monitor.report); None when that
+    monitoring is off, and then left out of the result."""
     outreach: Optional[dict[str, Any]] = None
     """Result of handing qualified Tier A/B prospects to the Outreach Agent
     (see _handoff_to_outreach): {"imported": N, "campaign_id": ..., "item_count": N}
@@ -568,6 +571,8 @@ class DiscoveryStats:
             "advancement_error": self.advancement_error,
             "outreach": self.outreach,
         }
+        if self.jobs_first_monitor is not None:
+            payload["jobs_first_monitor"] = self.jobs_first_monitor
         return present_discover_result(payload)
 
 
@@ -1706,6 +1711,7 @@ async def run_discovery(
         )
 
         # --- 5. export ---
+        stats.jobs_first_monitor = jobs_first_monitor.run_summary(conn, rid)
         stats.exports = _export_files(conn, rid)
 
         # --- 6. qualify + contacts + Outreach hand-off for Tier A/B ---
@@ -1860,6 +1866,7 @@ async def resume_stalled(
             job_searcher=job_search.make_searcher(rid),
         )
 
+        stats.jobs_first_monitor = jobs_first_monitor.run_summary(conn, rid)
         stats.exports = _export_files(conn, rid)
         return stats
     finally:

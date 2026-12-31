@@ -503,11 +503,6 @@ def database_usage() -> dict[str, Any]:
 
 # --- AI usage & token monitoring --------------------------------------------
 
-_USAGE_GROUP_KEYS = {
-    "agent": "agent", "stage": "stage", "model": "model",
-    "company": "domain", "run": "run_id", "campaign": "campaign_id",
-    "provider": "provider", "day": None,
-}
 _USAGE_SUM_FIELDS = (
     "prompt_tokens", "completion_tokens", "total_tokens", "thinking_tokens",
     "cached_tokens", "tool_tokens", "grounding_requests", "est_cost_usd",
@@ -549,31 +544,6 @@ def _is_full_month_window(since: Optional[str], until: Optional[str]) -> bool:
         b = b.replace(tzinfo=timezone.utc)
     return (a.year == b.year and a.month == b.month
             and a.day == 1 and a.hour == 0 and a.minute == 0)
-
-
-def _usage_breakdown(rows: list[dict[str, Any]], group_by: Optional[str]) -> Optional[list[dict[str, Any]]]:
-    if not group_by or group_by not in _USAGE_GROUP_KEYS:
-        return None
-    key = _USAGE_GROUP_KEYS[group_by]
-    buckets: dict[str, dict[str, Any]] = {}
-    for r in rows:
-        label = (r.get("created_at") or "")[:10] if group_by == "day" else (r.get(key) or "(none)")
-        b = buckets.setdefault(str(label), {"group": str(label), "requests": 0, "failures": 0,
-                                            "retry_attempts": 0, **{f: 0 for f in _USAGE_SUM_FIELDS}})
-        b["requests"] += 1
-        if not r.get("success"):
-            b["failures"] += 1
-        if (r.get("attempt_no") or 1) > 1:
-            b["retry_attempts"] += 1
-        for f in _USAGE_SUM_FIELDS:
-            v = r.get(f)
-            if isinstance(v, (int, float)) and not isinstance(v, bool):
-                b[f] += v
-    ordered = sorted(buckets.values(),
-                     key=lambda b: (b.get("est_cost_usd") or 0.0, b.get("requests") or 0), reverse=True)
-    for b in ordered:
-        b["est_cost_usd"] = round(b.get("est_cost_usd") or 0.0, 6)
-    return ordered
 
 
 @app.get("/settings/usage")
@@ -653,14 +623,15 @@ def get_usage(hours: Optional[int] = None, since: Optional[str] = None,
     return {
         "window_hours": hours, "since": since, "until": until,
         "units": usage_insights.units(rows, per_query),
+        "services": usage_insights.services(rows, per_query),
         "history": usage_insights.history(rows),
         "alerts": usage_insights.alerts(rows, per_query),
         "filter_options": usage_insights.filter_options(rows),
         "cost_is_estimate": True, "pricing_version": _cost.pricing_version(),
         "dropped_records": usage_tracker.dropped_records(),
         "grounding": grounding_block,
-        "group_by": group_by if group_by in _USAGE_GROUP_KEYS else None,
-        "breakdown": _usage_breakdown([r for r in rows if r.get("provider") == "gemini"], group_by),
+        "group_by": group_by if group_by in usage_insights.GROUP_KEYS else None,
+        "breakdown": usage_insights.breakdown(usage_insights.metered(rows), group_by),
         "providers": {"gemini": {**s, "daily": [
             {"date": day, **c, "est_cost_usd": round(c.get("est_cost_usd", 0.0), 6)}
             for day, c in sorted(daily.items())]}},
@@ -711,11 +682,11 @@ def export_usage(format: str = "csv", kind: str = "log", since: Optional[str] = 
     filters = dict(provider=provider, agent=agent, stage=stage, model=model,
                    domain=domain, run_id=run_id, campaign_id=campaign_id, success=success)
     if kind == "summary":
-        gb = group_by if group_by in _USAGE_GROUP_KEYS else "stage"
-        rows, _ = _usage_rows_for_window(since, until, hours, run_id)
         from . import usage_insights
+        gb = group_by if group_by in usage_insights.GROUP_KEYS else "stage"
+        rows, _ = _usage_rows_for_window(since, until, hours, run_id)
         rows = usage_insights.to_local(usage_insights.fill_costs(rows), tz_offset)
-        summary_rows = _usage_breakdown(usage_insights.filter_rows(rows, **filters), gb) or []
+        summary_rows = usage_insights.breakdown(usage_insights.filter_rows(rows, **filters), gb) or []
         content = (usage_export.summary_xlsx(summary_rows, gb) if fmt == "xlsx"
                    else usage_export.summary_csv(summary_rows, gb))
         base = f"ai-usage-by-{gb}"

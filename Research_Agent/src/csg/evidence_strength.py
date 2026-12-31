@@ -494,6 +494,8 @@ def single_source_supports(item: dict[str, Any], field_name: str, company: dict[
         return False
     if page_refuted(item) or item_stale(item, field_name):
         return False
+    if item.get("source_text") == "search_snippet":
+        return False    # a line quoted by a search engine, not a page anyone here has read
     owned = (str(company.get("domain") or ""), *stored_aliases(company))
     kind = source_authority.kind_of(item.get("source_url"), own_hosts=tuple(d for d in owned if d))
     if tier <= 2:

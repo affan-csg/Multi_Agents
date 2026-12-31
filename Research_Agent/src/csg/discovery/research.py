@@ -6012,6 +6012,10 @@ async def enrich_company_firmographics(
     from .. import recovery
     recovery.release_model_reported(company)
     recovery.hold_model_reported(False)
+    if v2:
+        from .. import search_provider
+
+        search_provider.label_released(company)
     recovery.release(company)
     try:
         await recovery.confirm_held_people(company, run_id=run_id, documents=site_documents)

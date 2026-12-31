@@ -949,7 +949,9 @@ def api_usage_log_page(
         conds.append(f"id.lt.{int(before_id)}")
     if conds:
         params["and"] = "(" + ",".join(conds) + ")"
-    for field, val in (("provider", provider), ("agent", agent), ("stage", stage),
+    from .usage_insights import provider_filters
+    params.update(provider_filters(provider))
+    for field, val in (("agent", agent), ("stage", stage),
                        ("model", model), ("domain", domain), ("run_id", run_id),
                        ("campaign_id", campaign_id)):
         if val:

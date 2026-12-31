@@ -2028,10 +2028,10 @@ def _mask(value: str) -> str:
 
 
 # ----------------------------------------------------------------------------
-# routes: settings > usage (Gemini/Hunter.io quota tracking)
+# routes: settings > usage (Gemini, Hunter.io, Exa and Serper)
 # ----------------------------------------------------------------------------
 
-_USAGE_PROVIDERS = ("gemini", "hunter")
+_USAGE_PROVIDERS = ("gemini", "hunter", "exa", "serper")
 
 
 def _empty_provider_summary() -> dict[str, Any]:
@@ -2048,41 +2048,11 @@ def _empty_provider_summary() -> dict[str, Any]:
     }
 
 
-# Dimensions the AI Usage panel can group a breakdown by, mapped to the row key.
-_USAGE_GROUP_KEYS = {
-    "agent": "agent", "stage": "stage", "model": "model",
-    "company": "domain", "run": "run_id", "campaign": "campaign_id",
-    "provider": "provider", "day": None,  # day is derived from created_at
-}
-
 _USAGE_SUM_FIELDS = (
     "prompt_tokens", "completion_tokens", "total_tokens",
     "thinking_tokens", "cached_tokens", "tool_tokens",
     "grounding_requests", "est_cost_usd",
 )
-
-
-def _empty_group_bucket() -> dict[str, Any]:
-    b = {f: 0 for f in _USAGE_SUM_FIELDS}
-    b.update({"requests": 0, "failures": 0, "retry_attempts": 0})
-    return b
-
-
-def _usage_add_row(bucket: dict[str, Any], r: dict[str, Any]) -> None:
-    """Fold one api_usage row into an accumulator bucket. NULLs count as 0 for
-    sums but never fabricate a value (a missing token count is simply not added);
-    est_cost_usd stays a float estimate."""
-    bucket["requests"] += 1
-    if not r.get("success"):
-        bucket["failures"] += 1
-    if (r.get("attempt_no") or 1) > 1:
-        bucket["retry_attempts"] += 1
-    for f in _USAGE_SUM_FIELDS:
-        v = r.get(f)
-        if isinstance(v, bool):
-            continue
-        if isinstance(v, (int, float)):
-            bucket[f] += v
 
 
 @app.get("/db-usage")
@@ -2143,31 +2113,6 @@ def _is_full_month_window(since: Optional[str], until: Optional[str]) -> bool:
     )
 
 
-def _usage_breakdown(rows: list[dict[str, Any]], group_by: Optional[str]) -> Optional[list[dict[str, Any]]]:
-    """Group rows into one bucket per distinct value of the chosen dimension,
-    sorted by estimated cost then requests (so 'most expensive' is the top row).
-    Returns None when group_by is unset or unknown."""
-    if not group_by or group_by not in _USAGE_GROUP_KEYS:
-        return None
-    key = _USAGE_GROUP_KEYS[group_by]
-    buckets: dict[str, dict[str, Any]] = {}
-    for r in rows:
-        if group_by == "day":
-            label = (r.get("created_at") or "")[:10] or "unknown"
-        else:
-            label = r.get(key) or "(none)"
-        b = buckets.setdefault(str(label), {"group": str(label), **_empty_group_bucket()})
-        _usage_add_row(b, r)
-    ordered = sorted(
-        buckets.values(),
-        key=lambda b: (b.get("est_cost_usd") or 0.0, b.get("requests") or 0),
-        reverse=True,
-    )
-    for b in ordered:
-        b["est_cost_usd"] = round(b.get("est_cost_usd") or 0.0, 6)
-    return ordered
-
-
 @app.get("/settings/usage")
 def get_usage(
     hours: Optional[int] = None,
@@ -2176,7 +2121,7 @@ def get_usage(
     group_by: Optional[str] = None,
     run_id: Optional[str] = None,
  tz_offset: Optional[int] = None,) -> dict[str, Any]:
-    """Usage/quota rollup for Gemini and Hunter.io, for the
+    """Usage/quota rollup for Gemini, Hunter.io, Exa and Serper, for the
     Settings > Usage tab. Reads api_usage rows written best-effort by
     usage_tracker.py -- this table is purely observational, so an
     empty/missing table just means "no data yet", never an error surfaced to
@@ -2299,6 +2244,7 @@ def get_usage(
         "since": since,
         "until": until,
         "units": usage_insights.units(rows, per_query),
+        "services": usage_insights.services(rows, per_query),
         "history": usage_insights.history(rows),
         "alerts": usage_insights.alerts(rows, per_query),
         "filter_options": usage_insights.filter_options(rows),
@@ -2306,8 +2252,8 @@ def get_usage(
         "pricing_version": _cost.pricing_version(),
         "dropped_records": usage_tracker.dropped_records(),
         "grounding": grounding_block,
-        "breakdown": _usage_breakdown([r for r in rows if r.get("provider") == "gemini"], group_by),
-        "group_by": group_by if group_by in _USAGE_GROUP_KEYS else None,
+        "breakdown": usage_insights.breakdown(usage_insights.metered(rows), group_by),
+        "group_by": group_by if group_by in usage_insights.GROUP_KEYS else None,
         "providers": {
             p: {
                 **summary[p],
@@ -2404,11 +2350,11 @@ def export_usage(
                    domain=domain, run_id=run_id, campaign_id=campaign_id, success=success)
 
     if kind == "summary":
-        gb = group_by if group_by in _USAGE_GROUP_KEYS else "stage"
-        rows, _ = _usage_rows_for_window(since, until, hours, run_id)
         from . import usage_insights
+        gb = group_by if group_by in usage_insights.GROUP_KEYS else "stage"
+        rows, _ = _usage_rows_for_window(since, until, hours, run_id)
         rows = usage_insights.to_local(usage_insights.fill_costs(rows), tz_offset)
-        summary_rows = _usage_breakdown(usage_insights.filter_rows(rows, **filters), gb) or []
+        summary_rows = usage_insights.breakdown(usage_insights.filter_rows(rows, **filters), gb) or []
         content = (usage_export.summary_xlsx(summary_rows, gb) if fmt == "xlsx"
                    else usage_export.summary_csv(summary_rows, gb))
         base = f"ai-usage-by-{gb}"

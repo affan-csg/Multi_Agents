@@ -1950,8 +1950,8 @@ def api_usage_log_page(
         conds.append(f"id.lt.{int(before_id)}")
     if conds:
         filters["and"] = "(" + ",".join(conds) + ")"
-    if provider:
-        filters["provider"] = f"eq.{provider}"
+    from .usage_insights import provider_filters
+    filters.update(provider_filters(provider))
     if agent:
         filters["agent"] = f"eq.{agent}"
     if stage:

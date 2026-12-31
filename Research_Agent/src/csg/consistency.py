@@ -219,6 +219,19 @@ def _number(text: str) -> int:
     return int(text.replace(",", ""))
 
 
+# Headcounts the hybrid search's results state (search_provider.note_headcounts): beside the value, never the value.
+HEADCOUNTS_KEY = "_headcounts"
+_BAND_OF_PEOPLE = re.compile(_BAND.pattern + r"\s+(?:total\s+|full[- ]time\s+)?(?:employees|staff|people)\b", re.I)
+
+
+def headcounts_in(text: str) -> list[tuple[int, int, str]]:
+    """(lowest, highest, wording) of every present headcount a sentence states."""
+    out = [(_number(m[1]), _number(m[2]), m[0]) for m in _BAND_OF_PEOPLE.finditer(text)]
+    rest = _BAND_OF_PEOPLE.sub(" ", text)
+    out += [(_number(m[1]), _number(m[1]), m[0]) for m in _HEADCOUNT_IN_TEXT.finditer(rest) if not _is_history(rest, m)]
+    return [f for f in out if 0 < f[0] <= f[1]]
+
+
 _STARTING_POINT = re.compile(r"\b(?:from|since)\s+(?:about\s+|around\s+|just\s+)?$", re.I)
 _IN_A_YEAR = re.compile(r"\s+(?:\w+\s+)?(?:in|as of|by)\s+(?:[A-Za-z]+\.?\s+)?(20\d\d)\b", re.I)
 
@@ -261,6 +274,10 @@ def headcount_figures(company: Any) -> list[dict[str, Any]]:
             count = _number(match.group(1))
             # The rest of the sentence says when: "48 employees as of December 2022".
             add(count, count, field, match.group(0), re.split(r"(?<=\.)\s", text[match.start():])[0])
+    seen = (company.research_outcomes or {}).get(HEADCOUNTS_KEY)
+    for item in (seen.get("items") or []) if isinstance(seen, dict) else []:
+        if not any(f["low"] == item["low"] and f["high"] == item["high"] for f in figures):
+            figures.append({**item, "field": HEADCOUNTS_KEY})
     return figures
 
 

@@ -353,6 +353,8 @@ Turning V2 off does not undo these. The only way back is to roll the revision ba
 | `RESEARCH_PIPELINE` | worker and API | unset | `v2` enables the pipeline |
 | `RESEARCH_JOBS_FIRST` | worker and API | unset (off) | V2 only: skip the searches for a company that cannot reach Tier C (`Research_Agent/docs/jobs_first_plan.md`); the company page then offers "Research fully" |
 | `RESEARCH_JOBS_FIRST_NO_SOURCE` | worker and API | unset | `limit` also skips a company for which no job source was found; openings are not ruled out |
+| `RESEARCH_JOBS_FIRST_MONITOR` | worker and API | unset (off) | V2 only, monitoring: openings are checked before the searches and the possible saving and missed prospects are reported; every company is still researched in full, even with `RESEARCH_JOBS_FIRST` on. No model calls; runs take longer (`Research_Agent/docs/jobs_first_monitoring.md`) |
+| `RESEARCH_SEARCH_PROVIDER` | worker | unset (Google) | V2 only: `exa`, `serper` or `hybrid` (both) answers research's searches and Gemini reads the results without its search tool. Needs `EXA_API_KEY` / `SERPER_API_KEY` and the provider named in `RESEARCH_SEARCH_PERMISSION_CONFIRMED` (its terms allow storing results), otherwise Google is used (steps below; `Research_Agent/docs/search_providers.md`) |
 | `RESEARCH_DISCOVERY_CHECK_HQ` | worker and API | on | reads a discovered company's own site before research and leaves out one headquartered outside the run's region; `false` turns it off. Free, up to 4 minutes per search round |
 | `RESEARCH_REFRESH_OUTDATED` | worker and API | on | a reused company's out-of-date values, and the required values an out-of-region run left unfinished, are asked for (paid, only those values); `false` reuses stored research as it is |
 | `RESEARCH_MAX_USD_PER_COMPANY` | worker and API | unset (no limit) | optional: estimated research spend allowed per company (V2) |
@@ -374,6 +376,52 @@ By default spending never stops research, so watch the AI Usage tab and keep a b
 - The AI Usage tab prices a row at the Flex rate only when the reply says Flex served it (`pricing_version` ends in `+flex`). No migration.
 
 `RESEARCH_OPT_RETRY_KEY_FIELDS=true` narrows the prompt's "search again" instruction to scoring and hiring inputs. It was tested on five companies and saved no search queries: leave it unset.
+
+### Exa-Serper hybrid search (off by default)
+
+`RESEARCH_SEARCH_PROVIDER=hybrid` sends research's own searches to Exa (3 per company) and Serper (about 15) instead of Google Search; discovery keeps Google. It needs `RESEARCH_PIPELINE=v2`, both keys and the recorded permission; with any of them missing, research uses Google and the company's record says why (`_v2.search_provider_not_used`). Rules and measurements: `Research_Agent/docs/search_providers.md`.
+
+Research runs only in the worker, so only `multi-agents-research-worker` needs these settings. Run the commands in Cloud Shell (bash) with no research job running.
+
+```bash
+gcloud config set project YOUR_PROJECT_ID
+REGION=asia-northeast1; SERVICE=multi-agents-research-worker
+
+# 1. Which revision serves now (for going back), and whether V2 and Flex are set. Prints no secret.
+REV=$(gcloud run services describe $SERVICE --region $REGION --format=json \
+  | jq -r '.status.traffic[] | select(.percent==100) | .revisionName'); echo "$REV"
+gcloud run revisions describe $REV --region $REGION --format=json \
+  | jq -r '.spec.containers[0].env[] | select(.name=="RESEARCH_PIPELINE" or .name=="RESEARCH_GEMINI_FLEX") | "\(.name)=\(.value)"'
+
+# 2. Store the keys. Run these two lines ONE AT A TIME: each waits for the key to be pasted, then Enter. It is not shown or kept.
+read -rs KEY && printf %s "$KEY" | gcloud secrets create exa-api-key --data-file=-; unset KEY
+read -rs KEY && printf %s "$KEY" | gcloud secrets create serper-api-key --data-file=-; unset KEY
+
+# 3. Let the worker's service account read them.
+SA=$(gcloud run services describe $SERVICE --region $REGION --format='value(spec.template.spec.serviceAccountName)')
+for S in exa-api-key serper-api-key; do
+  gcloud secrets add-iam-policy-binding $S --member="serviceAccount:$SA" --role=roles/secretmanager.secretAccessor
+done
+
+# 4. Attach the keys and switch the hybrid on. ^@^ makes @ the separator, because one value contains a comma.
+gcloud run services update $SERVICE --region $REGION \
+  --update-secrets EXA_API_KEY=exa-api-key:latest,SERPER_API_KEY=serper-api-key:latest \
+  --update-env-vars '^@^RESEARCH_SEARCH_PROVIDER=hybrid@RESEARCH_SEARCH_PERMISSION_CONFIRMED=exa,serper'
+
+# 5. Send traffic to the new revision: without this it serves nothing.
+gcloud run services update-traffic $SERVICE --region $REGION --to-latest
+```
+
+If a secret already exists, `gcloud secrets versions add exa-api-key --data-file=-` replaces its value. Do not leave step 5 out: a later push compares variable names with the serving revision and fails if they differ.
+
+Then run 3 to 5 companies and look at the AI Usage tab: Exa and Serper each show searches, and Google Search shows only discovery's. If they show none, open a company's record and read `_v2.search_provider_not_used` (`no_key`, `permission_not_confirmed`).
+
+Back to Google, keys kept:
+
+```bash
+gcloud run services update $SERVICE --region $REGION --remove-env-vars RESEARCH_SEARCH_PROVIDER
+gcloud run services update-traffic $SERVICE --region $REGION --to-latest
+```
 
 ### Enable for a controlled rollout
 
@@ -429,6 +477,8 @@ Email leaves up to 5 minutes after the chosen time. The Dashboard warns when sch
 **Filtering by research run.** The AI Usage & Cost tab has a *Research run* list (every saved run) that works alone or with a date range and applies to the cards, charts, stage table, request log and every export. A run keeps its requests whenever they were made (later qualification and drafting included). Days, custom ranges, chart buckets and exported times are in the viewer's local time (the Dashboard sends `tz_offset`; stored rows stay UTC). In exports, `est_cost_usd` is the token cost and `total_cost_usd` adds searches at list price. No migration is needed.
 
 **The tab also shows** daily, weekly and monthly trends; a custom date range (local days); a comparison with the period of the same length before it (read only when ticked); request log filters by agent, model, stage, company, run and status; summary and detailed CSV/Excel exports for both agents, and exports of the filtered log (at most the newest 100,000 requests per file, said in the file when reached).
+
+**Four services, apart and together.** The tab counts Gemini (tokens), Google Search (queries made inside Gemini requests), Exa and Serper (one `api_usage` row per search attempt, `provider` `exa`/`serper`, no migration needed). `usage_insights.services` gives each one's calls, searches, tokens, failures, retries and cost, and a total that counts every request once: Google's searches have no calls of their own. For an Exa or Serper row the stored `est_cost_usd` is the search's price, so every page, breakdown and export shows it as a search cost, never as a token cost. The breakdown can be grouped by service, the request log and exports filtered by one (`provider=gemini|google_search|exa|serper`, or `all_services`, which leaves out Hunter and retired providers), and *Per research run* divides what the runs that researched companies spent by their number. A search that failed is counted at no cost. New export columns (`searches`, `exa_searches`, `exa_cost_usd`, `serper_searches`, `serper_cost_usd`) come after the older ones. The bills are in Google Cloud Billing and in the Exa and Serper accounts.
 
 **Requests from before cost monitoring** have token totals but no price or search count. They are priced when read (prompt as input, all other tokens as output, no cache discount) and marked `cost_basis = estimated_from_totals` in exports; nothing stored changes. Their searches cannot be recovered, so a range that includes them understates search cost, and the tab says so.
 

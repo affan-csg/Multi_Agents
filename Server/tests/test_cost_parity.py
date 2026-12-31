@@ -29,6 +29,15 @@ def test_cost_modules_are_byte_identical():
     )
 
 
+@pytest.mark.parametrize("module", ["usage_insights", "usage_export"])
+def test_usage_page_calculations_are_byte_identical(module):
+    """The usage page adds both agents' figures together, so both must count and price a request alike."""
+    from importlib import import_module
+
+    ours, theirs = (inspect.getsource(import_module(f"{package}.{module}")) for package in ("csg", "outreach"))
+    assert ours == theirs, f"csg/{module}.py and outreach/{module}.py have drifted; re-copy one onto the other."
+
+
 def test_both_expose_the_same_surface():
     for name in ("extract_tokens", "estimate_cost", "load_pricing", "pricing_version",
                  "TokenCounts", "reset_pricing_cache", "grounding_rates",

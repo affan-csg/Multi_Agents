@@ -1014,6 +1014,53 @@ def exclude_tier_c(
         conn.close()
 
 
+@app.command("jobs-first-report")
+def jobs_first_report(
+    run_ids: list[str] = typer.Argument(..., help="One or more run ids made with RESEARCH_JOBS_FIRST_MONITOR on"),
+    as_json: bool = typer.Option(False, "--json", help="Print the whole report, with one entry per company."),
+) -> None:
+    """Read-only: what checking for openings before the paid searches would have saved, and missed.
+
+    Every company in these runs was researched in full. Costs are estimates at list price; the free
+    monthly searches are not deducted. Changes nothing and calls no provider."""
+    from . import jobs_first_monitor as monitor
+    conn = db.connect()
+    try:
+        found = monitor.report(conn, run_ids, companies=as_json)
+    finally:
+        conn.close()
+    if as_json:
+        print(json.dumps(found, indent=2, default=str))
+        return
+    console.print(f"{found['checked']} of {found['scored']} scored companies checked before their searches; "
+                  f"{found['qualified']} of them qualified (Tier A, B or C)")
+    if found["not_checked"]:
+        console.print("  not checked: " + ", ".join(f"{k} {n}" for k, n in found["not_checked"].items()))
+    if not found["checked"]:
+        console.print("[yellow]nothing to compare[/yellow]: were these runs made with RESEARCH_JOBS_FIRST_MONITOR on?")
+        return
+    paid = found["paid_after_check"]
+    console.print(f"  paid after the check: ${paid['usd']:.2f}, {paid['queries']} searches"
+                  + (f", {paid['unpriced']} request(s) with unknown cost" if paid["unpriced"] else ""))
+    table = Table("Rule", "Held", "Would save", "Qualified kept", "Qualified missed", "Tier changes", "Pass mark")
+    for rule, r in found["rules"].items():
+        share = f" ({r['saving_percent']}%)" if r["saving_percent"] is not None else ""
+        table.add_row(rule, str(r["would_hold"]), f"${r['saving']['usd']:.2f}{share}", str(r["qualified_kept"]),
+                      str(len(r["missed_qualified"])),
+                      ", ".join(f"{k}: {n}" for k, n in r["tier_changes"].items()) or "none",
+                      "[green]met[/green]" if r["within_pass_mark"] else "[red]not met[/red]")
+    console.print(table)
+    for rule, r in found["rules"].items():
+        for item in r["missed_qualified"]:
+            console.print(f"  [red]{rule}[/red] would have held {item['domain']} (Tier {item['tier']}, {item['score']}): {item['why']}")
+    unreadable = found["unreadable"]
+    console.print(f"Unreadable sources: {unreadable['count']}  "
+                  + ", ".join(f"{k} {n}" for k, n in unreadable["by_reason"].items()))
+    later = found["openings_found_only_later"]
+    console.print(f"Openings confirmed only after the searches: {len(later)}"
+                  + (f"  ({', '.join(i['domain'] for i in later)})" if later else ""))
+
+
 @app.command("dedupe-report")
 def dedupe_report() -> None:
     """Read-only: list stored companies that look like the same company

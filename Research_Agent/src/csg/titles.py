@@ -36,6 +36,10 @@ _ROLE_WORD = re.compile(
     r"|counsel|secretary|treasurer|owner|principal)\b")
 _JOINED = re.compile(r"\s*(?:&|\band\b|,|/|\|)\s*")
 _MAX_TITLE_WORDS = 12
+# A place in a title makes it one part of a company: the CEO of Acme India does not run Acme.
+REGION = (r"emea|apac|americas|north america|south america|latin america|europe|middle east|africa|asia|latam|india|china"
+          r"|japan|germany|france|canada|mexico|brazil|israel|australia|new zealand|singapore|ireland|spain|italy|netherlands"
+          r"|poland|philippines|pakistan|uk|united kingdom")
 
 
 def without_nicknames(text: Any) -> str:

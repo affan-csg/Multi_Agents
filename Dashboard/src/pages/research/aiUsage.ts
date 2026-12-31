@@ -2,7 +2,20 @@
  *  Kept out of the component so they can be unit-tested directly, the same way
  *  addProspects.ts is. No React, no network. */
 
-import type { UsageSummary, UsageBreakdownRow, GroundingUsage } from "../../agents/research";
+import type {
+  UsageSummary, UsageBreakdownRow, GroundingUsage, UsageLogRow, UsageService, UsageServiceKey,
+} from "../../agents/research";
+
+/** The services that cost money per request, in a fixed order with a fixed colour each (checked for colour
+ *  blindness; the same figures are always in a table beside the chart). */
+export const SERVICES: { key: UsageServiceKey; label: string; color: string }[] = [
+  { key: "gemini", label: "Gemini", color: "#5145e8" },
+  { key: "google_search", label: "Google Search", color: "#1baf7a" },
+  { key: "exa", label: "Exa", color: "#eda100" },
+  { key: "serper", label: "Serper", color: "#e87ba4" },
+];
+export const serviceLabel = (key: string): string => SERVICES.find((s) => s.key === key)?.label ?? key;
+const isSearchProvider = (provider?: string | null) => provider === "exa" || provider === "serper";
 
 /** Format a dollar ESTIMATE. Small non-zero amounts keep 4 dp so a $0.0019 draft
  *  does not collapse to "$0.00"; larger amounts use cents. */
@@ -78,17 +91,64 @@ export function mergeBreakdown(
         ex.total_tokens += row.total_tokens;
         ex.grounding_requests += row.grounding_requests;
         ex.est_cost_usd += row.est_cost_usd;
+        for (const f of ["exa_searches", "exa_cost_usd", "serper_searches", "serper_cost_usd"] as const) {
+          ex[f] = (ex[f] ?? 0) + (row[f] ?? 0);
+        }
       }
     }
   }
   return Array.from(map.values()).sort((a, b) => b.est_cost_usd - a.est_cost_usd);
 }
 
-/** A row's token cost plus its searches at list price. */
+/** A row's token cost plus its searches (Google, Exa, Serper) at list price. */
 export function withSearches(
-  row: { est_cost_usd?: number | null; grounding_requests?: number | null }, perThousand: number,
+  row: { est_cost_usd?: number | null; grounding_requests?: number | null;
+         exa_cost_usd?: number; serper_cost_usd?: number }, perThousand: number,
 ): number {
-  return (row.est_cost_usd ?? 0) + (row.grounding_requests ?? 0) * (perThousand / 1000);
+  return (row.est_cost_usd ?? 0) + (row.grounding_requests ?? 0) * (perThousand / 1000)
+    + (row.exa_cost_usd ?? 0) + (row.serper_cost_usd ?? 0);
+}
+
+/** A logged request's searches and token cost. An Exa or Serper request is one search, its price is not a
+ *  token cost, and one that failed found nothing. */
+export function logFigures(
+  row: Pick<UsageLogRow, "provider" | "success" | "grounding_requests" | "est_cost_usd">,
+): { searches: number | null; tokenCost: number | null } {
+  return isSearchProvider(row.provider)
+    ? { searches: row.success ? 1 : 0, tokenCost: null }
+    : { searches: row.grounding_requests, tokenCost: row.est_cost_usd };
+}
+
+const NO_USAGE: UsageService = {
+  requests: 0, failures: 0, retry_attempts: 0, searches: 0, prompt_tokens: 0, completion_tokens: 0,
+  thinking_tokens: 0, cached_tokens: 0, tool_tokens: 0, total_tokens: 0, cost_usd: 0,
+};
+
+/** A server from before Exa and Serper were counted sends no `services`: read them from its Gemini summary. */
+function servicesOf(data?: UsageSummary | null): Partial<Record<UsageServiceKey | "total", Partial<UsageService>>> {
+  const g = data?.providers?.gemini;
+  if (data?.services || !g) return data?.services ?? {};
+  const gemini = { ...g, searches: 0, cost_usd: g.est_cost_usd ?? 0 };
+  const google = { searches: g.grounding_requests ?? 0, cost_usd: data?.grounding?.est_cost_usd ?? 0 };
+  return { gemini, google_search: google,
+           total: { ...gemini, searches: google.searches, cost_usd: gemini.cost_usd + google.cost_usd } };
+}
+
+/** Both agents' use of each service, and of all of them together (each request counted once). */
+export function combineServices(
+  research?: UsageSummary | null, outreach?: UsageSummary | null,
+): Record<UsageServiceKey | "total", UsageService> {
+  const add = (key: UsageServiceKey | "total") => {
+    const sum = { ...NO_USAGE };
+    for (const data of [research, outreach]) {
+      const block = servicesOf(data)[key];
+      if (!block) continue;
+      for (const f of Object.keys(NO_USAGE) as (keyof UsageService)[]) sum[f] += block[f] ?? 0;
+    }
+    return sum;
+  };
+  return { gemini: add("gemini"), google_search: add("google_search"), exa: add("exa"), serper: add("serper"),
+           total: add("total") };
 }
 
 /** The viewer's calendar day (YYYY-MM-DD) of a stored UTC time. */
@@ -106,7 +166,7 @@ export function runLabel(run: { run_id: string; label?: string | null; started_a
 }
 
 /** Retry/repair overhead as a whole-number percentage of all attempts. */
-export function retryOverheadPct(totals: CombinedTotals): number {
+export function retryOverheadPct(totals: { requests: number; retry_attempts: number }): number {
   return totals.requests > 0 ? Math.round((totals.retry_attempts / totals.requests) * 100) : 0;
 }
 
@@ -254,6 +314,39 @@ export function periodKey(date: string, by: Granularity): string {
   return iso(day.getTime() - ((day.getUTCDay() + 6) % 7) * DAY).slice(0, 10);
 }
 
+/** Every day's cost of each service for one agent: what the two trends below add up. */
+function dailyCosts(data: UsageSummary | null | undefined, perQuery: number) {
+  const days: ({ date: string; searches: number } & Record<UsageServiceKey, number>)[] = [];
+  for (const b of data?.providers?.gemini?.daily ?? []) {
+    const searches = b.grounding_requests ?? 0;
+    days.push({ date: b.date, searches, gemini: b.est_cost_usd ?? 0, google_search: searches * perQuery, exa: 0, serper: 0 });
+  }
+  for (const key of ["exa", "serper"] as const) {
+    for (const b of data?.providers?.[key]?.daily ?? []) {
+      days.push({ date: b.date, searches: b.requests - b.failures, gemini: 0, google_search: 0, exa: 0, serper: 0,
+                  [key]: b.est_cost_usd ?? 0 });
+    }
+  }
+  return days;
+}
+
+export type ServicePoint = { date: string } & Record<UsageServiceKey, number>;
+
+/** Estimated cost per period and service, both agents together. */
+export function serviceTrend(
+  research: UsageSummary | null | undefined, outreach: UsageSummary | null | undefined, by: Granularity,
+): ServicePoint[] {
+  const perQuery = combineGrounding(research, outreach).per_thousand_after / 1000;
+  const points = new Map<string, ServicePoint>();
+  for (const day of [...dailyCosts(research, perQuery), ...dailyCosts(outreach, perQuery)]) {
+    const date = periodKey(day.date, by);
+    const point = points.get(date) ?? { date, gemini: 0, google_search: 0, exa: 0, serper: 0 };
+    for (const { key } of SERVICES) point[key] += day[key];
+    points.set(date, point);
+  }
+  return Array.from(points.values()).sort((a, b) => a.date.localeCompare(b.date));
+}
+
 /** Estimated cost per period and agent: tokens plus searches at list price. */
 export function trend(
   research: UsageSummary | null | undefined,
@@ -263,12 +356,11 @@ export function trend(
   const perQuery = combineGrounding(research, outreach).per_thousand_after / 1000;
   const points = new Map<string, TrendPoint>();
   for (const [agent, data] of [["research", research], ["outreach", outreach]] as const) {
-    for (const bucket of data?.providers?.gemini?.daily ?? []) {
-      const date = periodKey(bucket.date, by);
+    for (const day of dailyCosts(data, perQuery)) {
+      const date = periodKey(day.date, by);
       const point = points.get(date) ?? { date, research: 0, outreach: 0, searches: 0 };
-      const searches = bucket.grounding_requests ?? 0;
-      point[agent] += (bucket.est_cost_usd ?? 0) + searches * perQuery;
-      point.searches += searches;
+      point[agent] += day.gemini + day.google_search + day.exa + day.serper;
+      point.searches += day.searches;
       points.set(date, point);
     }
   }
@@ -285,6 +377,8 @@ export interface UnitCosts {
   perCompany: number | null;
   perQualified: number | null;
   perDraft: number | null;
+  runs: number;
+  perRun: number | null;
 }
 
 /** Companies and qualified prospects come from Research, drafts from Outreach. */
@@ -301,6 +395,8 @@ export function unitCosts(research?: UsageSummary | null, outreach?: UsageSummar
     perCompany: per(r?.measured_usd ?? r?.total_usd, r?.researched_companies),
     perQualified: per(r?.measured_usd ?? r?.total_usd, r?.qualified_prospects),
     perDraft: per(o?.measured_drafting_usd ?? o?.drafting_usd, o?.drafts),
+    runs: r?.research_runs ?? 0,
+    perRun: per(r?.run_usd, r?.research_runs),
   };
 }
 
@@ -321,7 +417,7 @@ export function usageAlerts(research?: UsageSummary | null, outreach?: UsageSumm
   if (spike) found.push(spike);
   const grounding = combineGrounding(research, outreach);
   if (grounding.billable_requests > 0 && grounding.after_allowance_usd !== null) {
-    found.push(`${num(grounding.billable_requests)} searches in this range are beyond one free monthly allowance.`);
+    found.push(`${num(grounding.billable_requests)} Google searches in this range are beyond one free monthly allowance.`);
   }
   for (const [name, data] of [["Research", research], ["Outreach", outreach]] as const) {
     for (const alert of data?.alerts ?? []) found.push(`${name}: ${alert.message}`);

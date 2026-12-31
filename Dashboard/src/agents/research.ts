@@ -971,8 +971,31 @@ export interface UsageBreakdownRow {
   tool_tokens: number;
   total_tokens: number;
   grounding_requests: number;
+  /** Token cost only; Exa and Serper have their own below. */
   est_cost_usd: number;
+  exa_searches?: number;
+  exa_cost_usd?: number;
+  serper_searches?: number;
+  serper_cost_usd?: number;
 }
+
+/** What the usage panel counts. Google's searches run inside Gemini requests, so its `requests` are the
+ *  Gemini requests that searched and are not in the total's. */
+export type UsageServiceKey = "gemini" | "google_search" | "exa" | "serper";
+export interface UsageService {
+  requests: number;
+  failures: number;
+  retry_attempts: number;
+  searches: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  thinking_tokens: number;
+  cached_tokens: number;
+  tool_tokens: number;
+  total_tokens: number;
+  cost_usd: number;
+}
+export type UsageServices = Record<UsageServiceKey | "total", UsageService>;
 
 export type UsageGroupBy =
   | "agent" | "stage" | "model" | "company" | "run" | "campaign" | "provider" | "day";
@@ -1074,6 +1097,9 @@ export interface UsageUnits {
   researched_companies: number;
   qualified_prospects: number;
   drafts: number;
+  /** Runs that researched a company, and what they cost with all their stages. */
+  research_runs?: number;
+  run_usd?: number;
 }
 
 export interface UsageAlert { kind: string; message: string }
@@ -1083,6 +1109,7 @@ export interface UsageFilterOptions {
   models: string[];
   companies: string[];
   runs: string[];
+  providers?: UsageServiceKey[];
 }
 
 export interface UsageSummary {
@@ -1099,7 +1126,11 @@ export interface UsageSummary {
   providers: {
     gemini: ProviderUsage;
     hunter: ProviderUsage;
+    /** Research only. */
+    exa?: ProviderUsage;
+    serper?: ProviderUsage;
   };
+  services?: UsageServices;
   /** AI usage monitoring additions (present once the usage columns exist). */
   until?: string | null;
   cost_is_estimate?: boolean;

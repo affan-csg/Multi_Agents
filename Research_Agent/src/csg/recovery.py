@@ -283,10 +283,28 @@ def release_model_reported(company: Any) -> list[str]:
                 elif isinstance(check, dict) and latest.get("value") == entry.get("value"):
                     entry["verification"] = check       # already checked: not read again
             attach(company)
+        if keep_every_leader():
+            for data, fields, redirects, _given in held:
+                accept_unsupported_people(company, data, fields, redirects)
     finally:
         _held.reset(token)
     held.clear()
     return accepted
+
+
+def keep_every_leader() -> bool:
+    """Whether a list of leaders a page confirmed only in part keeps the rest for their own check.
+
+    Such a list is set aside whole, and once another answer settles the field nobody in it is looked at
+    again: people named with their office on the company's own team page vanished. Kept, each is held as
+    ``unconfirmed_people`` and becomes a leader only by ``confirm_held_people``'s rules. Part of the
+    hybrid search; ``RESEARCH_KEEP_EVERY_LEADER=true`` turns it on for Google's searches too."""
+    from . import search_provider
+
+    wanted = os.environ.get("RESEARCH_KEEP_EVERY_LEADER", "").strip().lower()
+    if wanted:
+        return wanted in {"1", "true", "yes"}
+    return search_provider.choice()[0] == search_provider.HYBRID
 
 
 def accept_model_reported(

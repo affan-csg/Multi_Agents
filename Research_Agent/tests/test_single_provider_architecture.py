@@ -35,10 +35,10 @@ def test_enrich_via_groq_tavily_function_is_removed():
 
 def test_usage_providers_list_has_no_groq_or_tavily():
     """Settings > Usage must only track providers that can actually produce
-    api_usage rows: gemini and hunter."""
+    api_usage rows: gemini, hunter and the two search providers."""
     from csg import api
 
-    assert api._USAGE_PROVIDERS == ("gemini", "hunter")
+    assert api._USAGE_PROVIDERS == ("gemini", "hunter", "exa", "serper")
 
 
 def test_gemini_key_pool_reads_only_the_single_env_var(monkeypatch):

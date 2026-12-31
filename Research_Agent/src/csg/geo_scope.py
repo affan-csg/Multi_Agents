@@ -213,6 +213,8 @@ def record(scope: RunScope, company: Any, run_id: str) -> Optional[str]:
     row = company.model_dump(mode="json", include={"region", "hq_state", "headquarters"})
     where = row_location(row, scope.resolve)
     reason = describe_outside(scope, where)
+    if reason and _own_address_inside(scope, company):
+        reason = None       # weak word against the company's own address: it stays eligible
     if scope.covers(where) and scope.found_away_from_home(where):
         company.region = scope.region
     marks = company.research_outcomes.get(OUTSIDE_KEY)
@@ -220,6 +222,22 @@ def record(scope: RunScope, company: Any, run_id: str) -> Optional[str]:
     if reason or run_id in marks:
         company.research_outcomes[OUTSIDE_KEY] = {**marks, run_id: reason}
     return reason
+
+
+# Postal addresses the company's own site prints (search_provider.note_own_addresses, hybrid search only).
+OWN_ADDRESSES_KEY = "_own_site_addresses"
+
+
+def _own_address_inside(scope: RunScope, company: Any) -> bool:
+    """Whether an unverified headquarters elsewhere is disputed by the company's own site, which prints an address
+    in a state this run covers. A headquarters with supporting evidence is never disputed this way."""
+    printed = (company.research_outcomes.get(OWN_ADDRESSES_KEY) or {}).get("items") or []
+    if not any(scope.covers(Location("state", a.get("state"))) for a in printed if isinstance(a, dict)):
+        return False
+    from . import evidence_strength
+
+    return evidence_strength.accepted_field_strength(
+        company.model_dump(mode="json"), "headquarters") not in evidence_strength.SUPPORTED_CLASSES
 
 
 def marked_outside(company: Any, run_id: Optional[str]) -> Optional[str]:

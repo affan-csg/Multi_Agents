@@ -36,7 +36,7 @@ from datetime import datetime, timezone
 from typing import Any, Iterable, Iterator, Optional
 from .urls import safe_urlparse as urlparse
 
-from . import db
+from . import db, jobs_first_monitor
 from .config import Config
 from .diagnostics import log_event, worker_version
 from .models import Company, JobPosting, ScoreResult
@@ -398,6 +398,7 @@ def build(
     if isinstance(payload.get("research_outcomes"), dict):
         payload["research_outcomes"].pop(db.RUN_CLAIMS_KEY, None)
         payload["research_outcomes"].pop(db.REDETECTIONS_KEY, None)
+        payload["research_outcomes"].pop(jobs_first_monitor.KEY, None)
     assessment = _jsonable(assessment) if assessment else None
     names, emails, profiles = _hunter_identity(contacts, assessment)
 

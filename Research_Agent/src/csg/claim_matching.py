@@ -14,6 +14,8 @@ import re
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from typing import Any, Iterable, Optional
+
+from . import titles
 from .urls import safe_urlparse as urlparse
 
 CONFIRMED = "confirmed"
@@ -359,7 +361,8 @@ def _holder_of(document: Document, subject: Subject, role: str, claimed: str) ->
             _, after = _around(window, person, subject)
             text = _role_text(after[:50])
             if re.match(rf"(?:is |serves as )?(?:our |the )?(?:cofounder (?:and )?)?{role}\b", text) \
-                    and not _FORMER.search(window) and not _at_another_organisation(after, subject):
+                    and not _FORMER.search(window) and not _at_another_organisation(after, subject) \
+                    and not re.search(rf"\b{role} (?:(?:of|for) (?:(?!based |in |at )\w+ ){{0,4}}?)?(?:{titles.REGION})\b", text):
                 return True
     return False
 

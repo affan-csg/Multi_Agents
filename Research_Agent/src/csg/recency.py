@@ -124,7 +124,7 @@ _OFFICES = (
 # Titles that name the office without holding it, or share it.
 _NOT_THE_OFFICE = re.compile(
     r"\b(?:former|ex|deputy|associate|assistant|field|regional|co|interim|to the|office of|emeritus|advisor"
-    r"|emea|apac|americas|europe|asia|latam|federal|public sector)\b|co-(?!founder)|, (?!and\b|co)\w+ (?:division|region)",
+    r"|" + titles.REGION + r"|federal|public sector)\b|co-(?!founder)|, (?!and\b|co)\w+ (?:division|region)",
     re.I)
 
 
@@ -241,6 +241,8 @@ def _identities(items: list[dict[str, Any]]) -> dict[int, str]:
 def resolve_offices(company: Any) -> list[dict[str, Any]]:
     """Where two people are named for one office, keep the current one if a
     source settles it; otherwise keep both and record the conflict."""
+    from . import recovery
+
     holders: dict[str, list[dict[str, Any]]] = {}
     # Someone who has not started yet holds no office and displaces nobody.
     for item in (i for i in leaders(company) if has_started(i)):
@@ -265,6 +267,11 @@ def resolve_offices(company: Any) -> list[dict[str, Any]]:
             latest = [name for name, when in appointed.items() if when == newest]
             if len(latest) == 1 and is_recent(newest):
                 current, reason = latest[0], f"a newer {office} appointment is dated {newest.isoformat()}"
+            elif len(latest) == 1 and recovery.keep_every_leader() and all(
+                    (seen := date_in(i.get("source_published"))) and seen < newest
+                    for i in items if who[id(i)] != latest[0]):
+                # An older appointment still settles it when nothing published since names anybody else.
+                current, reason = latest[0], f"every source for another {office} is older than {newest.isoformat()}"
         if current is None:
             conflicts.append({"office": office, "people": sorted({_claim_of(i).get("name") for i in items})})
             continue
@@ -387,8 +394,10 @@ def apply_changes(
             _record_officer(company, change, had_leaders=had_leaders, enabled=recovery.MODEL_REPORTED_ENABLED)
         elif change["type"] == "departure" and change["verification"] == _GROUNDED:
             for item in leaders(company):
-                if (_squash(_claim_of(item).get("name")) == _squash(change["person"])
-                        and item.get("verification_method") != _SITE):
+                claim = _claim_of(item)
+                if (item.get("verification_method") != _SITE and (
+                        _squash(claim.get("name")) == _squash(change["person"]) or recovery.keep_every_leader()
+                        and titles.same_person(claim.get("name"), claim.get("title"), change["person"], change["role"]))):
                     _retire(company, item, f"reported to have left ({change.get('date')})")
     return accepted
 
@@ -613,8 +622,12 @@ def latest_funding(company: Any, today: Optional[date] = None) -> Optional[dict[
 
 def reconcile(company: Any, today: Optional[date] = None) -> dict[str, Any]:
     """Recompute ownership, newest funding and office holders from what is held."""
+    from . import decision_makers, recovery
+
     outcomes = company.research_outcomes
     mark_incoming(company, today)
+    if recovery.keep_every_leader():
+        decision_makers.set_aside(company)
     conflicts = resolve_offices(company)
     for key, found in ((OWNERSHIP_KEY, ownership(company, today)), (FUNDING_KEY, latest_funding(company, today))):
         if found:

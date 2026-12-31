@@ -28,7 +28,9 @@ See docs/cost_architecture_v2.md.
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
+import json
 import math
 import os
 import time as _time
@@ -37,11 +39,11 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Optional
 
-from .. import claim_matching, coverage, recency, research_fields
-from .. import geo_scope, refresh
+from .. import claim_matching, coverage, decision_makers, recency, research_fields
+from .. import geo_scope, jobs_first_monitor, refresh
 from ..diagnostics import log_event
 from ..models import Company
-from ..usage_tracker import spend_meter
+from ..usage_tracker import operation, spend_meter
 
 SWITCH = "RESEARCH_PIPELINE"
 STAGES = ("extract", "search", "search_b", "recover")
@@ -339,10 +341,23 @@ def placed_outside(states: frozenset[str], stated: list[Any]) -> bool:
     return bool(states) and bool(given) and all(outside(hq) for hq in given)
 
 
+def accept_answer(company: Company, answer: dict[str, Any]) -> None:
+    """Take a finished request's values on the model's word (or queue them, while that is held)."""
+    from .. import recovery
+
+    pool = recovery.registry(company)
+    for name in answer["fields"]:
+        # "Not stated on the pages" was noted by an earlier page check; it is not a contradiction.
+        check = pool.get(name, {}).get("verification")
+        if isinstance(check, dict) and check.get("result") != claim_matching.CONTRADICTED:
+            pool[name]["verification"] = None
+    recovery.accept_model_reported(company, answer["data"], answer["fields"], answer["redirects"])
+
+
 async def run(ctx: Context) -> None:
     """Research one company. Values taken on the model's word are held by the caller's
     ``recovery.hold_model_reported`` until every page check is done."""
-    from .. import recovery
+    from .. import recovery, search_provider
     from . import research
 
     company, cap = ctx.company, limits()
@@ -363,13 +378,7 @@ async def run(ctx: Context) -> None:
     # A restarted run: what the finished requests said is put back in the queue for the
     # end of the run, so nothing is bought twice and nothing paid for is dropped.
     for answer in state["pending"]:
-        pool = recovery.registry(company)
-        for name in answer["fields"]:
-            # "Not stated on the pages" was noted before the restart; it is not a contradiction.
-            check = pool.get(name, {}).get("verification")
-            if isinstance(check, dict) and check.get("result") != claim_matching.CONTRADICTED:
-                pool[name]["verification"] = None
-        recovery.accept_model_reported(company, answer["data"], answer["fields"], answer["redirects"])
+        accept_answer(company, answer)
 
     # Reused research is asked only for what is out of date, and for the required fields an earlier run left
     # owing (csg/refresh.py). Those get the one search that run skipped, not the whole round again.
@@ -387,6 +396,15 @@ async def run(ctx: Context) -> None:
     requests = int(previous.get("requests") or 0) if resuming else 0
     state.update(spent_usd=spent_before, search_queries=queries_before, requests=requests)
 
+    monitoring = jobs_first_monitor.enabled()
+    provider, not_used = search_provider.choice()
+    search_provider.start_company()
+    searches_made: list[str] = []
+    if provider == search_provider.HYBRID:
+        search_provider.note_own_addresses(company, ctx.documents)
+    if not_used:    # asked for, but not allowed or not set up: Google is used, and this says why
+        state["search_provider_not_used"] = not_used
+
     with spend_meter() as spend:
 
         def total() -> float:
@@ -395,6 +413,8 @@ async def run(ctx: Context) -> None:
         def note_spend() -> None:
             state.update(spent_usd=round(total(), 6), search_queries=queries_before + spend.queries,
                          requests=requests)
+            if monitoring:
+                jobs_first_monitor.note_paid(company, state)
 
         def may_ask(stage: str, reserve: float = 0.0) -> bool:
             why = ("request_cap" if requests >= cap["requests"]
@@ -407,7 +427,8 @@ async def run(ctx: Context) -> None:
             return False
 
         async def ask(stage: str, asked: tuple[str, ...], prompt: str,
-                      policy: dict[str, Any], *, retry: bool) -> bool:
+                      policy: dict[str, Any], *, retry: bool, found: Any = None, reader: Any = None,
+                      people: Any = None) -> bool:
             nonlocal requests
             started = _time.monotonic()
             fetched: dict[str, Any] = {}
@@ -426,6 +447,14 @@ async def run(ctx: Context) -> None:
                         timeout_seconds=ctx.timeout_seconds, late_grace_seconds=ctx.late_grace_seconds)
                 finally:
                     research._call_policy.reset(token)
+                if found is not None and not reply["failed"]:
+                    # The search was ours: its results stand where Google's source records do.
+                    named = await people(reply["data"]) if people is not None else {}
+                    data = search_provider.only_cited(search_provider.add_people(reply["data"], named), found, company)
+                    data = search_provider.leave_out_former(company, data, found)
+                    search_provider.note_headcounts(company, found)
+                    reply = {**reply, "data": data, "trace": None,
+                             **search_provider.grounding(company, data, found)}
                 fetched.clear()
                 fetched.update(reply)
                 if (reply.get("result") or {}).get("reason") == "timeout":
@@ -436,7 +465,10 @@ async def run(ctx: Context) -> None:
                 grounding = dict(grounding) if isinstance(grounding, dict) else None
                 already = {f for f in asked if _status(company, f) == "searched_but_not_found"}
                 omitted = company.research_outcomes.get("_missing_response_fields")
+                held = list(company.research_evidence)
                 result = research._apply_stage(company, stage, asked, reply, run_id=ctx.run_id)
+                if found is not None:
+                    search_provider.label(company, found, held)
                 if stage == "extract":
                     # The pages were asked for what they state, so what is left out is not a
                     # key the provider dropped.
@@ -465,13 +497,16 @@ async def run(ctx: Context) -> None:
             if not result["reason"]:
                 state["done"].append(stage)
                 state["asked"] = list(dict.fromkeys((*state["asked"], *asked)))
-                if policy["search"] and not fetched.get("grounding_available"):
+                if (policy["search"] or found is not None) and not fetched.get("grounding_available"):
                     state["ungrounded"] = True
                 state["pending"].append({"data": fetched.get("data") or {}, "fields": list(asked),
                                          "redirects": fetched.get("grounding_redirects") or {}})
+            held = list(company.research_evidence)
             try:
                 await recovery.recover_candidates(
-                    company, run_id=ctx.run_id, stage=stage, documents=ctx.documents)
+                    company, run_id=ctx.run_id, stage=stage, documents=ctx.documents, reader=reader)
+                if found is not None:
+                    search_provider.label(company, found, held, reader.copies if reader else ())
             except Exception as exc:  # a page that cannot be read never costs the research
                 print(f"  [WARN] page verification for {company.domain} stopped: {type(exc).__name__}: {exc}")
             ctx.record(stage, result, started)
@@ -495,6 +530,11 @@ async def run(ctx: Context) -> None:
         # 1b. Jobs first (optional): a company that cannot reach Tier C is not searched.
         searched = any(stage in state["done"] for stage in ("search", "search_b", "recover"))
         gate = await _jobs_first(company, corpus.readable) if not searched and not refreshing else {}
+        if monitoring:      # notes what a jobs-first rule would have done; every company is still searched
+            note_spend()
+            await jobs_first_monitor.observe(
+                company, run_id=ctx.run_id, site_readable=corpus.readable, pending=state["pending"],
+                settled=settled, state=state, searched=searched, refreshing=bool(refreshing), spend=spend)
 
         # 2. Search only for what is still open.
         def search_prompt(asked: tuple[str, ...], queries: int, questions: bool, note: str) -> str:
@@ -506,11 +546,106 @@ async def run(ctx: Context) -> None:
                 note, block, budget_line(queries), research._stage_context(company, "search")) if part)
             return research._render_gap_prompt(company.domain, ctx.name, asked, context)
 
+        async def read_people(stage: str, prompt: str) -> dict[str, Any]:
+            """Who leads the company, asked on its own (search_provider.people_prompt). An extra: without an
+            answer the stage is what it would have been."""
+            token = research._call_policy.set({
+                "search": False, "reask": False, "thinking": "low", "json": True,
+                "max_output_tokens": search_provider.PEOPLE_OUTPUT_TOKENS})
+            try:
+                with operation(separate=True):   # its own request in the usage log, not a retry of the stage
+                    reply = await research._fetch_stage(
+                        company, f"{stage}_people", ("leadership",), prompt, pool=ctx.pool, run_id=ctx.run_id,
+                        timeout_seconds=ctx.timeout_seconds, late_grace_seconds=ctx.late_grace_seconds)
+            except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+                reply = {"failed": True, "result": {"reason": type(exc).__name__}}
+            finally:
+                research._call_policy.reset(token)
+            if reply["failed"]:
+                state["skipped"].append({"stage": f"{stage}_people", "why": "no_answer"})
+                if (reply.get("result") or {}).get("reason") == "timeout":
+                    state["unpriced_requests"] = int(state.get("unpriced_requests") or 0) + 1
+                return {}
+            return reply.get("data") or {}
+
+        async def provider_search(stage: str, asked: tuple[str, ...], questions: bool) -> Optional[bool]:
+            """The stage with another search provider (csg/search_provider.py): whether it was answered,
+            or None when Google is to be asked instead, from here on: a company is not split between two."""
+            nonlocal provider, requests
+            chosen = coverage.plan(company, site_status=research._site_status.get()) if questions else None
+            texts = search_provider.queries_for(
+                company, ctx.name, provider, stage, asked, chosen.topics if chosen else (), done=searches_made)
+            if not texts:
+                state["skipped"].append({"stage": stage, "why": "no_search_left"})
+                return False
+            searches_made.extend(texts)
+            found = await search_provider.find(company, provider, texts, run_id=ctx.run_id)
+            opened, done = 0, None
+            async with search_provider.Reader() as reader:
+                if found.answered and provider in (search_provider.SERPER, search_provider.HYBRID):
+                    opened = await search_provider.open_pages(company, found, reader)
+                if found.answered:
+                    reader.offer(found)
+                    note = (search_provider.AGAIN_NOTE if stage == "recover"
+                            else "" if corpus.readable else search_provider.BLOCKED_NOTE)
+                    everything = list(found.results)
+                    who, _shown = search_provider.people_prompt(company, ctx.name, asked, found, texts)
+                    text = search_provider.prompt(company, ctx.name, asked, found, chosen, note)
+                    read: list[dict[str, Any]] = []
+
+                    async def people(data: Any) -> dict[str, Any]:
+                        """Who leads the company, once the main answer shows which offices are still open: a few
+                        searches for those alone, then one short request. Asked once, however often the stage is."""
+                        nonlocal requests, opened
+                        if read:
+                            return read[0]
+                        read.append({})
+                        # The other requests come first when only so many are allowed.
+                        if requests + 1 >= cap["requests"] or not may_ask(f"{stage}_people"):
+                            return read[0]
+                        cited = search_provider.only_cited(data, dataclasses.replace(found), company)
+                        needed = decision_makers.needs(
+                            [*decision_makers.named(cited), *decision_makers.held(company)],
+                            search_provider.published(everything))
+                        first: list[Any] = []
+                        more = search_provider.targeted(company, ctx.name, needed, done=searches_made)
+                        if more:
+                            searches_made.extend(more)
+                            extra = await search_provider.find(company, provider, more, run_id=ctx.run_id)
+                            opened += await search_provider.open_pages(company, extra, reader, limit=4)
+                            found.count(extra)
+                            first = search_provider.join(everything, extra.results)
+                        prompt, given = search_provider.people_prompt(
+                            company, ctx.name, asked, dataclasses.replace(found, results=everything), texts, needed, first)
+                        requests += 1
+                        read[0] = await read_people(stage, prompt)
+                        found.results += [r for r in given if not any(r is x for x in found.results)]
+                        return read[0]
+
+                    done = await ask(stage, asked, text, {
+                        "search": False, "reask": False, "thinking": "low", "json": True,
+                        "max_output_tokens": int(cap["extract_output_tokens"]),
+                    }, retry=stage != "recover", found=found, reader=reader, people=people if who else None)
+            search_provider.note(state, stage, found, opened)
+            if done is not None:
+                return done
+            if search_provider.may_fall_back():
+                state["search_provider"]["stages"][stage]["used"] = "google"
+                provider = None
+                return None
+            state["skipped"].append({"stage": stage, "why": "search_provider_failed"})
+            return False
+
         async def search(stage: str, asked: tuple[str, ...], queries: int, *, questions: bool,
                          note: str = "") -> None:
             if stage in state["done"] or not asked or not may_ask(
                     stage, RECOVERY_RESERVE_USD if stage == "recover" else 0.0):
                 return
+            if provider:
+                answered = await provider_search(stage, asked, questions)
+                if answered is not None:
+                    research._record_gap_results(company, asked, completed=answered)
+                    return
             completed = await ask(stage, asked, search_prompt(asked, queries, questions, note),
                                   {"search": True, "reask": False}, retry=stage != "recover")
             research._record_gap_results(company, asked, completed=completed)
@@ -536,11 +671,14 @@ async def run(ctx: Context) -> None:
         # A company every answer places outside the run is never selected from it: its second search is not bought.
         if gate.get("limited"):
             pass    # recorded above
-        elif placed_outside(RUN_STATES.get(), stated_hq):
+        elif placed_outside(RUN_STATES.get(), stated_hq) and not any(
+                a["state"] in RUN_STATES.get()
+                for a in (company.research_outcomes.get(geo_scope.OWN_ADDRESSES_KEY) or {}).get("items") or ()):
             state["skipped"].append({"stage": "recover", "why": "outside_run_states"})
         else:
             wanted = tuple(dict.fromkeys((
                 *(f for f in owing if not settled(company, f)),
+                *(search_provider.follow_up_fields(company, settled, searching) if provider else ()),
                 *(f for f in recovery_fields(company, ungrounded=ungrounded) if f in searching))))
             await search("recover", wanted[:max(int(cap["recovery_fields"]), 1)], int(cap["recovery_queries"]),
                          questions=False, note=_RECOVERY_NOTE if ungrounded or owing else "")
@@ -573,7 +711,7 @@ async def _jobs_first(company: Company, site_readable: bool) -> dict[str, Any]:
     previous = company.research_outcomes.get(research_gate.KEY)
     if research_gate.full_requested(company):
         record = {"limited": False, "full_requested": True, "full_because": "requested"}
-    elif not research_gate.enabled():
+    elif not research_gate.enabled() or jobs_first_monitor.enabled():      # monitoring never skips
         if not previous:
             return {}
         record = {"limited": False, "full_because": "switch_off"}

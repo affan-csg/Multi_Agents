@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  Area, AreaChart, Bar, BarChart, CartesianGrid, Legend, ResponsiveContainer,
+  Bar, BarChart, CartesianGrid, Legend, ResponsiveContainer,
   Tooltip, XAxis, YAxis,
 } from "recharts";
 import {
@@ -12,13 +12,14 @@ import { useCachedFetch } from "../../hooks/useCachedFetch";
 import { ChartCardSkeleton, EmptyState, Icon, StatCard, formatDate } from "../../components/ui";
 import {
   usd, num, combineGemini, combineGrounding, mergeBreakdown, retryOverheadPct,
-  usageRange, percentChange, trend, unitCosts, usageAlerts, withSearches, runLabel, combineHistory,
+  usageRange, percentChange, trend, serviceTrend, unitCosts, usageAlerts, withSearches, runLabel, combineHistory,
+  combineServices, logFigures, serviceLabel, SERVICES,
   type Granularity, type UsageWindow,
 } from "./aiUsage";
 
-// AI Usage & Token Monitoring: Gemini token consumption and ESTIMATED cost
-// across BOTH agents (Research + Outreach). Cost is an estimate from the
-// configurable price list, never actual Vertex billing -- said so plainly below.
+// AI Usage & Token Monitoring: Gemini tokens, Google/Exa/Serper searches and their
+// ESTIMATED cost across BOTH agents (Research + Outreach). Cost is an estimate from the
+// configurable price list, never an actual bill -- said so plainly below.
 
 const AXIS = { stroke: "#8e96a8", fontSize: 12 };
 const GRID = "#e8eaee";
@@ -42,11 +43,14 @@ const GRANULARITY: { key: Granularity; label: string }[] = [
   { key: "month", label: "Monthly" },
 ];
 
-type LogFilters = { stage: string; model: string; domain: string; status: "" | "ok" | "failed" };
-const NO_LOG_FILTERS: LogFilters = { stage: "", model: "", domain: "", status: "" };
+type LogFilters = { service: string; stage: string; model: string; domain: string; status: "" | "ok" | "failed" };
+const NO_LOG_FILTERS: LogFilters = { service: "", stage: "", model: "", domain: "", status: "" };
+// Everything this panel counts, and nothing else the usage table holds (Hunter, retired providers).
+const ALL_SERVICES = "all_services";
 
 const GROUP_OPTIONS: { key: UsageGroupBy; label: string }[] = [
   { key: "stage", label: "Stage" },
+  { key: "provider", label: "Service" },
   { key: "model", label: "Model" },
   { key: "agent", label: "Agent" },
   { key: "company", label: "Company" },
@@ -79,6 +83,7 @@ export function AiUsageTab() {
   const [to, setTo] = useState("");
   const [compare, setCompare] = useState(false);
   const [granularity, setGranularity] = useState<Granularity>("day");
+  const [splitBy, setSplitBy] = useState<"service" | "agent">("service");
 
   const range = useMemo(() => usageRange(windowFilter, { from, to }), [windowFilter, from, to]);
   const params = useMemo(
@@ -109,7 +114,7 @@ export function AiUsageTab() {
   const [logFilters, setLogFilters] = useState<LogFilters>(NO_LOG_FILTERS);
   const logParams = {
     ...params,
-    provider: "gemini",
+    provider: logFilters.service || ALL_SERVICES,
     stage: logFilters.stage || undefined,
     model: logFilters.model || undefined,
     domain: logFilters.domain.trim() || undefined,
@@ -197,17 +202,23 @@ export function AiUsageTab() {
 
   const totals = combineGemini(research, outreach);
   const grounding = combineGrounding(research, outreach);
+  const services = combineServices(research, outreach);
+  const all = services.total;
 
-  if (totals.requests === 0) {
+  if (all.requests === 0) {
     return (<>{filterBar}<div className="card"><EmptyState icon="chart"
       message={runId
-        ? `No Gemini usage recorded for this run${windowFilter === "all" ? "." : " in this date range — try All Time."}`
+        ? `No Gemini, Google Search, Exa or Serper usage recorded for this run${windowFilter === "all" ? "." : " in this date range — try All Time."}`
         : windowFilter === "all"
-        ? "No Gemini usage recorded yet. Once the api_usage columns/table exist (migrations 020 / 019) and a research or drafting job runs, token and cost data appears here."
-        : "No Gemini usage in this window — try a wider filter."} /></div></>);
+        ? "No usage recorded yet. Once the api_usage columns/table exist (migrations 020 / 019) and a research or drafting job runs, token and cost data appears here."
+        : "No usage in this window — try a wider filter."} /></div></>);
   }
 
-  const costSeries = trend(research, outreach, granularity);
+  const costSeries: { date: string }[] = splitBy === "agent" ? trend(research, outreach, granularity)
+    : serviceTrend(research, outreach, granularity);
+  const costParts = splitBy === "agent"
+    ? [{ key: "research", label: "Research", color: RESEARCH_COLOR }, { key: "outreach", label: "Outreach", color: OUTREACH_COLOR }]
+    : SERVICES.filter((s) => services[s.key].cost_usd > 0);
   const units = unitCosts(research, outreach);
   const alerts = usageAlerts(research, outreach);
   const history = combineHistory(research, outreach);
@@ -215,18 +226,21 @@ export function AiUsageTab() {
 
   const comparison = previous && beforeResearch && beforeOutreach ? (() => {
     const before = unitCosts(beforeResearch, beforeOutreach);
-    const earlier = combineGemini(beforeResearch, beforeOutreach);
+    const earlier = combineServices(beforeResearch, beforeOutreach);
     const money = (v: number | null) => usd(v);
     return [
       { label: "Estimated cost (searches at list price)", now: units.totalUsd, then: before.totalUsd, show: money },
-      { label: "API calls", now: totals.requests, then: earlier.requests, show: num },
-      { label: "Search queries", now: totals.grounding_requests, then: earlier.grounding_requests, show: num },
-      { label: "Tokens", now: totals.total_tokens, then: earlier.total_tokens, show: num },
+      ...SERVICES.filter((s) => services[s.key].cost_usd > 0 || earlier[s.key].cost_usd > 0).map((s) => ({
+        label: `${s.label} cost`, now: services[s.key].cost_usd, then: earlier[s.key].cost_usd, show: money })),
+      { label: "API calls", now: all.requests, then: earlier.total.requests, show: num },
+      { label: "Search queries", now: all.searches, then: earlier.total.searches, show: num },
+      { label: "Tokens", now: all.total_tokens, then: earlier.total.total_tokens, show: num },
       { label: "Companies researched", now: units.companies, then: before.companies, show: num },
       { label: "Qualified prospects", now: units.qualified, then: before.qualified, show: num },
       { label: "Drafts", now: units.drafts, then: before.drafts, show: num },
       { label: "Cost per researched company", now: units.perCompany, then: before.perCompany, show: money },
       { label: "Cost per qualified prospect", now: units.perQualified, then: before.perQualified, show: money },
+      { label: "Cost per research run", now: units.perRun, then: before.perRun, show: money },
       { label: "Cost per draft", now: units.perDraft, then: before.perDraft, show: money },
     ];
   })() : null;
@@ -236,6 +250,7 @@ export function AiUsageTab() {
   const groupName = (group: string) => {
     const run = groupBy === "run" ? runs.find((r) => r.run_id === group) : undefined;
     if (group === "(none)") return "Not recorded";
+    if (groupBy === "provider") return serviceLabel(group);
     return run ? runLabel(run) : group;
   };
   const breakdown = mergeBreakdown(research, outreach)
@@ -252,7 +267,7 @@ export function AiUsageTab() {
     : dateDesc;
 
   const exportOpts = (kind: "log" | "summary", format: "csv" | "xlsx") => ({
-    format, kind, groupBy, ...params, provider: "gemini",
+    format, kind, groupBy, ...params, provider: ALL_SERVICES,
   });
 
   return (
@@ -262,12 +277,14 @@ export function AiUsageTab() {
         <Icon name="info" size={14} />
         <span>
           Costs are <strong>estimates</strong> from the configurable price list
-          {research?.pricing_version ? ` (pricing ${research.pricing_version})` : ""}, not actual Vertex AI
-          billing. Token counts are measured from Gemini's usage metadata. Gemini is the only model used.
+          {research?.pricing_version ? ` (pricing ${research.pricing_version})` : ""}, not actual bills
+          from Google, Exa or Serper. Token counts are measured from Gemini's usage metadata. Gemini is the only AI
+          model used; Exa and Serper only search.
         </span>
       </div>
       <p className="card-sub" style={{ marginTop: -4, marginBottom: 16 }}>
-        Gemini token consumption and estimated cost across the Research and Outreach agents, {windowDesc}.
+        Gemini tokens, Google, Exa and Serper searches and their estimated cost across the Research and Outreach
+        agents, {windowDesc}.
         {totals.dropped > 0 && (
           <span style={{ color: "#e0563f" }}> {totals.dropped.toLocaleString()} usage record(s) dropped
           (tracking queue full) — counts below slightly understate actual usage.</span>
@@ -275,14 +292,59 @@ export function AiUsageTab() {
       </p>
 
       <div className="stat-grid" style={{ marginBottom: 20 }}>
-        <StatCard icon="chart" tone="accent"
-          value={usd(totals.est_cost_usd + (grounding.priced ? grounding.est_cost_usd : 0))}
+        <StatCard icon="chart" tone="accent" value={usd(all.cost_usd)}
           label="Estimated total cost (tokens + searches, list price)" />
-        <StatCard icon="chart" tone="violet" value={usd(totals.est_cost_usd)} label="Estimated token cost" />
-        <StatCard icon="database" tone="amber"
-          value={grounding.priced ? usd(grounding.est_cost_usd) : "—"}
+        <StatCard icon="chart" tone="violet" value={usd(services.gemini.cost_usd)} label="Estimated Gemini token cost" />
+        <StatCard icon="database" tone="amber" value={usd(all.cost_usd - services.gemini.cost_usd)}
           label="Estimated search cost (list price)" />
-        <StatCard icon="database" tone="mint" value={num(totals.grounding_requests)} label="Grounding requests" />
+        <StatCard icon="database" tone="mint" value={num(all.searches)} label="Searches (Google, Exa, Serper)" />
+      </div>
+
+      <div className="card" style={{ marginBottom: 20 }} data-testid="usage-services">
+        <h3 className="card-title"><Icon name="database" size={16} /> Cost by service</h3>
+        <div className="table-scroll">
+          <table className="mini-table">
+            <thead>
+              <tr>
+                <th>Service</th>
+                {["Calls", "Searches", "Input tokens", "Output tokens", "Thinking", "Cached input", "Failed", "Retries",
+                  "Cost", "Share"].map((h) => <th key={h} style={{ textAlign: "right" }}>{h}</th>)}
+              </tr>
+            </thead>
+            <tbody>
+              {[...SERVICES, { key: "total" as const, label: "All services", color: "" }].map(({ key, label, color }) => {
+                const s = services[key];
+                const tokens = key === "gemini" || key === "total";
+                const own = key !== "google_search";   // its searches are part of Gemini's requests
+                return (
+                  <tr key={key} style={key === "total" ? { fontWeight: 600 } : undefined}>
+                    <td style={{ whiteSpace: "nowrap" }}>
+                      {color && <span aria-hidden="true" style={{ width: 9, height: 9, borderRadius: "50%",
+                        background: color, display: "inline-block", marginRight: 7 }} />}
+                      {label}
+                    </td>
+                    <td style={{ textAlign: "right" }}>{own ? num(s.requests) : "in\u00a0Gemini"}</td>
+                    <td style={{ textAlign: "right" }}>{key === "gemini" ? "—" : num(s.searches)}</td>
+                    <td style={{ textAlign: "right" }}>{tokens ? num(s.prompt_tokens) : "—"}</td>
+                    <td style={{ textAlign: "right" }}>{tokens ? num(s.completion_tokens) : "—"}</td>
+                    <td style={{ textAlign: "right" }}>{tokens ? num(s.thinking_tokens) : "—"}</td>
+                    <td style={{ textAlign: "right" }}>{tokens ? num(s.cached_tokens) : "—"}</td>
+                    <td style={{ textAlign: "right" }}>{own ? num(s.failures) : "—"}</td>
+                    <td style={{ textAlign: "right" }}>{own ? num(s.retry_attempts) : "—"}</td>
+                    <td style={{ textAlign: "right" }}>{usd(s.cost_usd)}</td>
+                    <td style={{ textAlign: "right" }}>
+                      {all.cost_usd > 0 ? `${((s.cost_usd / all.cost_usd) * 100).toFixed(1)}%` : "—"}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+        <p className="card-sub" style={{ marginTop: 10, fontSize: 12 }}>
+          Google Search runs inside Gemini requests, so its calls, failures and retries are counted under Gemini.
+          Exa and Serper searches are separate requests; a failed one is counted and priced at zero.
+        </p>
       </div>
       {(history.estimated > 0 || history.unpriced > 0) && (
         <div className="banner banner--info" style={{ marginBottom: 16 }} data-testid="usage-history">
@@ -300,7 +362,7 @@ export function AiUsageTab() {
       )}
       {grounding.priced && grounding.requests > 0 && (
         <p className="card-sub" style={{ marginTop: -8, marginBottom: 16, fontSize: 12 }}>
-          <strong>List price:</strong> {num(grounding.requests)} search queries at
+          <strong>List price:</strong> {num(grounding.requests)} Google searches at
           ${grounding.per_thousand_after.toFixed(2)}/1,000.{" "}
           {grounding.after_allowance_usd === null
             ? "The free monthly allowance belongs to the account, not to a run."
@@ -312,9 +374,9 @@ export function AiUsageTab() {
       )}
 
       <div className="stat-grid" style={{ marginBottom: 20 }}>
-        <StatCard icon="chart" tone="accent" value={num(totals.requests)} label="API calls (attempts)" />
-        <StatCard icon="refresh" tone="amber" value={num(totals.retry_attempts)}
-          label={`Retry / repair attempts (${retryOverheadPct(totals)}% overhead)`} />
+        <StatCard icon="chart" tone="accent" value={num(all.requests)} label="API calls (attempts, all services)" />
+        <StatCard icon="refresh" tone="amber" value={num(all.retry_attempts)}
+          label={`Retry / repair attempts (${retryOverheadPct(all)}% overhead)`} />
       </div>
 
       <div className="stat-grid" style={{ marginBottom: 8 }}>
@@ -322,13 +384,16 @@ export function AiUsageTab() {
           label={`Per researched company (${num(units.companies)})`} />
         <StatCard icon="target" tone="mint" value={usd(units.perQualified)}
           label={`Per qualified prospect (${num(units.qualified)})`} />
+        <StatCard icon="chart" tone="amber" value={usd(units.perRun)}
+          label={`Per research run (${num(units.runs)})`} />
         <StatCard icon="mail" tone="accent" value={usd(units.perDraft)}
           label={`Per generated draft (${num(units.drafts)})`} />
       </div>
       <p className="card-sub" style={{ marginBottom: 20, fontSize: 12 }}>
         Company and prospect averages divide all Research spend in this range (discovery, research, job search,
-        qualification) by the companies researched or qualified in it. The draft average divides drafting and
-        revision spend by companies drafted, per campaign. Searches are counted at list price.
+        qualification) by the companies researched or qualified in it. The run average is what each run that
+        researched companies spent in this range, all its stages together. The draft average divides drafting and
+        revision spend by companies drafted, per campaign. Google, Exa and Serper searches are counted at list price.
       </p>
 
       {alerts.length > 0 && (
@@ -376,22 +441,29 @@ export function AiUsageTab() {
             <button key={g.key} type="button" className={`chip${granularity === g.key ? " chip-active" : ""}`}
               onClick={() => setGranularity(g.key)}>{g.label}</button>
           ))}
+          <span style={{ width: 12 }} />
+          {([["service", "By service"], ["agent", "By agent"]] as const).map(([key, label]) => (
+            <button key={key} type="button" className={`chip${splitBy === key ? " chip-active" : ""}`}
+              onClick={() => setSplitBy(key)}>{label}</button>
+          ))}
         </div>
-        <p className="card-sub">Estimated Gemini cost per agent (USD), searches at list price. Days are your local days; weeks start Monday.</p>
+        <p className="card-sub">Estimated cost per {splitBy} (USD), searches at list price. Days are your local days; weeks start Monday.</p>
         {costSeries.length === 0 ? (
           <EmptyState icon="chart" message="Not enough history yet to chart." />
         ) : (
           <ResponsiveContainer width="100%" height={260}>
-            <AreaChart data={costSeries} margin={{ top: 4, right: 8, bottom: 4, left: -6 }}>
+            <BarChart data={costSeries} margin={{ top: 4, right: 8, bottom: 4, left: -6 }}>
               <CartesianGrid stroke={GRID} vertical={false} />
               <XAxis dataKey="date" tickLine={false} axisLine={false} tick={{ ...AXIS, fontSize: 11 }} />
               <YAxis tickLine={false} axisLine={false} tick={AXIS}
                 tickFormatter={(v) => `$${Number(v).toFixed(2)}`} />
               <Tooltip contentStyle={tooltipStyle} formatter={(v) => usd(Number(v))} />
               <Legend wrapperStyle={{ fontSize: 12 }} />
-              <Area type="monotone" dataKey="research" stackId="1" stroke={RESEARCH_COLOR} fill={RESEARCH_COLOR} fillOpacity={0.18} />
-              <Area type="monotone" dataKey="outreach" stackId="1" stroke={OUTREACH_COLOR} fill={OUTREACH_COLOR} fillOpacity={0.18} />
-            </AreaChart>
+              {costParts.map((a) => (
+                <Bar key={a.key} dataKey={a.key} name={a.label} stackId="1" fill={a.color}
+                  stroke="#fff" strokeWidth={1} maxBarSize={36} />
+              ))}
+            </BarChart>
           </ResponsiveContainer>
         )}
       </div>
@@ -427,19 +499,25 @@ export function AiUsageTab() {
                 <th style={{ textAlign: "right" }}>Calls</th>
                 <th style={{ textAlign: "right" }}>Tokens</th>
                 <th style={{ textAlign: "right" }}>Thinking</th>
-                <th style={{ textAlign: "right" }}>Grounding</th>
+                <th style={{ textAlign: "right" }}>Retries</th>
+                <th style={{ textAlign: "right" }}>Google searches</th>
+                <th style={{ textAlign: "right" }}>Exa searches</th>
+                <th style={{ textAlign: "right" }}>Serper searches</th>
                 <th style={{ textAlign: "right" }}>Token cost</th>
-                <th style={{ textAlign: "right" }}>With searches</th>
+                <th style={{ textAlign: "right" }}>Total cost</th>
               </tr>
             </thead>
             <tbody>
               {breakdown.map((r) => (
                 <tr key={r.group}>
                   <td>{groupName(r.group)}</td>
-                  <td style={{ textAlign: "right" }}>{num(r.requests)}</td>
+                  <td style={{ textAlign: "right" }}>{r.group === "google_search" ? "in\u00a0Gemini" : num(r.requests)}</td>
                   <td style={{ textAlign: "right" }}>{num(r.total_tokens)}</td>
                   <td style={{ textAlign: "right" }}>{num(r.thinking_tokens)}</td>
+                  <td style={{ textAlign: "right" }}>{num(r.retry_attempts)}</td>
                   <td style={{ textAlign: "right" }}>{num(r.grounding_requests)}</td>
+                  <td style={{ textAlign: "right" }}>{num(r.exa_searches ?? 0)}</td>
+                  <td style={{ textAlign: "right" }}>{num(r.serper_searches ?? 0)}</td>
                   <td style={{ textAlign: "right" }}>{usd(r.est_cost_usd)}</td>
                   <td style={{ textAlign: "right" }}>{usd(r.total_usd)}</td>
                 </tr>
@@ -448,7 +526,8 @@ export function AiUsageTab() {
           </table>
         </div>
         <p className="card-sub" style={{ marginTop: 12 }}>
-          Exports cover the chosen run and date range. Their total_cost_usd column includes searches at list price.
+          Exports cover all four services for the chosen run and date range. Their total_cost_usd column includes
+          Google, Exa and Serper searches at list price.
         </p>
         {([["Research", researchApi], ["Outreach", outreachApi]] as const).map(([name, api]) => (
           <div className="chip-row" key={name} style={{ marginTop: 6 }}>
@@ -479,8 +558,17 @@ export function AiUsageTab() {
             </button>
           </div>
         </div>
-        <p className="card-sub">Individual Gemini attempts (no prompt or response text is stored). Newest first.</p>
+        <p className="card-sub">Individual Gemini, Exa and Serper attempts (no prompt, search or response text is stored). Newest first.</p>
         <div className="chip-row" style={{ marginBottom: 12, gap: 8 }}>
+          <select aria-label="All services" value={logFilters.service} style={{ width: "auto" }}
+            onChange={(e) => setLogFilters({ ...logFilters, service: e.target.value })}>
+            <option value="">All services</option>
+            {SERVICES.filter((s) => !filterOptions?.providers || filterOptions.providers.includes(s.key)).map((s) => (
+              <option key={s.key} value={s.key}>
+                {s.key === "google_search" ? "Google Search (Gemini requests that searched)" : s.label}
+              </option>
+            ))}
+          </select>
           {([["stage", "All stages", filterOptions?.stages],
             ["model", "All models", filterOptions?.models]] as const).map(([key, all, options]) => (
             <select key={key} aria-label={all} value={logFilters[key]} style={{ width: "auto" }}
@@ -516,31 +604,32 @@ export function AiUsageTab() {
             <table className="mini-table">
               <thead>
                 <tr>
-                  <th>Time</th><th>Stage</th><th>Model</th><th>Company</th>
+                  <th>Time</th><th>Service</th><th>Stage</th><th>Model</th><th>Company</th>
                   <th style={{ textAlign: "right" }}>Tokens</th>
                   <th style={{ textAlign: "right" }}>Think</th>
-                  <th style={{ textAlign: "right" }}>Ground</th>
+                  <th style={{ textAlign: "right" }}>Searches</th>
                   <th style={{ textAlign: "center" }}>Try</th>
                   <th style={{ textAlign: "center" }}>OK</th>
                   <th style={{ textAlign: "right" }}>Token cost</th>
-                  <th style={{ textAlign: "right" }}>With searches</th>
+                  <th style={{ textAlign: "right" }}>Total cost</th>
                 </tr>
               </thead>
               <tbody>
                 {log.map((r) => (
                   <tr key={r.id}>
-                    <td title={r.created_at}>{formatDate(r.created_at)}</td>
+                    <td title={r.created_at} style={{ whiteSpace: "nowrap" }}>{formatDate(r.created_at)}</td>
+                    <td>{serviceLabel(r.provider)}</td>
                     <td>{r.stage ?? r.call_kind}</td>
                     <td>{r.model ?? "—"}</td>
                     <td>{r.domain ?? "—"}</td>
                     <td style={{ textAlign: "right" }}>{num(r.total_tokens)}</td>
                     <td style={{ textAlign: "right" }}>{num(r.thinking_tokens)}</td>
-                    <td style={{ textAlign: "right" }}>{num(r.grounding_requests)}</td>
+                    <td style={{ textAlign: "right" }}>{num(logFigures(r).searches)}</td>
                     <td style={{ textAlign: "center" }}>{r.attempt_no ?? 1}</td>
                     <td style={{ textAlign: "center", color: r.success ? "#23c08b" : "#e0563f" }}>
                       {r.success ? "✓" : "✗"}
                     </td>
-                    <td style={{ textAlign: "right" }}>{usd(r.est_cost_usd)}</td>
+                    <td style={{ textAlign: "right" }}>{usd(logFigures(r).tokenCost)}</td>
                     <td style={{ textAlign: "right" }}>{usd(withSearches(r, perThousand))}</td>
                   </tr>
                 ))}

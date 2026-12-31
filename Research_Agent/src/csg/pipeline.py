@@ -46,14 +46,14 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Callable, Optional
 
-from . import ats, db, delivery, js_render, page_confirmation, research_jobs, run_report, snapshots
+from . import ats, consistency, db, delivery, js_render, page_confirmation, research_jobs, run_report, snapshots
 from .config import Config
 from .db import SupabaseConn
 from .http import Fetcher
 from . import job_intelligence
 from .job_search import Searcher
 from .jobs_discovery import LEDGER_KEY, discover_jobs
-from .models import Company, ScoreResult
+from .models import Company, JobPosting, ScoreResult
 from .research_assessment_generation import refresh_company_assessment_safely
 from .scoring import evaluate
 
@@ -132,6 +132,38 @@ def _restore_job_ledger(conn: SupabaseConn, company: Company) -> None:
         company.research_outcomes = {**(company.research_outcomes or {}), LEDGER_KEY: saved}
 
 
+def label_postings(cfg: Config, postings: list[JobPosting]) -> None:
+    """Practice areas and delivery fit, as scoring reads them."""
+    for p in postings:
+        # The department gives a vague title a second chance, and every
+        # match is kept so practice overlap is not thrown away.
+        keys = cfg.classify(p.title, p.department or "")
+        p.practice_area = keys[0] if keys else None
+        p.practice_areas = keys
+        p.raw = {**(p.raw or {}), "practice_areas": keys}
+        p.delivery_fit = delivery.classify(p.title, p.description, p.location or "")
+
+
+def better_with_other_headcount(cfg: Config, company: Company, postings: list[JobPosting], now: datetime,
+                                result: ScoreResult) -> dict[str, object]:
+    """For the run's record only: the better tier a disputed headcount would give, so that a prospect lost to one
+    of two published figures is seen. The score, the tier and the selection are what the stored value gives."""
+    if company.employee_count is None or consistency.HEADCOUNTS_KEY not in (company.research_outcomes or {}):
+        return {}
+    best, found = result.tier, {}
+    for figure in consistency.headcount_conflict(company) or ():
+        other = company.model_copy(update={
+            "employee_count": company.employee_count.model_copy(update={"value": figure["low"]})})
+        tier = evaluate(cfg, other, postings, now).tier
+        if tier < best:
+            best, found = tier, {"tier_if_other_headcount": {
+                "tier": tier, "headcount": figure["text"], "source_url": figure.get("source_url")}}
+    if found:
+        print(f"  [NOTE] {company.domain}: sources disagree about headcount; Tier {result.tier} as stored, "
+              f"Tier {best} with the other figure")
+    return found
+
+
 async def _process_one(
     fetcher: Fetcher, conn: SupabaseConn, cfg: Config, company: Company,
     stats: Stats, now: datetime, run_id: str, force: bool,
@@ -200,14 +232,8 @@ async def _process_one(
         stats.providers[company.ats_provider] = stats.providers.get(company.ats_provider, 0) + 1
 
     if postings:
+        label_postings(cfg, postings)
         for p in postings:
-            # The department gives a vague title a second chance, and every
-            # match is kept so practice overlap is not thrown away.
-            keys = cfg.classify(p.title, p.department or "")
-            p.practice_area = keys[0] if keys else None
-            p.practice_areas = keys
-            p.raw = {**(p.raw or {}), "practice_areas": keys}
-            p.delivery_fit = delivery.classify(p.title, p.description, p.location or "")
             validation = p.raw.get("_csg_validation") or {}
             if validation:
                 validation["run_id"] = run_id
@@ -294,7 +320,7 @@ async def _process_one(
         conn, run_id, result, snapshot, scoring_postings, cfg,
         as_of=now, capture_error=lineage_error,
     )
-    unrecorded: dict[str, object] = {}
+    unrecorded: dict[str, object] = better_with_other_headcount(cfg, company, scoring_postings, now, result)
     if lineage == snapshots.MISSING:
         stats.lineage_missing += 1
         unrecorded["lineage"] = snapshots.MISSING

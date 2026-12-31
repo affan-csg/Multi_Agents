@@ -46,7 +46,7 @@ def test_usage_empty_when_no_rows(client, monkeypatch):
     r = client.get("/settings/usage")
     assert r.status_code == 200
     body = r.json()
-    assert set(body["providers"].keys()) == {"gemini", "hunter"}
+    assert set(body["providers"].keys()) == {"gemini", "hunter", "exa", "serper"}
     for provider in ("gemini", "hunter"):
         assert body["providers"][provider]["requests"] == 0
         assert body["providers"][provider]["daily"] == []

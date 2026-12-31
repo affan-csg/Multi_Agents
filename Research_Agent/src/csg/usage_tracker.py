@@ -181,11 +181,12 @@ _CURRENT: "ContextVar[Optional[_Usage]]" = ContextVar("usage_current", default=N
 
 
 @contextmanager
-def operation() -> Iterator[_Operation]:
+def operation(*, separate: bool = False) -> Iterator[_Operation]:
     """Group every ``track()`` inside the block as attempts of one request: same
-    ``request_id``, ``attempt_no`` 1, 2, 3 ... Nesting reuses the outer one."""
+    ``request_id``, ``attempt_no`` 1, 2, 3 ... Nesting reuses the outer one, unless this is a
+    ``separate`` question asked meanwhile, which must not be counted as a retry of the outer one."""
     active = _OPERATION.get()
-    if active is not None:
+    if active is not None and not separate:
         yield active
         return
     op = _Operation()

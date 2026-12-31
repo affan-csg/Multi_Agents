@@ -24,28 +24,39 @@ LOG_FIELDS = [
     "cached_tokens", "tool_tokens", "total_tokens", "grounding_requests",
     "prompt_chars", "response_chars", "est_input_tokens", "est_cost_usd",
     "pricing_version", "search_cost_usd_list_price", "total_cost_usd", "cost_basis",
+    "searches",
 ]
 
 _DISCLAIMER = ("est_cost_usd is an ESTIMATE from configurable list prices, "
                "not actual Vertex AI billing; token counts are measured. est_cost_usd is the token cost; "
-               "total_cost_usd adds every search query at list price (no free allowance deducted). "
-               "Actual charges are in Google Cloud Billing. "
+               "total_cost_usd adds every search query at list price (no free allowance deducted): Google searches "
+               "(grounding_requests), Exa and Serper. "
+               "Actual charges are in Google Cloud Billing and in the Exa and Serper accounts. "
                "cost_basis estimated_from_totals: recorded before cost monitoring, priced from token totals, "
                "searches not recorded.")
 
 SUMMARY_FIELDS = ["requests", "failures", "retry_attempts", "prompt_tokens",
                   "completion_tokens", "thinking_tokens", "cached_tokens", "tool_tokens",
                   "total_tokens", "grounding_requests", "est_cost_usd",
-                  "search_cost_usd_list_price", "total_cost_usd"]
+                  "search_cost_usd_list_price", "total_cost_usd", "exa_searches", "exa_cost_usd",
+                  "serper_searches", "serper_cost_usd", "searches"]
 
 
 def _with_costs(row: dict[str, Any]) -> dict[str, Any]:
-    """The row with its search cost and total: ``usage_insights.row_usd``, the figure the panel shows."""
+    """The row (one request, or one group of the summary) with its searches, their cost and the total: the
+    figures the panel shows. The stored price of an Exa or Serper request is a search cost, never a token cost."""
     rates = cost.grounding_rates()
     per_query = (rates or {}).get("per_thousand_after", 14.0) / 1000.0
     total = usage_insights.row_usd(row, per_query)
-    return {**row, "search_cost_usd_list_price": round((row.get("grounding_requests") or 0) * per_query, 6),
-            "total_cost_usd": round(total, 6)}
+    google = (row.get("grounding_requests") or 0) * per_query
+    if row.get("provider") in usage_insights.SEARCH_PROVIDERS:
+        return {**row, "est_cost_usd": None, "search_cost_usd_list_price": round(total, 6),
+                "total_cost_usd": round(total, 6), "searches": usage_insights.row_searches(row)}
+    others = sum(row.get(f"{p}_cost_usd") or 0 for p in usage_insights.SEARCH_PROVIDERS)
+    searches = (row.get("grounding_requests") or 0) + sum(
+        row.get(f"{p}_searches") or 0 for p in usage_insights.SEARCH_PROVIDERS)
+    return {**row, "search_cost_usd_list_price": round(google + others, 6),
+            "total_cost_usd": round(total + others, 6), "searches": searches}
 
 
 MAX_ROWS = 100_000
