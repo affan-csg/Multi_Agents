@@ -25,7 +25,7 @@ from typing import Any, Optional, Protocol
 
 from pydantic import BaseModel
 
-from . import found_values, db, geo_scope, run_budget, snapshots, handoff, model_guard
+from . import found_values, db, flex, geo_scope, run_budget, snapshots, handoff, model_guard
 from .config import asset_path
 from .db import SupabaseConn
 from .gemini_queue import GeminiQuotaBlocked, GeminiRetryLater, generate_content
@@ -153,6 +153,13 @@ class _GeminiBackend:
             max_output_tokens=2048,
         )
 
+        def send(client):
+            options = flex.next_attempt("qualify")
+            return client.models.generate_content(
+                model=self.model, contents=prompt,
+                config=config.model_copy(update={"http_options": types.HttpOptions(**options)}) if options else config,
+            )
+
         last_exc: Exception | None = None
         for attempt in self._pool.attempts():
             client = self._make_client(attempt.key)
@@ -162,9 +169,7 @@ class _GeminiBackend:
                     model_guard.enforce(self.model, where="qualify")
                     response = await asyncio.to_thread(
                         generate_content,
-                        lambda: client.models.generate_content(
-                            model=self.model, contents=prompt, config=config,
-                        ),
+                        lambda: send(client),
                         call_kind="qualify", run_id=run_id, domain=domain,
                     )
                     u.record_response_meta(response)
@@ -188,6 +193,8 @@ class _GeminiBackend:
         pass
 
     def is_retryable(self, exc: Exception) -> bool:
+        if flex.failed_attempt() and not isinstance(exc, (GeminiRetryLater, GeminiQuotaBlocked)):
+            return True         # whatever ended the Flex try, the standard service is asked
         if not isinstance(exc, self._genai.errors.APIError):
             return False
         code = getattr(exc, "code", None)
@@ -258,7 +265,7 @@ async def _complete_with_retry(
     occasionally returns 503 under load -- both are expected transient
     conditions, not bugs, and must not be swallowed as silent permanent
     failures."""
-    with operation():   # every retry is another attempt of the same request
+    with operation(), flex.request():   # every retry is another attempt of the same request
         return await _retrying(backend, prompt, run_id=run_id, domain=domain)
 
 
@@ -267,7 +274,8 @@ async def _retrying(
 ) -> _Qualification:
     last_exc: Optional[Exception] = None
     deadline_retried = False
-    for attempt in range(MAX_RETRIES):
+    tries = MAX_RETRIES + flex.covers("qualify")        # a Flex try uses up none of them
+    for attempt in range(tries):
         try:
             parameters = inspect.signature(backend.complete).parameters
             if "run_id" in parameters or any(
@@ -278,9 +286,10 @@ async def _retrying(
             return await backend.complete(prompt)
         except Exception as exc:
             last_exc = exc
-            if not backend.is_retryable(exc) or attempt == MAX_RETRIES - 1:
+            if not backend.is_retryable(exc) or attempt == tries - 1:
                 raise
-            deadline = is_deadline_exceeded(exc)
+            on_flex = flex.failed_attempt()
+            deadline = is_deadline_exceeded(exc) and not on_flex
             if deadline and deadline_retried:
                 raise       # ended by Google twice: each try can take minutes and may be billed
             deadline_retried = deadline_retried or deadline
@@ -289,9 +298,9 @@ async def _retrying(
             base = advertised if advertised is not None else exponential
             delay = base + random.uniform(0.0, base * 0.25)
             print(f"[qualify] {type(exc).__name__}, retrying in {delay:.1f}s "
-                  f"(attempt {attempt + 1}/{MAX_RETRIES})", file=sys.stderr)
+                  f"(attempt {attempt + 1}/{tries})", file=sys.stderr)
             await asyncio.sleep(delay)
-            repeating("deadline_exceeded" if deadline else "rate_limit_or_server_error")
+            repeating("flex_not_served" if on_flex else "deadline_exceeded" if deadline else "rate_limit_or_server_error")
     assert last_exc is not None
     raise last_exc
 

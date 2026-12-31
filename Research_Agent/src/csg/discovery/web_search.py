@@ -21,7 +21,7 @@ from .gemini_keys import GeminiKeyPool, is_connection_error
 from ..gemini_queue import GeminiQuotaBlocked, GeminiRetryLater, generate_content
 from ..http import Fetcher
 from ..usage_tracker import gemini_token_details, is_deadline_exceeded, operation, repeating, track
-from .. import cost_controls, model_guard
+from .. import cost_controls, flex, model_guard
 from . import grounding_trace, pipeline_v2
 
 # Domains we never want to discover (job boards, social media, etc.)
@@ -227,33 +227,40 @@ class WebSearchProvider(DiscoveryProvider):
             with track("gemini", kind, run_id=self.run_id, model=_GEMINI_MODEL,
                        stage="discovery" if kind == "discovery_search" else kind, prompt=contents) as u:
                 model_guard.enforce(_GEMINI_MODEL, where="web_search.discovery")
-                response = generate_content(
-                    lambda: client.models.generate_content(
-                        model=_GEMINI_MODEL, contents=contents, config=config,
-                    ),
-                    call_kind=kind, run_id=self.run_id,
-                )
+                def send():
+                    options = flex.next_attempt("discovery")
+                    return client.models.generate_content(
+                        model=_GEMINI_MODEL, contents=contents,
+                        config={**config, "http_options": options} if options else config,
+                    )
+
+                response = generate_content(send, call_kind=kind, run_id=self.run_id)
                 u.record_response_meta(response)
                 return response
 
         def call_with_network_retry(key: str):
-            with operation():
+            with operation(), flex.request():
                 return _with_network_retry(key)
 
         def _with_network_retry(key: str):
             deadline_retried = False
-            for i in range(self._NETWORK_RETRIES + 1):
+            retries = self._NETWORK_RETRIES + flex.covers("discovery")     # a Flex try uses up none of them
+            for i in range(retries + 1):
                 try:
                     return call(key)
                 except Exception as exc:
-                    if is_deadline_exceeded(exc) and not deadline_retried and i < self._NETWORK_RETRIES:
+                    if flex.failed_attempt() and not isinstance(exc, (GeminiQuotaBlocked, GeminiRetryLater)):
+                        print("  [WebSearchProvider] the Flex request did not finish; asking the standard service")
+                        repeating("flex_not_served")
+                        continue
+                    if is_deadline_exceeded(exc) and not deadline_retried and i < retries:
                         deadline_retried = True
                         print("  [WebSearchProvider] Google ended the search at its deadline; asking once more")
                         repeating("deadline_exceeded")
                         continue
-                    if is_connection_error(exc) and i < self._NETWORK_RETRIES:
+                    if is_connection_error(exc) and i < retries:
                         print(f"  [WebSearchProvider] transient network error "
-                              f"({type(exc).__name__}), retrying ({i + 1}/{self._NETWORK_RETRIES})")
+                              f"({type(exc).__name__}), retrying ({i + 1}/{retries})")
                         time.sleep(self._NETWORK_RETRY_DELAY)
                         repeating("connection_error")
                         continue

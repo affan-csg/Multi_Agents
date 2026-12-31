@@ -33,6 +33,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import time as _time
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -89,6 +90,7 @@ def limits() -> dict[str, float]:
         "requests": _number("RESEARCH_V2_MAX_REQUESTS", 6),
         "page_chars": _number("RESEARCH_V2_PAGE_CHARS", 160_000),
         "chars_per_page": _number("RESEARCH_V2_CHARS_PER_PAGE", 14_000),
+        "legal_page_chars": _number("RESEARCH_V2_LEGAL_PAGE_CHARS", 0),     # 0 = read like any other page
         "search_queries": _number("RESEARCH_V2_SEARCH_QUERIES", 12),
         "recovery_queries": _number("RESEARCH_V2_RECOVERY_QUERIES", 6),
         "search_fields": _number("RESEARCH_V2_SEARCH_FIELDS", 60),     # every open field
@@ -124,9 +126,73 @@ def _page_rank(url: str, position: int) -> tuple[int, int]:
     return (len(_PAGE_ORDER) + 1, position)
 
 
-def build_corpus(documents: Any, *, total: int, per_page: int) -> Corpus:
+# A page whose whole address is legal wording ("/privacy-policy", "/legal/terms-of-use"); an article
+# that only mentions privacy is not one.
+_LEGAL_NAME = re.compile(
+    r"(?:(?:website|site|online|global|our|web|your)-)*"
+    r"(?:privacy|terms|legal(?!-services?\b)|cookies?|gdpr|ccpa|disclaimers?|eula|dpa|end-user|acceptable-use|data-processing|"
+    r"do-not-sell|termsofuse|termsofservice|privacypolicy)"
+    r"(?:-(?:policy|policies|notice|statement|center|of|and|use|usage|services?|conditions|terms|agreement|rights|"
+    r"choices|website|site|online|user|license|addendum|info|information|sale))*(?:\.\w+)?")
+_SENTENCE = re.compile(
+    r"(?<=[.!?])(?<!\bInc\.)(?<!\bCorp\.)(?<!\bLtd\.)(?<!\bCo\.)(?<!\bSt\.)(?<!\bAve\.)(?<!\bNo\.)\s+(?=[A-Z0-9“\"(])")
+# What a legal page can say about the company: its legal name, its address, what it does.
+_ABOUT_COMPANY = re.compile(
+    r"\b(?:Inc|LLC|L\.L\.C|Corp|Corporation|Ltd|GmbH|LP|LLP)\b|\b[A-Z]{2}\s+\d{5}(?:-\d{4})?\b|[Hh]eadquarter|"
+    r"\bP\.?O\.? Box\b|\b[Ss]uite\b|(?:principal|registered) (?:office|place)|"
+    r"^(?!(?:This|These|The|We|You|Our|It|If|Your)\b)(?:[A-Z][\w.&’'-]*,?\s+){1,4}(?:provides|offers|develops|is an?)\b")
+_LEGAL_EXTRA_CHARS = 1_500
+_LONG_SENTENCE = 400
+
+
+def is_legal_page(url: str) -> bool:
+    path = url.split("://", 1)[-1].partition("/")[2].partition("?")[0].lower().replace("_", "-")
+    parts = [p for p in path.split("/") if p]
+    return bool(parts) and bool(_LEGAL_NAME.fullmatch(parts[-1])
+                                or (len(parts) <= 2 and _LEGAL_NAME.fullmatch(parts[0])))
+
+
+def legal_lines(blocks: Any, limit: int) -> list[str]:
+    """What is read of a privacy or terms page: its opening, and from the rest only the sentences that say who
+    the company is, where it is or what it does. Quotations are checked on the full page as before."""
+    lines: list[str] = []
+    size = extra = 0
+    opening = True
+    for block in blocks:
+        kept: list[str] = []
+        for sentence in _SENTENCE.split(block):
+            if opening and size + len(sentence) <= limit:
+                kept.append(sentence)
+                size += len(sentence) + 1
+                continue
+            opening = False
+            stated = _ABOUT_COMPANY.search(sentence)
+            if not stated or extra >= _LEGAL_EXTRA_CHARS:
+                continue
+            if len(sentence) > _LONG_SENTENCE:
+                start = max(0, stated.start() - 150)
+                sentence = sentence[start:start + _LONG_SENTENCE].rpartition(" ")[0]
+                sentence = sentence.partition(" ")[2] if start else sentence
+            kept.append(sentence)
+            extra += len(sentence) + 1
+        if kept:
+            lines.append(" ".join(kept))
+    return lines
+
+
+def build_corpus(documents: Any, *, total: int, per_page: int, legal: int = 0) -> Corpus:
     """The fetched pages as numbered text, most useful first. A line already given by an
-    earlier page (menus, footers) is not repeated, which is most of what is saved."""
+    earlier page (menus, footers) is not repeated, which is most of what is saved. ``legal`` shortens
+    privacy and terms pages (``legal_lines``); the fingerprint is of the pages before that, so a page
+    is still seen to have changed, and switching it on does not make unchanged pages look new."""
+    if legal:
+        shortened = _corpus(documents, total=total, per_page=per_page, legal=legal)
+        shortened.sha = _corpus(documents, total=total, per_page=per_page).sha
+        return shortened
+    return _corpus(documents, total=total, per_page=per_page)
+
+
+def _corpus(documents: Any, *, total: int, per_page: int, legal: int = 0) -> Corpus:
     pages = [d for d in documents or [] if getattr(d, "url", None)]
     pages = [d for _rank, d in sorted(((_page_rank(d.url, i), d) for i, d in enumerate(pages)),
                                       key=lambda pair: pair[0])]
@@ -137,7 +203,10 @@ def build_corpus(documents: Any, *, total: int, per_page: int) -> Corpus:
     for document in pages:
         lines: list[str] = []
         size = 0
-        for block in document.blocks:
+        blocks = document.blocks
+        if legal and is_legal_page(document.url):
+            blocks = legal_lines([b for b in blocks if b.casefold() not in seen], legal)
+        for block in blocks:
             key = block.casefold()
             if key in seen:
                 continue
@@ -357,7 +426,7 @@ def accept_answer(company: Company, answer: dict[str, Any]) -> None:
 async def run(ctx: Context) -> None:
     """Research one company. Values taken on the model's word are held by the caller's
     ``recovery.hold_model_reported`` until every page check is done."""
-    from .. import recovery, search_provider
+    from .. import leadership_check, recovery, search_provider
     from . import research
 
     company, cap = ctx.company, limits()
@@ -372,6 +441,8 @@ async def run(ctx: Context) -> None:
         "asked": list(previous.get("asked") or []) if resuming else [],
         "ungrounded": bool(previous.get("ungrounded")) if resuming else False,
     }
+    if previous.get(leadership_check.KEY):      # what an earlier run left out is still owed
+        state[leadership_check.KEY] = previous[leadership_check.KEY]
     if resuming and previous.get("unpriced_requests"):
         state["unpriced_requests"] = previous["unpriced_requests"]
     company.research_outcomes["_v2"] = state
@@ -388,7 +459,8 @@ async def run(ctx: Context) -> None:
     searching = tuple(f for f in fields if f not in owing)
     # What each answer said the headquarters is, to stop early for a company outside the run.
     stated_hq: list[Any] = [(a.get("data") or {}).get("headquarters") for a in state["pending"]]
-    corpus = build_corpus(ctx.documents, total=int(cap["page_chars"]), per_page=int(cap["chars_per_page"]))
+    corpus = build_corpus(ctx.documents, total=int(cap["page_chars"]), per_page=int(cap["chars_per_page"]),
+                          legal=int(cap["legal_page_chars"]))
     has_careers_page = any("career" in u.lower() or "/jobs" in u.lower() for u in corpus.urls)
     # What a stopped run had already spent still counts against this company's limits.
     spent_before = float(previous.get("spent_usd") or 0.0) if resuming else 0.0
@@ -591,6 +663,12 @@ async def run(ctx: Context) -> None:
                     everything = list(found.results)
                     who, _shown = search_provider.people_prompt(company, ctx.name, asked, found, texts)
                     text = search_provider.prompt(company, ctx.name, asked, found, chosen, note)
+                    # Held back until the tier is known, when that is switched on (csg/leadership_check.py).
+                    later = bool(who) and leadership_check.hold(ctx, leadership_check.Reading(
+                        stage, ctx.name, tuple(asked), dataclasses.replace(found, results=everything), list(texts),
+                        list(searches_made)), state)
+                    if who and not later:
+                        state.pop(leadership_check.KEY, None)       # read again now: nothing is owed any more
                     read: list[dict[str, Any]] = []
 
                     async def people(data: Any) -> dict[str, Any]:
@@ -625,7 +703,7 @@ async def run(ctx: Context) -> None:
                     done = await ask(stage, asked, text, {
                         "search": False, "reask": False, "thinking": "low", "json": True,
                         "max_output_tokens": int(cap["extract_output_tokens"]),
-                    }, retry=stage != "recover", found=found, reader=reader, people=people if who else None)
+                    }, retry=stage != "recover", found=found, reader=reader, people=people if who and not later else None)
             search_provider.note(state, stage, found, opened)
             if done is not None:
                 return done
@@ -680,6 +758,8 @@ async def run(ctx: Context) -> None:
                 *(f for f in owing if not settled(company, f)),
                 *(search_provider.follow_up_fields(company, settled, searching) if provider else ()),
                 *(f for f in recovery_fields(company, ungrounded=ungrounded) if f in searching))))
+            if (state.get(leadership_check.KEY) or {}).get("status") == leadership_check.PENDING:
+                wanted = tuple(f for f in wanted if f != "leadership")      # it has its own searches coming
             await search("recover", wanted[:max(int(cap["recovery_fields"]), 1)], int(cap["recovery_queries"]),
                          questions=False, note=_RECOVERY_NOTE if ungrounded or owing else "")
         if refreshing and "recover" not in state["done"] and (

@@ -35,7 +35,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Optional
 
-from . import contacts as contacts_mod, db, export, geo_scope, job_search, jobs_first_monitor, pipeline, qualify as qualify_mod, snapshots, handoff, run_budget, site_screen, research_gate, hq_lookup, hq_screen, refresh
+from . import contacts as contacts_mod, db, export, geo_scope, job_search, jobs_first_monitor, leadership_check, pipeline, qualify as qualify_mod, snapshots, handoff, run_budget, site_screen, research_gate, hq_lookup, hq_screen, refresh
 from .discovery import pipeline_v2
 from .dedupe import Match, normalize_domain
 from .config import Config, load_config
@@ -562,6 +562,7 @@ class DiscoveryStats:
             "hiring_signal_unknown": p.hiring_signal_unknown if p else 0,
             # How job discovery concluded for each company (jobs_discovery.OUTCOMES).
             "job_discovery_outcomes": p.job_discovery_outcomes if p else {},
+            **({"leadership_checks": p.leadership_checks} if p and p.leadership_checks else {}),
             "exports": self.exports,
             "qualify": self.qualify,
             "contacts": self.contacts,
@@ -1646,13 +1647,14 @@ async def run_discovery(
             # --- 2. enrich (skips companies already researched) ---
             covered = pipeline_v2.RUN_STATES.set(scope.states)
             try:
-                found, reused, failures = await _enrich_all(
-                    conn, fresh, region, enrich_progress if on_progress else None,
-                    checkpoint_load=checkpoint_load,
-                    checkpoint_save=checkpoint_save,
-                    ensure_owned=ensure_owned,
-                    run_id=rid,
-                )
+                with leadership_check.scored_next():
+                    found, reused, failures = await _enrich_all(
+                        conn, fresh, region, enrich_progress if on_progress else None,
+                        checkpoint_load=checkpoint_load,
+                        checkpoint_save=checkpoint_save,
+                        ensure_owned=ensure_owned,
+                        run_id=rid,
+                    )
             finally:
                 pipeline_v2.RUN_STATES.reset(covered)
             skipped += reused
@@ -1829,6 +1831,7 @@ async def run_discovery(
             skip_scored=checkpoint_save is not None,
             ensure_owned=ensure_owned,
             job_searcher=job_search.make_searcher(rid),
+            leaders=True,
         )
 
         # --- 5. export ---
@@ -1869,6 +1872,7 @@ async def run_discovery(
 
         return stats
     finally:
+        leadership_check.forget(rid)
         budget.__exit__(None, None, None)
         if owns_conn:
             conn.close()
@@ -1934,13 +1938,14 @@ async def resume_stalled(
             )
             for company in companies
         ]
-        pairs, skipped, failures = await _enrich_all(
-            conn, candidates, companies[0].region or "", on_progress,
-            checkpoint_load=checkpoint_load,
-            checkpoint_save=checkpoint_save,
-            ensure_owned=ensure_owned,
-            run_id=rid,
-        )
+        with leadership_check.scored_next():
+            pairs, skipped, failures = await _enrich_all(
+                conn, candidates, companies[0].region or "", on_progress,
+                checkpoint_load=checkpoint_load,
+                checkpoint_save=checkpoint_save,
+                ensure_owned=ensure_owned,
+                run_id=rid,
+            )
         companies = [company for _, company in pairs]
         if not companies:
             raise DiscoveryError(
@@ -1985,12 +1990,14 @@ async def resume_stalled(
             on_progress=pipeline_progress,
             ensure_owned=ensure_owned,
             job_searcher=job_search.make_searcher(rid),
+            leaders=True,
         )
 
         stats.jobs_first_monitor = jobs_first_monitor.run_summary(conn, rid)
         stats.exports = _export_files(conn, rid)
         return stats
     finally:
+        leadership_check.forget(rid)
         if owns_conn:
             conn.close()
 

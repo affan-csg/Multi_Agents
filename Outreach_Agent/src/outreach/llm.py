@@ -41,6 +41,11 @@ Retry policy: at most ONE retry, only for ``rate_limited`` and ``unavailable``,
 after a short pause capped at ``MAX_RETRY_DELAY_SECONDS``. Never for
 ``no_key``, ``auth`` or ``quota_daily``, and never against another provider.
 
+Flex (off by default, ``OUTREACH_GEMINI_FLEX``): the same model and prompt at half the token
+price, answered more slowly. Only first drafts written by a background import job use it
+(``background``); a person waiting for a draft, revisions, replies and follow-ups never do.
+Whatever ends a Flex attempt, the request is then made as a standard one with its usual retry.
+
 Timeout: each request carries ``HttpOptions(timeout=...)`` (milliseconds, as
 google-genai 3.2.0 documents it) inside its ``GenerateContentConfig``. The SDK's
 own ``retry_options`` is left unset so this module is the only place that
@@ -287,6 +292,57 @@ def _sleep(seconds: float) -> None:
     time.sleep(seconds)
 
 
+# --- Flex, for drafts nobody is waiting for ---------------------------------
+
+FLEX_ENV = "OUTREACH_GEMINI_FLEX"
+FLEX_TIMEOUT_ENV = "OUTREACH_GEMINI_FLEX_TIMEOUT_SECONDS"
+FLEX_TIMEOUT_SECONDS = 90.0
+# Research gives up on an import job that shows no progress for 300 s, and one company can take three
+# requests: a longer wait could make a hand-off look stuck.
+FLEX_TIMEOUT_MAX_SECONDS = 90.0
+FLEX_HEADERS = {"X-Vertex-AI-LLM-Request-Type": "shared", "X-Vertex-AI-LLM-Shared-Request-Type": "flex"}
+
+
+@dataclass
+class _Background:
+    """One background job. After a Flex request that failed or was slow, the rest of the job is standard."""
+
+    flex: bool = True
+
+
+_background: contextvars.ContextVar[Optional[_Background]] = contextvars.ContextVar(
+    "outreach_llm_background", default=None)
+
+
+@contextlib.contextmanager
+def background(job: bool = True) -> Iterator[None]:
+    """Nobody is waiting for the ``generate`` calls inside the block. ``background(False)`` inside it marks
+    a part that must stay quick."""
+    token = _background.set(_Background() if job else None)
+    try:
+        yield
+    finally:
+        _background.reset(token)
+
+
+def flex_enabled() -> bool:
+    return os.environ.get(FLEX_ENV, "").strip().lower() in {"1", "true", "yes"}
+
+
+def flex_timeout_seconds() -> float:
+    try:
+        value = float(os.environ.get(FLEX_TIMEOUT_ENV, "") or FLEX_TIMEOUT_SECONDS)
+    except ValueError:
+        return FLEX_TIMEOUT_SECONDS
+    return min(value, FLEX_TIMEOUT_MAX_SECONDS) if value > 0 else FLEX_TIMEOUT_SECONDS
+
+
+def _flex_job(label: str) -> Optional[_Background]:
+    """The background job whose next request is to be Flex, if it is."""
+    job = _background.get()
+    return job if job is not None and job.flex and label == "drafting" and flex_enabled() else None
+
+
 # --- classifying provider errors -------------------------------------------
 
 _TRANSPORT_NAMES = frozenset({
@@ -374,11 +430,14 @@ def classify_exception(exc: BaseException) -> tuple[str, Optional[int]]:
 
 # --- the one entry point ----------------------------------------------------
 
-def _request_config():
+def _request_config(flex: bool = False):
     """Per-request config carrying the timeout (``HttpOptions.timeout`` is in
     milliseconds in google-genai 3.2.0)."""
     from google.genai import types
 
+    if flex:
+        return types.GenerateContentConfig(http_options=types.HttpOptions(
+            headers=dict(FLEX_HEADERS), timeout=int(flex_timeout_seconds() * 1000)))
     return types.GenerateContentConfig(
         http_options=types.HttpOptions(timeout=int(REQUEST_TIMEOUT_SECONDS * 1000)),
     )
@@ -446,8 +505,12 @@ def generate(
 
     attempts = 0
     failure: Optional[LlmFailure] = None
-    while attempts <= MAX_RETRIES:
+    job = _flex_job(label)
+    tries = MAX_RETRIES + 1 + (job is not None)     # a Flex attempt uses up neither of the standard ones
+    while attempts < tries:
         attempts += 1
+        on_flex = job is not None and attempts == 1
+        started = time.monotonic()
         delay_hint: Optional[float] = None
         try:
             with usage_tracker.track(
@@ -458,7 +521,9 @@ def generate(
                 model_guard.enforce(GEMINI_MODEL, where="outreach.llm.generate")
                 client = make_gemini_client(key)
                 resp = client.models.generate_content(
-                    model=GEMINI_MODEL, contents=prompt, config=_request_config())
+                    model=GEMINI_MODEL, contents=prompt, config=_request_config(flex=True) if on_flex else _request_config())
+                if on_flex and time.monotonic() - started > flex_timeout_seconds() / 2:
+                    job.flex = False
                 _u.record_response_meta(resp)
                 spend_limit.add(resp, GEMINI_MODEL)
                 text = getattr(resp, "text", None)
@@ -475,7 +540,11 @@ def generate(
             failure = LlmFailure(code=code, http_status=status, attempts=attempts, purpose=label)
             if code in _RETRYABLE:
                 delay_hint = _retry_delay_hint(exc)
-        if failure.code not in _RETRYABLE or attempts > MAX_RETRIES:
+            if on_flex:
+                job.flex = False
+                if code != "auth":      # a busy Flex service also answers "resource exhausted"
+                    continue
+        if failure.code not in _RETRYABLE or attempts >= tries:
             break
         delay = delay_hint if delay_hint is not None else DEFAULT_RETRY_DELAY_SECONDS[failure.code]
         _sleep(max(0.0, min(delay, MAX_RETRY_DELAY_SECONDS)))

@@ -383,9 +383,10 @@ def _run_import_job(job: Job, req: ImportRequest) -> None:
                 job.publish()
 
             try:
-                job.result["campaign"] = ingest.add_prospects_to_campaign(
-                    conn, cfg, req.campaign_id, domains=[p.research_domain for p in imported], tiers=req.tiers,
-                    on_progress=progress)
+                with llm.background():
+                    job.result["campaign"] = ingest.add_prospects_to_campaign(
+                        conn, cfg, req.campaign_id, domains=[p.research_domain for p in imported], tiers=req.tiers,
+                        on_progress=progress)
             except ingest.AddProspectsError as exc:
                 job.result["campaign_error"] = str(exc)
             except Exception as exc:

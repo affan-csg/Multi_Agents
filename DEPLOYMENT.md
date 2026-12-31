@@ -355,6 +355,8 @@ Turning V2 off does not undo these. The only way back is to roll the revision ba
 | `RESEARCH_JOBS_FIRST_NO_SOURCE` | worker and API | unset | `limit` also skips a company for which no job source was found; openings are not ruled out |
 | `RESEARCH_JOBS_FIRST_MONITOR` | worker and API | unset (off) | V2 only, monitoring: openings are checked before the searches and the possible saving and missed prospects are reported; every company is still researched in full, even with `RESEARCH_JOBS_FIRST` on. No model calls; runs take longer (`Research_Agent/docs/jobs_first_monitoring.md`) |
 | `RESEARCH_SEARCH_PROVIDER` | worker | unset (Google) | V2 only: `exa`, `serper` or `hybrid` (both) answers research's searches and Gemini reads the results without its search tool. Needs `EXA_API_KEY` / `SERPER_API_KEY` and the provider named in `RESEARCH_SEARCH_PERMISSION_CONFIRMED` (its terms allow storing results), otherwise Google is used (steps below; `Research_Agent/docs/search_providers.md`) |
+| `RESEARCH_LEADERSHIP_AFTER_TIER` | worker | unset (off) | hybrid only: the second reading for leaders waits for the score and is skipped for a company that scored Tier D (`Research_Agent/docs/cost_steps_1_3.md`) |
+| `RESEARCH_V2_LEGAL_PAGE_CHARS` | worker | unset (off) | V2 only: privacy, terms and cookie pages are cut to their opening (this many characters) and the sentences about the company; suggested value `2000` |
 | `RESEARCH_DISCOVERY_CHECK_HQ` | worker and API | on | settles where a discovered company is headquartered before research and leaves out one outside the run's region, or that nothing places in it; `false` turns it off. Its own site is read first (free, up to 4 minutes per search round), then a look-up at $0.001 to $0.008 a company with Serper/Exa, or Google for ten at a time when neither can be used (up to 3 minutes; usage stage `hq_check`) |
 | `RESEARCH_REFRESH_OUTDATED` | worker and API | on | a reused company's out-of-date values, and the required values an out-of-region run left unfinished, are asked for (paid, only those values); `false` reuses stored research as it is |
 | `RESEARCH_MAX_USD_PER_COMPANY` | worker and API | unset (no limit) | optional: estimated research spend allowed per company (V2) |
@@ -362,12 +364,14 @@ Turning V2 off does not undo these. The only way back is to roll the revision ba
 | `RESEARCH_V2_MAX_REQUESTS` | worker and API | 6 | research requests per company (V2); a count, not a spending limit |
 | `RESEARCH_V2_DISCOVERY_QUERIES` | worker and API | 12 | search queries asked of discovery |
 | `OUTREACH_GEMINI_DAILY_MAX_USD` | API | unset | daily limit for drafting and replies; independent of V2 |
+| `OUTREACH_GEMINI_FLEX` | API | unset (off) | half-price Flex for the drafts a background import writes; replies and drafts a person asks for stay standard |
+| `OUTREACH_GEMINI_FLEX_TIMEOUT_SECONDS` | API | 90 | how long one Flex draft is waited for, at most 90 |
 
 By default spending never stops research, so watch the AI Usage tab and keep a budget alert on the Google Cloud billing account. If a limit is set, its amounts are estimates at list price, not the bill, and a reply larger than expected can pass it by the difference. A service that was given `RESEARCH_RUN_MAX_USD` or `RESEARCH_MAX_USD_PER_COMPANY` keeps it until it is removed (`--remove-env-vars`). Other tuning variables are listed in `Research_Agent/.env.example`.
 
 ### Flex processing (off by default)
 
-`RESEARCH_GEMINI_FLEX=true` on the research worker (and `multi-agents`) sends research calls as Flex PayGo: token prices are halved, search queries are not, and no request, prompt or acceptance rule changes. It covers research calls only, not discovery, job search, qualification or Outreach.
+`RESEARCH_GEMINI_FLEX=true` on the research worker (and `multi-agents`) sends research calls as Flex PayGo: token prices are halved, search queries are not, and no request, prompt or acceptance rule changes. It covers research calls only. `RESEARCH_GEMINI_FLEX_STAGES=discovery,qualify` adds discovery and qualification, and `OUTREACH_GEMINI_FLEX=true` on `multi-agents` adds the drafts an import writes; in all three a request Flex does not answer goes to the standard service (`Research_Agent/docs/cost_steps_1_3.md`). Job search and replies are never Flex.
 
 - Check the key first: `python scripts/probe_flex.py` (one paid request) must print `ON_DEMAND_FLEX`.
 - A request is waited for `RESEARCH_GEMINI_FLEX_TIMEOUT_SECONDS` (default 900, at most 1800), so a run can take much longer. Giving up early would pay twice.

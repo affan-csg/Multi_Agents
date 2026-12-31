@@ -46,7 +46,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Callable, Optional
 
-from . import ats, consistency, db, delivery, js_render, page_confirmation, research_jobs, run_report, snapshots
+from . import ats, consistency, db, delivery, js_render, leadership_check, page_confirmation, research_jobs, run_report, snapshots
 from .config import Config
 from .db import SupabaseConn
 from .http import Fetcher
@@ -92,6 +92,9 @@ class Stats:
     # Scores saved although their snapshot lineage could not be recorded. They
     # are never qualified or handed to Outreach (see snapshots.lineage_missing).
     lineage_missing: int = 0
+    # The second reading for leaders when it waits for the tier (leadership_check): how many were
+    # made, left out for a Tier D company, or failed. Empty when it is made during research.
+    leadership_checks: dict[str, int] = field(default_factory=dict)
 
     @property
     def no_ats_reported(self) -> Optional[int]:
@@ -164,12 +167,38 @@ def better_with_other_headcount(cfg: Config, company: Company, postings: list[Jo
     return found
 
 
+def _research_is_incomplete(company: Company) -> bool:
+    """Research that ended with nothing verified or reported."""
+    summary = company.research_outcomes.get("_summary") or {}
+    counts = summary.get("counts") or {}
+    verified = counts.get("verified", -1)
+    if verified == 0:
+        # Values the model reported with a source URL are research, not an absence of it.
+        verified = counts.get("model_reported", 0)
+    return summary.get("status", "") in {"research_incomplete", "needs_review", "partial"} and verified == 0
+
+
+async def _check_leaders(cfg: Config, company: Company, postings: list[JobPosting], now: datetime, run_id: str,
+                         job_result: object) -> dict[str, str]:
+    """{"leadership_check": status} when this company's second reading for leaders was still to be decided."""
+    if not leadership_check.record(company):
+        return {}
+    result = evaluate(cfg, company, postings, now)
+    wanted, why = leadership_check.owed(
+        result.tier, better_tier=bool(better_with_other_headcount(cfg, company, postings, now, result)),
+        unverified=_research_is_incomplete(company), job_outcome=getattr(job_result, "outcome", None),
+        signal=getattr(job_result, "hiring_signal", ""))
+    status = await leadership_check.settle(company, run_id, wanted, why)
+    return {"leadership_check": status} if status else {}
+
+
 async def _process_one(
     fetcher: Fetcher, conn: SupabaseConn, cfg: Config, company: Company,
     stats: Stats, now: datetime, run_id: str, force: bool,
     ensure_owned: Optional[Callable[[], None]] = None,
     reader: Optional[page_confirmation.PageReader] = None,
     searcher: Optional[Searcher] = None,
+    leaders: bool = False,
 ) -> None:
     # A grounded search an interrupted run already paid for is reused, not repeated.
     _restore_job_ledger(conn, company)
@@ -273,6 +302,14 @@ async def _process_one(
     else:
         company.status = "ats_found"
 
+    # Who leads the company is no scoring input, so the tier can be read before the second reading for
+    # leaders is bought, or left out for Tier D (leadership_check; nothing is owed unless it was held back).
+    checked = await _check_leaders(cfg, company, scoring_postings, now, run_id, job_result) if leaders else {}
+    for status in checked.values():
+        stats.leadership_checks[status] = stats.leadership_checks.get(status, 0) + 1
+    if checked and ensure_owned:
+        ensure_owned()
+
     # What the pages cited by high-value claims actually say, recorded before
     # the research is saved and snapshotted. It annotates; scoring is unchanged.
     if reader is not None:
@@ -292,17 +329,7 @@ async def _process_one(
         ensure_owned()
     # Re-read so first_seen (our own age fallback) is populated.
     # --- stages 3+4: filter and score ---
-    research_summary = company.research_outcomes.get("_summary") or {}
-    research_status = research_summary.get("status", "")
-    research_counts = research_summary.get("counts") or {}
-    research_verified = research_counts.get("verified", -1)
-    if research_verified == 0:
-        # Values the model reported with a source URL are research, not an absence of it.
-        research_verified = research_counts.get("model_reported", 0)
-    research_is_incomplete = (
-        research_status in {"research_incomplete", "needs_review", "partial"}
-        and research_verified == 0
-    )
+    research_is_incomplete = _research_is_incomplete(company)
     # Snapshot exactly what scoring is about to receive.
     snapshot, lineage_error = None, None
     try:
@@ -342,6 +369,7 @@ async def _process_one(
             "hiring_signal": job_result.hiring_signal,
             "posting_count": len(scoring_postings),
             **_discovery_detail(job_result),
+            **checked,
             **unrecorded,
         })
     else:
@@ -359,6 +387,7 @@ async def _process_one(
             "hiring_signal": job_result.hiring_signal,
             "posting_count": len(scoring_postings),
             **_discovery_detail(job_result),
+            **checked,
         }
         if research_is_incomplete:
             scored_outcome["research_incomplete"] = True
@@ -390,8 +419,10 @@ async def run(
     skip_scored: bool = False,
     ensure_owned: Optional[Callable[[], None]] = None,
     job_searcher: Optional[Searcher] = None,
+    leaders: bool = False,
 ) -> Stats:
-    """``job_searcher`` is the grounded-search source of last resort for job
+    """``leaders`` lets the second reading for leaders that research held back be made here
+    (``leadership_check``, a paid request). ``job_searcher`` is the grounded-search source of last resort for job
     discovery (see job_search). Only the discovery entry points pass one: a caller
     that does not gets every other source and never a model call."""
     if ensure_owned:
@@ -461,7 +492,7 @@ async def run(
                     await _process_one(
                         fetcher, conn, cfg, c, stats, now, run_id, force,
                         ensure_owned=ensure_owned, reader=pages if confirming else None,
-                        searcher=job_searcher,
+                        searcher=job_searcher, leaders=leaders,
                     )
                 except snapshots.LineageError as exc:
                     # The earlier score and company status are left in place.

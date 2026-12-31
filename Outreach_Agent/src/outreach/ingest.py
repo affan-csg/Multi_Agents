@@ -654,7 +654,8 @@ def _create_items(
     # drafts; it approves nothing and moves nothing. Never blocks creation.
     try:
         from . import quality_gate
-        quality_gate.settle_campaign(conn, cfg, campaign.campaign_id, item_ids=[i.item_id for i in created])
+        with llm.background(False):     # reports no progress while it works, so it must stay quick
+            quality_gate.settle_campaign(conn, cfg, campaign.campaign_id, item_ids=[i.item_id for i in created])
         draft_quality.refresh_stale(conn, cfg, campaign.campaign_id, apply=True)
     except Exception:  # pragma: no cover - quality bookkeeping must never block a campaign
         pass

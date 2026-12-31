@@ -41,7 +41,10 @@ from ..aliases import resolve_identity, stored_aliases
 from . import grounding_trace, pipeline_v2, rendered_pages, reply_journal
 from .. import claim_quality, evidence_strength, reconciliation
 from .. import refresh, research_fields
-from .. import cost_controls
+from .. import cost_controls, flex
+from ..flex import (  # noqa: F401 - read from here by job_search, the probe script and tests
+    FLEX_SWITCH, FLEX_TIMEOUT, FLEX_TIMEOUT_DEFAULT, flex_deadline, flex_enabled, flex_timeout_seconds,
+)
 from .. import consistency, coverage, recency, source_links, titles
 from .. import model_guard
 
@@ -3849,31 +3852,6 @@ _call_policy: "contextvars.ContextVar[dict[str, Any]]" = contextvars.ContextVar(
     "research_call_policy", default={})
 
 
-FLEX_SWITCH = "RESEARCH_GEMINI_FLEX"
-FLEX_TIMEOUT = "RESEARCH_GEMINI_FLEX_TIMEOUT_SECONDS"
-FLEX_TIMEOUT_DEFAULT = 900.0
-FLEX_TIMEOUT_MAX = 1800.0       # the longest request Flex PayGo serves
-
-
-def flex_enabled() -> bool:
-    return os.environ.get(FLEX_SWITCH, "").strip().lower() in {"1", "true", "yes"}
-
-
-def flex_timeout_seconds() -> float:
-    """How long a Flex request is waited for. Flex answers can take many minutes; giving up
-    early would pay for the request, then pay again for the retry."""
-    try:
-        value = float(os.environ.get(FLEX_TIMEOUT, "") or FLEX_TIMEOUT_DEFAULT)
-    except ValueError:
-        return FLEX_TIMEOUT_DEFAULT
-    return min(value, FLEX_TIMEOUT_MAX) if value > 0 else FLEX_TIMEOUT_DEFAULT
-
-
-def flex_deadline(seconds: float) -> float:
-    """The queue's deadline for a request: under Flex, never less than the Flex wait."""
-    return max(seconds, flex_timeout_seconds()) if flex_enabled() else seconds
-
-
 def _request_config() -> dict[str, Any]:
     """The one request shape every research call uses.
 
@@ -3898,11 +3876,7 @@ def _request_config() -> dict[str, Any]:
             stage_seconds = float(os.environ.get("RESEARCH_ENRICH_TIMEOUT_SECONDS", "") or 0)
         except ValueError:
             stage_seconds = 0.0
-        config["http_options"] = {
-            "headers": {"X-Vertex-AI-LLM-Request-Type": "shared",
-                        "X-Vertex-AI-LLM-Shared-Request-Type": "flex"},
-            "timeout": int((flex_deadline(stage_seconds) + LATE_RESPONSE_GRACE_SECONDS) * 1000),
-        }
+        config["http_options"] = flex.http_options(stage_seconds)
     level = os.environ.get("RESEARCH_GEMINI_THINKING_LEVEL", "").strip().lower()
     level = level or policy.get("thinking", "")
     if not level and cost_controls.enabled(cost_controls.LOW_THINKING):
