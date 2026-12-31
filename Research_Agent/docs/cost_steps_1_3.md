@@ -56,6 +56,10 @@ second reading waits until openings are known and the tier can be worked out.
 * Who leads a company is not a scoring input, so no score or tier can change.
 * What the main answer found stays. `_v2.leadership_check` records `done`, `skipped` or `failed` and why;
   `tier_d_openings_unconfirmed` marks a Tier D company whose openings could not be confirmed (23 of the 28).
+* The pages opened for people also prove other facts of the main answer. When the reading is made later, the facts
+  still on the model's word are judged again with those pages (`leadership_check._prove`), by the same rules, and only
+  their proof can change. For a Tier D company those pages are not opened, so a few of its facts stay Unverified. After
+  a restart the main answer is no longer in memory and this is left out.
 * A later run that scores the company higher makes the reading then, with or without the switch. A rescore alone
   does not.
 * Counts are in the run result (`leadership_checks`) and each company's outcome.
@@ -77,7 +81,12 @@ changes nothing. It does not show what the real model would answer.
 | Fields with a value | 1,042 | 1,043 |
 | Headquarters, headcount, company type | | the same for all 40 |
 
-The one fact less is a business category: same value, but it had been confirmed by a page opened for the second
+**Correction (final review).** The "Verified facts" row is the research summary's own count and understated the
+effect. Counted as the company page shows it, 12 facts of 10 companies went from Verified to Unverified, with the same
+value. For companies that get the later reading this is now repaired (see above); with all five steps on, Tier B and C
+have as many verified facts as today (`docs/cost_steps_4_5.md`).
+
+The one fact less in that row is a business category: same value, but it had been confirmed by a page opened for the second
 reading. The one field more is a funding total: the follow-up search has room for another field when leaders wait.
 Three companies noted one published headcount fewer; run again by themselves they were identical (a page had not
 opened in time), and none changed a tier.
@@ -86,8 +95,8 @@ The comparison found three faults, all fixed and tested: a leader waiting for pr
 person could be shown twice ("Dr." and without), and names were added where the company's own site had already
 settled its leaders.
 
-**What is given up:** a Tier D company shows only the leaders of the main answer. How many fewer cannot be told
-from the saved live run, because its record does not say which reading named a person.
+**What is given up:** a Tier D company shows only the leaders of the main answer. In the saved replies of the live
+run the second reading was the only source of 22 of the 208 leaders held for Tier D companies (11%).
 
 ## Switching it on
 

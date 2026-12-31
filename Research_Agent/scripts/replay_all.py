@@ -109,7 +109,7 @@ class SavedReplies:
         self.used.append(stage)
         return types.GenerateContentResponse.model_validate(entry["response"])
 
-    def keep(self, stage: str, prompt: str, response: Any) -> None:
+    def keep(self, stage: str, prompt: str, response: Any, sources: Any = None) -> None:
         pass
 
     def settle(self, stage: str) -> None:

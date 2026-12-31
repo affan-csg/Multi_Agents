@@ -72,7 +72,8 @@ def add(response: Any, model: str) -> None:
     if limit() is None:
         return
     try:
-        usd = cost.estimate_cost(cost.extract_tokens(getattr(response, "usage_metadata", None), response), model)
+        meta = getattr(response, "usage_metadata", None)
+        usd = cost.estimate_cost(cost.extract_tokens(meta, response), model, getattr(meta, "traffic_type", None))
         with _LOCK:
             _today()
             _SPENT += usd or 0.0

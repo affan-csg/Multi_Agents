@@ -91,7 +91,7 @@ def test_a_reply_adds_to_the_day(monkeypatch):
     spend_limit.reset()
     monkeypatch.setenv(spend_limit.ENV_LIMIT, "0.10")
     monkeypatch.setattr(spend_limit, "_recorded", lambda day: 0.0)
-    monkeypatch.setattr(spend_limit.cost, "estimate_cost", lambda tokens, model: 0.06)
+    monkeypatch.setattr(spend_limit.cost, "estimate_cost", lambda tokens, model, traffic=None: 0.06)
     assert spend_limit.allows_request()
     spend_limit.add(SimpleNamespace(usage_metadata=None, candidates=[]), "gemini-3.8-flash")
     assert not spend_limit.allows_request()

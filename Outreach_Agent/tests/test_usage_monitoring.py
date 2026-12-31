@@ -213,3 +213,26 @@ def test_an_unreadable_campaign_never_stops_the_call(captured_rows, monkeypatch)
         assert llm.generate("hello").text
     _settle()
     assert captured_rows[0]["campaign_id"] == "camp-1" and captured_rows[0].get("run_id") is None
+
+
+@pytest.mark.parametrize("traffic, share, mark", [
+    ("ON_DEMAND_FLEX", 0.5, "test-out+flex"), ("ON_DEMAND", 1.0, "test-out"), (None, 1.0, "test-out")])
+def test_a_draft_flex_served_is_recorded_and_limited_at_half_price(monkeypatch, captured_rows, traffic, share, mark):
+    """The reply says which service answered; a request sent as Flex but served at the standard rate costs full price."""
+    from outreach import spend_limit
+
+    full = (500 * 1.0 + 140 * 10.0) / 1_000_000
+    monkeypatch.setenv(spend_limit.ENV_LIMIT, "1")
+    monkeypatch.setattr(spend_limit, "_recorded", lambda day: 0.0)
+    spend_limit.reset()
+    monkeypatch.setenv(llm.FLEX_ENV, "true")
+    _install_client(monkeypatch, _fake_response(traffic_type=traffic))
+    try:
+        with llm.background():
+            assert llm.generate("p", purpose="drafting").ok
+        _settle()
+        assert spend_limit._SPENT == pytest.approx(full * share)
+    finally:
+        spend_limit.reset()
+    row = captured_rows[-1]
+    assert row["est_cost_usd"] == pytest.approx(full * share) and row["pricing_version"] == mark

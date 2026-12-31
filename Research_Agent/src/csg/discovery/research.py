@@ -41,7 +41,7 @@ from ..aliases import resolve_identity, stored_aliases
 from . import grounding_trace, pipeline_v2, rendered_pages, reply_journal
 from .. import claim_quality, evidence_strength, reconciliation
 from .. import refresh, research_fields
-from .. import cost_controls, flex
+from .. import citations, cost_controls, flex
 from ..flex import (  # noqa: F401 - read from here by job_search, the probe script and tests
     FLEX_SWITCH, FLEX_TIMEOUT, FLEX_TIMEOUT_DEFAULT, flex_deadline, flex_enabled, flex_timeout_seconds,
 )
@@ -3927,7 +3927,7 @@ async def _interpret_response(
             "empty_response_reason": reason,
         }
 
-    data = _extract_json_object(raw_text)
+    data = citations.addresses(_extract_json_object(raw_text), _call_policy.get().get("sources"))
     grounding_started = _time.monotonic()
     grounding_map = _extract_gemini_grounding_urls(response)
     grounding_urls = set(grounding_map)
@@ -4049,7 +4049,7 @@ async def _fetch_stage(
             response = await _send(client)
             if journal:
                 # Before the queue, the parser or anything else can fail.
-                journal.keep(stage, prompt, response)
+                journal.keep(stage, prompt, response, _call_policy.get().get("sources"))
             return response
 
         async def _send(client: Any):

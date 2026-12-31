@@ -277,7 +277,7 @@ class Replies:
 
         return reply_journal._rebuild(self.left[stage].pop(0)["response"]) if self.left.get(stage) else None
 
-    def keep(self, stage: str, prompt: str, response: Any) -> None:
+    def keep(self, stage: str, prompt: str, response: Any, sources: Any = None) -> None:
         pass
 
     def settle(self, stage: str) -> None:

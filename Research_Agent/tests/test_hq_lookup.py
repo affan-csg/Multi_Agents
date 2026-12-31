@@ -223,6 +223,25 @@ def test_google_answers_for_the_companies_asked_and_only_when_it_searched(monkey
     assert kind == "hq_check" and "Northwind (northwindhq.com)" in prompt and "branch office" in prompt
 
 
+def test_an_unreadable_google_answer_costs_only_its_own_batch(monkeypatch):
+    provider = web_search.WebSearchProvider(fetcher=None, api_key="k")
+    asked = []
+
+    def generate(prompt, kind):
+        asked.append(prompt)
+        reply = google_reply([{"domain": "c11.com", "headquarters": "Atlanta, GA, USA", "source_url": "https://a.example"}])
+        if len(asked) == 1:
+            reply.text = "[1] I could not finish [2"
+        return reply
+
+    monkeypatch.setattr(provider, "_generate", generate)
+    monkeypatch.setattr(hq_lookup, "_providers", lambda: ())
+    several = [company(f"c{n}.com", f"Company {n}") for n in range(12)]
+    found = asyncio.run(hq_lookup.look_up(several, GA, ask_google=provider.locate))
+    assert len(asked) == 2 and found["c11.com"].verdict.place == INSIDE
+    assert all(found[f"c{n}.com"].verdict.place == UNKNOWN for n in range(11))
+
+
 # --- the decision ---------------------------------------------------------------------------------
 
 def looked(place=UNKNOWN, publishers=1):

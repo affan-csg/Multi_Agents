@@ -288,7 +288,10 @@ class WebSearchProvider(DiscoveryProvider):
         if not grounding_trace.build(response, "").get("sources"):
             return {}
         found = re.search(r"\[.*\]", response.text or "", re.DOTALL)
-        rows = json.loads(found.group(0)) if found else []
+        try:
+            rows = json.loads(found.group(0)) if found else []
+        except ValueError:      # one unreadable answer must not cost the next ten companies theirs
+            rows = []
         asked = {c.domain: c.domain for c in candidates} | {_clean_domain(c.domain): c.domain for c in candidates}
         answers: dict[str, tuple[str, Optional[str]]] = {}
         for row in rows if isinstance(rows, list) else []:

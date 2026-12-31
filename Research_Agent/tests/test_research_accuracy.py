@@ -223,7 +223,7 @@ def test_a_figure_is_dated_by_its_own_wording(field, excerpt, expected):
 
 
 def test_disagreeing_headcounts_show_when_each_was_true():
-    this_year = date.today().year
+    this_year = recency.today_date().year      # the code's own clock (UTC), not the computer's
     subject = company(hiring_trends=f"The studio had 48 employees as of January {this_year}.")
     subject.employee_count = ProvenanceValue(value=87, source="model_reported", url="https://db.example/x")
     consistency.review(subject)

@@ -51,6 +51,7 @@ class Reading:
     found: search_provider.Found
     queries: list[str]
     made: list[str]
+    data: dict[str, Any] = field(default_factory=dict)     # the main answer, for _prove
 
 
 @dataclass
@@ -92,6 +93,14 @@ def hold(ctx: Any, reading: Reading, state: dict[str, Any]) -> bool:
     # When the company's own pages already settled its leaders, the reading is only asked who joined or left.
     state[KEY] = {"status": PENDING, **({} if "leadership" in reading.asked else {"changes_only": True})}
     return True
+
+
+def answered(ctx: Any, stage: str, data: dict[str, Any]) -> None:
+    """Keep the main answer beside the results held for it: the second reading's pages may prove more of it."""
+    held = _HELD.get((str(ctx.run_id or ""), ctx.company.domain))
+    for reading in held.readings if held else ():
+        if reading.stage == stage:
+            reading.data = data
 
 
 def forget(run_id: Optional[str]) -> None:
@@ -204,7 +213,7 @@ async def _read(company: Company, run_id: Optional[str], held: Optional[Held], d
                 if prompt is None:
                     continue
                 state["requests"] = int(state.get("requests") or 0) + 1
-                reply = await _ask(company, reading, prompt, pool, run_id, kept)
+                reply = await _ask(company, reading, prompt, given, pool, run_id, kept)
                 if reply["failed"]:
                     if (reply.get("result") or {}).get("reason") == "timeout":
                         state["unpriced_requests"] = int(state.get("unpriced_requests") or 0) + 1
@@ -213,6 +222,8 @@ async def _read(company: Company, run_id: Optional[str], held: Optional[Held], d
                 source = dataclasses.replace(source, queries=[], results=[
                     *everything, *(r for r in given if not any(r is x for x in everything))])
                 _apply(company, reply, source, run_id, listed="leadership" in reading.asked)
+                if proved := _prove(company, reading, source):
+                    details["proved"] = [*details.get("proved", []), *proved]
                 spent.dropped_values += source.dropped_values
                 spent.left_out += source.left_out
                 before = list(company.research_evidence)
@@ -224,18 +235,19 @@ async def _read(company: Company, run_id: Optional[str], held: Optional[Held], d
             search_provider.note(state, KEY, spent, opened)
         state.update(spent_usd=round(float(state.get("spent_usd") or 0) + spend.usd, 6),
                      search_queries=int(state.get("search_queries") or 0) + spend.queries)
-        details["usd"] = round(spend.usd + spent.usd, 6)
+        details["usd"] = round(spend.usd, 6)        # the meter counts the searches too
     return status
 
 
-async def _ask(company: Company, reading: Reading, prompt: str, pool: Any, run_id: Optional[str],
-               kept: Held) -> dict[str, Any]:
+async def _ask(company: Company, reading: Reading, prompt: str, given: list[search_provider.Result], pool: Any,
+               run_id: Optional[str], kept: Held) -> dict[str, Any]:
     """The same request, under the same name in the usage log, as when it is made during research."""
     from .discovery import research
 
     token = research._call_policy.set({
         "search": False, "reask": False, "thinking": "low", "json": True,
-        "max_output_tokens": search_provider.PEOPLE_OUTPUT_TOKENS})
+        "max_output_tokens": search_provider.PEOPLE_OUTPUT_TOKENS,
+        "sources": search_provider.numbered(given)})
     try:
         with operation(separate=True):
             return await research._fetch_stage(
@@ -309,6 +321,60 @@ def _apply(company: Company, reply: dict[str, Any], found: search_provider.Found
         recency.apply_changes(company, both["recent_changes"], supports=support["grounding_supports"],
                               redirects=support["grounding_redirects"])
     search_provider.label(company, found, evidence)
+
+
+def _prove(company: Company, reading: Reading, found: search_provider.Found) -> list[str]:
+    """Judge the main answer's other facts again now that the pages opened for people are here.
+
+    Made during research, this reading's pages count as sources for the whole answer. Made later, a fact only
+    they prove would stay on the model's word. Only such a fact is judged again, by the same rules, and only
+    its proof can change: one that would come out different is left as it is."""
+    from . import evidence_strength
+    from .discovery import research
+
+    open_ = [f for f in reading.asked if f not in ("leadership", "recent_changes")
+             and isinstance(company.research_outcomes.get(f), dict)
+             and company.research_outcomes[f].get("status") in _ACCEPTED
+             and company.research_outcomes[f].get("verification") == recovery.MODEL_REPORTED]
+    if not open_ or not reading.data:
+        return []
+    support = search_provider.grounding(company, reading.data, found)
+    if not support["grounding_available"]:
+        return []
+
+    def judge(target: Company, name: str) -> None:
+        # A value already accepted is never replaced, so the unproved one makes room first.
+        target.research_outcomes.pop(name, None)
+        attribute = research._PROVENANCE_OUTCOME_FIELDS.get(name)
+        if attribute and getattr(getattr(target, attribute, None), "source", None) == recovery.MODEL_REPORTED:
+            setattr(target, attribute, None)
+        target.research_evidence = [
+            i for i in target.research_evidence
+            if not (isinstance(i, dict) and i.get("field") == name and i.get("model_reported"))]
+        research._apply_firmographics(
+            target, reading.data, source="gemini_grounded_search", allowed_source_urls=support["grounding_urls"],
+            strict_response=True, grounding_supports=support["grounding_supports"],
+            grounding_redirects=support["grounding_redirects"], grounding_available=True,
+            searched_fields={name}, stage=reading.stage)
+
+    def said(target: Company, name: str) -> list[str]:
+        record = {"research_evidence": target.research_evidence, "research_outcomes": target.research_outcomes}
+        outcome = target.research_outcomes.get(name) or {}
+        values = evidence_strength._field_values(
+            outcome, evidence_strength._field_evidence(record, name, outcome), name)
+        return sorted({str(v).strip().lower() for v in values})
+
+    evidence, proved = list(company.research_evidence), []
+    for name in open_:
+        trial = company.model_copy(deep=True)
+        judge(trial, name)
+        outcome = trial.research_outcomes.get(name) or {}
+        if (outcome.get("status") in _ACCEPTED and outcome.get("verification") != recovery.MODEL_REPORTED
+                and said(trial, name) == said(company, name)):
+            judge(company, name)
+            proved.append(name)
+    search_provider.label(company, found, evidence)
+    return proved
 
 
 def _join_outcome(company: Company, before: Any) -> None:

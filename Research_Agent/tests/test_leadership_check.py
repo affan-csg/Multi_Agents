@@ -112,6 +112,15 @@ def test_after_a_restart_the_people_are_searched_for_again(monkeypatch):
     assert lc.record(company)["usd"] > 0
 
 
+def test_the_cost_of_the_reading_counts_each_search_once(monkeypatch):
+    company, _calls, _asked = held_back(monkeypatch)
+    lc._HELD.clear()        # the searches are made again, so the reading has some of its own
+    before = company.research_outcomes["_v2"]["spent_usd"]
+    assert settle(company) == "done"
+    state = company.research_outcomes["_v2"]
+    assert lc.record(company)["usd"] == pytest.approx(state["spent_usd"] - before)
+
+
 @pytest.mark.parametrize("extra", [
     person("Lee Park", "Chief Technology Officer", url="https://made-up.example.org/team"),
     person("Lee Park", "Chief Revenue Officer"), person("Max Roe", "President")])
@@ -144,6 +153,45 @@ def test_somebody_named_without_proof_is_accepted_once_a_result_states_it(monkey
     settle(company)
     assert ("Max Roe" in leaders(company)) is accepted
     assert waiting() == ([] if accepted else ["Max Roe"])
+
+
+PRODUCT = {"products": ["Tracker"], "products_source_url": TEAM, "products_excerpt": "Northwind offers Tracker"}
+
+
+@pytest.mark.parametrize("line, proved", [
+    ("Northwind offers Tracker to carriers.", True),
+    ("Northwind moved to a new office.", False),
+    ("Contoso offers Tracker to carriers.", None)])       # whatever the ordinary rules say of it
+def test_a_page_opened_for_people_proves_the_main_answers_other_facts_too(monkeypatch, line, proved):
+    """Made during research the page counts for the whole answer, so it does when it is read later."""
+    main, title, text = {**MAIN, **PRODUCT}, "Northwind team", f"{BOTH_LINE} {line}"
+    with monkeypatch.context() as at_once:
+        now, _calls, _asked = two_readings(at_once, main, MORE, body=exa((TEAM, title, text)))
+    expected = now.research_outcomes["products"].get("verification") != recovery.MODEL_REPORTED
+    assert proved is None or expected is proved
+
+    company, _calls, _asked = held_back(monkeypatch, main=main)
+    before = company.research_outcomes["products"]
+    assert before["status"] in lc._ACCEPTED and before["verification"] == recovery.MODEL_REPORTED
+    (reading,) = next(iter(lc._HELD.values())).readings
+    page = sp.Result(url=TEAM, title=title, text=text, kind=sp.PAGE_TEXT, provider="exa")
+    assert lc._prove(company, reading, sp.Found("hybrid", [], results=[page])) == (["products"] if expected else [])
+    (item,) = [i for i in company.research_evidence if i.get("field") == "products"]
+    after = company.research_outcomes["products"]
+    assert bool(item.get("model_reported")) is not expected and after["value"] == before["value"] == ["Tracker"]
+    assert (after.get("verification") != recovery.MODEL_REPORTED) is expected
+    assert expected or after == before
+
+
+def test_a_fact_that_would_come_out_different_is_left_as_it_is(monkeypatch):
+    company, _calls, _asked = held_back(monkeypatch, main={**MAIN, **PRODUCT})
+    (reading,) = next(iter(lc._HELD.values())).readings
+    reading.data = {**reading.data, "products": ["Tracker", "Planner"]}
+    before = company.model_dump_json()
+    page = sp.Result(url=TEAM, title="Northwind", text="Northwind offers its products Tracker and Planner.",
+                     kind=sp.PAGE_TEXT, provider="exa")
+    assert lc._prove(company, reading, sp.Found("hybrid", [], results=[page])) == []
+    assert company.model_dump_json() == before
 
 
 def test_nobody_is_added_when_leaders_were_not_asked_for(monkeypatch):

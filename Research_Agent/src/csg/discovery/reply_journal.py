@@ -112,7 +112,8 @@ class ReplyJournal:
             print(f"  [WARN] saved replies for {self.domain} could not be read: {type(exc).__name__}: {exc}")
         return None
 
-    def keep(self, stage: str, prompt: str, response: Any) -> None:
+    def keep(self, stage: str, prompt: str, response: Any, sources: Any = None) -> None:
+        """``sources``: what the numbers in the reply stand for, when it cites by number (csg/citations.py)."""
         try:
             saved = _dump(response)
             if saved is None:
@@ -121,6 +122,7 @@ class ReplyJournal:
             seq = len(entries) + 1
             entries.append({"seq": seq, "status": RECEIVED, "prompt_sha256": _digest(prompt),
                             "request_version": self.request_version, "response": saved,
+                            **({"sources": [url for url, _text in sources]} if sources else {}),
                             "received_at": datetime.now(timezone.utc).isoformat()})
             self._taken.add((stage, seq))
             self._write(stage, RECEIVED, entries)

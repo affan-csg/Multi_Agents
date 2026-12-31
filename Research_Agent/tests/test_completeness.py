@@ -202,7 +202,7 @@ def test_the_companys_page_decides_between_two_holders_of_an_office():
 
 def test_a_recent_dated_appointment_decides_when_the_site_is_silent(monkeypatch):
     c = company()
-    recent = date.today().replace(day=1).isoformat()
+    recent = recency.today_date().replace(day=1).isoformat()      # the code's own clock (UTC), not the computer's
     c.research_evidence = [leader("Old Hand", "CFO"), leader("New Face", "Chief Financial Officer", appointed=recent)]
     recency.resolve_offices(c)
     assert names(c) == {"New Face"}

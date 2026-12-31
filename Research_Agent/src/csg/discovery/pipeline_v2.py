@@ -40,7 +40,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Optional
 
-from .. import claim_matching, coverage, decision_makers, recency, research_fields
+from .. import citations, claim_matching, coverage, decision_makers, recency, research_fields
 from .. import geo_scope, jobs_first_monitor, refresh
 from ..diagnostics import log_event
 from ..models import Company
@@ -110,6 +110,7 @@ class Corpus:
     text: str
     urls: tuple[str, ...]
     sha: str
+    pages: tuple[tuple[str, str], ...] = ()     # (address, text as given), in the order of their numbers
 
     @property
     def readable(self) -> bool:
@@ -224,7 +225,8 @@ def _corpus(documents: Any, *, total: int, per_page: int, legal: int = 0) -> Cor
             break
     text = "\n\n".join(parts)
     body = "\n".join(line for part in parts for line in part.split("\n")[1:])
-    return Corpus(text=text, urls=tuple(urls), sha=hashlib.sha256(body.encode("utf-8")).hexdigest()[:32])
+    return Corpus(text=text, urls=tuple(urls), sha=hashlib.sha256(body.encode("utf-8")).hexdigest()[:32],
+                  pages=tuple(zip(urls, parts)))
 
 
 _EXTRACT_PROMPT = """You extract facts about the company with domain "{domain}" (name: {name}).
@@ -255,9 +257,10 @@ def extraction_prompt(company: Company, name: str, fields: tuple[str, ...], corp
 
     schema = ",\n".join(part for part in (
         research._core_schema(fields), research_fields.schema_lines(fields).lstrip(",\n")) if part)
-    return _EXTRACT_PROMPT.format(
+    text = citations.by_number(_EXTRACT_PROMPT.format(
         domain=company.domain, name=name, schema=schema,
-        field_rules=research._field_rules_text(fields), corpus=corpus.text)
+        field_rules=research._field_rules_text(fields), corpus="{corpus}"))
+    return text.replace("{corpus}", corpus.text, 1)
 
 
 # --- what is still open -------------------------------------------------------------------
@@ -426,7 +429,7 @@ def accept_answer(company: Company, answer: dict[str, Any]) -> None:
 async def run(ctx: Context) -> None:
     """Research one company. Values taken on the model's word are held by the caller's
     ``recovery.hold_model_reported`` until every page check is done."""
-    from .. import leadership_check, recovery, search_provider
+    from .. import leadership_check, recovery, search_provider, site_answers
     from . import research
 
     company, cap = ctx.company, limits()
@@ -439,6 +442,7 @@ async def run(ctx: Context) -> None:
         "pending": list(previous.get("pending") or []) if resuming else [],
         "corpus_sha": previous.get("corpus_sha"), "extracted_at": previous.get("extracted_at"),
         "asked": list(previous.get("asked") or []) if resuming else [],
+        **({"from_site": list(previous["from_site"])} if resuming and previous.get("from_site") else {}),
         "ungrounded": bool(previous.get("ungrounded")) if resuming else False,
     }
     if previous.get(leadership_check.KEY):      # what an earlier run left out is still owed
@@ -525,6 +529,7 @@ async def run(ctx: Context) -> None:
                     data = search_provider.only_cited(search_provider.add_people(reply["data"], named), found, company)
                     data = search_provider.leave_out_former(company, data, found)
                     search_provider.note_headcounts(company, found)
+                    leadership_check.answered(ctx, stage, data)
                     reply = {**reply, "data": data, "trace": None,
                              **search_provider.grounding(company, data, found)}
                 fetched.clear()
@@ -595,9 +600,13 @@ async def run(ctx: Context) -> None:
             if await ask("extract", fields, extraction_prompt(company, ctx.name, fields, corpus), {
                 "search": False, "reask": False, "thinking": "low",
                 "max_output_tokens": int(cap["extract_output_tokens"]), "json": True,
+                "sources": citations.sources(corpus.pages),
             }, retry=False) and not refreshing:
                 state["corpus_sha"] = corpus.sha
                 state["extracted_at"] = datetime.now(timezone.utc).isoformat()
+            if "extract" in state["done"] and site_answers.enabled():
+                state["from_site"] = list(site_answers.keep(
+                    company, state["pending"][-1]["data"], ctx.documents, asked=searching, run_id=ctx.run_id))
 
         # 1b. Jobs first (optional): a company that cannot reach Tier C is not searched.
         searched = any(stage in state["done"] for stage in ("search", "search_b", "recover"))
@@ -618,12 +627,13 @@ async def run(ctx: Context) -> None:
                 note, block, budget_line(queries), research._stage_context(company, "search")) if part)
             return research._render_gap_prompt(company.domain, ctx.name, asked, context)
 
-        async def read_people(stage: str, prompt: str) -> dict[str, Any]:
+        async def read_people(stage: str, prompt: str, given: list[Any]) -> dict[str, Any]:
             """Who leads the company, asked on its own (search_provider.people_prompt). An extra: without an
             answer the stage is what it would have been."""
             token = research._call_policy.set({
                 "search": False, "reask": False, "thinking": "low", "json": True,
-                "max_output_tokens": search_provider.PEOPLE_OUTPUT_TOKENS})
+                "max_output_tokens": search_provider.PEOPLE_OUTPUT_TOKENS,
+                "sources": search_provider.numbered(given)})
             try:
                 with operation(separate=True):   # its own request in the usage log, not a retry of the stage
                     reply = await research._fetch_stage(
@@ -696,13 +706,14 @@ async def run(ctx: Context) -> None:
                         prompt, given = search_provider.people_prompt(
                             company, ctx.name, asked, dataclasses.replace(found, results=everything), texts, needed, first)
                         requests += 1
-                        read[0] = await read_people(stage, prompt)
+                        read[0] = await read_people(stage, prompt, given)
                         found.results += [r for r in given if not any(r is x for x in found.results)]
                         return read[0]
 
                     done = await ask(stage, asked, text, {
                         "search": False, "reask": False, "thinking": "low", "json": True,
                         "max_output_tokens": int(cap["extract_output_tokens"]),
+                        "sources": search_provider.numbered(found.results),
                     }, retry=stage != "recover", found=found, reader=reader, people=people if who and not later else None)
             search_provider.note(state, stage, found, opened)
             if done is not None:
@@ -732,7 +743,8 @@ async def run(ctx: Context) -> None:
         if gate.get("limited"):
             state["skipped"].append({"stage": "search", "why": "jobs_first_" + gate["reason"]})
         elif corpus.readable:
-            await search("search", search_fields(company, searching, limit, has_careers_page=has_careers_page),
+            wanted_now = tuple(f for f in searching if f not in (state.get("from_site") or ()))
+            await search("search", search_fields(company, wanted_now, limit, has_careers_page=has_careers_page),
                          queries, questions=not refreshing)
         else:
             # Nothing to read: the two halves get their own searches.

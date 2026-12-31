@@ -156,10 +156,10 @@ export interface RunResult {
   discovery_error?: string | null;
   /** Candidates left out before research because they were already researched. */
   excluded_before_discovery?: ExcludedBeforeDiscovery;
-  /** Companies left out before research because of where they are headquartered, and what says so. */
   /** Companies only research itself placed outside the region: not counted toward the target, replaced while the
    *  search still found others, and kept for their own region. */
   outside_after_research?: { domain: string; name?: string | null; reason?: string }[];
+  /** Companies left out before research because of where they are headquartered, and what says so. */
   left_out_by_location?: { domain: string; name?: string | null; reason?: string; url?: string; excerpt?: string; basis?: string }[];
   /** Eligible companies that matched a stored company with no known state. */
   unlocated_matches?: number;

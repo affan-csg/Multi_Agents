@@ -41,7 +41,7 @@ from typing import Any, Callable, Iterable, Iterator, Optional
 import httpx
 
 from . import claim_matching as cm
-from . import consistency, coverage, decision_makers, page_confirmation, recency, research_fields, titles
+from . import citations, consistency, coverage, decision_makers, page_confirmation, recency, research_fields, titles
 from .aliases import stored_aliases
 from .diagnostics import log_event
 from .models import Company
@@ -700,6 +700,11 @@ def results_text(results: list[Result], limit: int = PROMPT_CHARS) -> tuple[str,
     return "\n\n".join(parts), given
 
 
+def numbered(given: Iterable[Result]) -> Optional[list[tuple[str, str]]]:
+    """What the numbers of ``results_text`` stand for, when the answer cites by number (csg/citations.py)."""
+    return citations.sources((r.url, f"{r.title}\n{r.shown}") for r in given)
+
+
 # Written for a model that searches role by role, these ask for about ten offices and for leaders as
 # "changes". Read from results that already name everyone, they left most people out.
 _WHO_HOLDS = re.compile(r"Who currently holds these roles at .*?\?.*?Report each person found as an \"executive\" change\.", re.S)
@@ -737,7 +742,7 @@ def prompt(company: Company, name: str, asked: tuple[str, ...], found: Found, ch
         schema=schema, field_rules=research._field_rules_text(asked), results="{results}")
     if found.provider == HYBRID:
         text = _ask_for_everyone(text, asked, name)
-    return text.replace("{results}", shown or "(no results)", 1)
+    return citations.by_number(text).replace("{results}", shown or "(no results)", 1)
 
 
 # A request that asks for thirty fields leaves out people the results name. The hybrid therefore reads the
@@ -797,7 +802,7 @@ def people_prompt(company: Company, name: str, asked: tuple[str, ...], found: Fo
     text = _PEOPLE_PROMPT.format(names=coverage.names_line(company), today=recency.today_date(None).isoformat(),
                                  schema=schema, who=who, name=name, results="{results}",
                                  first=decision_makers.questions(needed, name))
-    return text.replace("{results}", shown, 1), given
+    return citations.by_number(text).replace("{results}", shown, 1), given
 
 
 def add_people(data: Any, people: Any) -> dict[str, Any]:
