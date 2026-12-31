@@ -22,7 +22,7 @@ from ..gemini_queue import GeminiQuotaBlocked, GeminiRetryLater, generate_conten
 from ..http import Fetcher
 from ..usage_tracker import gemini_token_details, is_deadline_exceeded, operation, repeating, track
 from .. import cost_controls, model_guard
-from . import pipeline_v2
+from . import grounding_trace, pipeline_v2
 
 # Domains we never want to discover (job boards, social media, etc.)
 _BLACKLIST_DOMAINS = {
@@ -203,33 +203,35 @@ class WebSearchProvider(DiscoveryProvider):
     _NETWORK_RETRIES = 2
     _NETWORK_RETRY_DELAY = 3.0
 
-    def _generate(self, prompt: str):
+    def _generate(self, prompt: str, *, kind: str = "discovery_search"):
         """One generate_content call, rotating through the key pool on daily
         quota exhaustion and retrying the same key on transient network
         errors. Raises the last error if every key is exhausted, every
         network retry is spent, or no pool is configured."""
         from .gemini_keys import make_gemini_client
 
-        contents = (prompt + '\n\nReturn ONLY a valid JSON array like: '
-                    '[{"name": "CompanyName", "domain": "company.com", "headquarters": "City, State"}, ...]')
-        if pipeline_v2.enabled():
-            contents += "\n\n" + pipeline_v2.discovery_rule()
-        elif budget := cost_controls.search_budget_rule("discovery"):
-            contents += "\n\n" + budget
+        contents = prompt
+        if kind == "discovery_search":      # the headquarters question carries its own shape and search budget
+            contents += ('\n\nReturn ONLY a valid JSON array like: '
+                         '[{"name": "CompanyName", "domain": "company.com", "headquarters": "City, State"}, ...]')
+            if pipeline_v2.enabled():
+                contents += "\n\n" + pipeline_v2.discovery_rule()
+            elif budget := cost_controls.search_budget_rule("discovery"):
+                contents += "\n\n" + budget
         config = {"temperature": 0.3, "tools": [{"google_search": {}}]}
         if cap := cost_controls.max_output_tokens():
             config["max_output_tokens"] = cap
 
         def call(key: str):
             client = make_gemini_client(key)
-            with track("gemini", "discovery_search", run_id=self.run_id,
-                       model=_GEMINI_MODEL, stage="discovery", prompt=contents) as u:
+            with track("gemini", kind, run_id=self.run_id, model=_GEMINI_MODEL,
+                       stage="discovery" if kind == "discovery_search" else kind, prompt=contents) as u:
                 model_guard.enforce(_GEMINI_MODEL, where="web_search.discovery")
                 response = generate_content(
                     lambda: client.models.generate_content(
                         model=_GEMINI_MODEL, contents=contents, config=config,
                     ),
-                    call_kind="discovery_search", run_id=self.run_id,
+                    call_kind=kind, run_id=self.run_id,
                 )
                 u.record_response_meta(response)
                 return response
@@ -263,6 +265,33 @@ class WebSearchProvider(DiscoveryProvider):
         for attempt in self._pool.attempts():
             return call_with_network_retry(attempt.key)
         raise DiscoveryError(self._pool.exhausted_message())
+
+    async def locate(self, candidates: Sequence[CompanyCandidate]) -> dict[str, tuple[str, Optional[str]]]:
+        """Where a few companies are headquartered, in one grounded question (``hq_lookup``, only when no cheaper
+        search can answer). domain -> (headquarters as stated, its source). An answer made without searching is
+        the model's memory and is not used."""
+        listed = "\n".join(f"- {c.name or c.domain} ({c.domain})" for c in candidates)
+        response = self._generate(
+            "For each company below, search for where its own headquarters is today. Match the company by its web"
+            " address, not only its name. A branch office, a former headquarters, a remote team or a registered agent"
+            " is not a headquarters. Leave a company out when no source states it. Run at most one search query for"
+            f" each company.\n\n{listed}\n\nReturn ONLY a valid JSON array, no prose: "
+            '[{"domain": "company.com", "headquarters": "City, State, Country", "source_url": "https://..."}]',
+            kind="hq_check")
+        if not grounding_trace.build(response, "").get("sources"):
+            return {}
+        found = re.search(r"\[.*\]", response.text or "", re.DOTALL)
+        rows = json.loads(found.group(0)) if found else []
+        asked = {c.domain: c.domain for c in candidates} | {_clean_domain(c.domain): c.domain for c in candidates}
+        answers: dict[str, tuple[str, Optional[str]]] = {}
+        for row in rows if isinstance(rows, list) else []:
+            if not isinstance(row, dict):
+                continue
+            domain, stated = asked.get(_clean_domain(str(row.get("domain") or ""))), _stated_headquarters(row)
+            if domain and stated:
+                url = str(row.get("source_url") or "")
+                answers[domain] = (stated, url if url.startswith(("http://", "https://")) else None)
+        return answers
 
     async def discover(self, region: str, limit: int = 100, *, round_index: int = 0,
                        exclude: Optional[Sequence[tuple[str, str]]] = None) -> List[CompanyCandidate]:

@@ -63,6 +63,9 @@ export interface ExcludedBeforeDiscovery {
   /** Headquartered outside the states this run covers, by its own site or its stored research; named in
    *  `left_out_by_location`. It stays available to a run of its own region. */
   out_of_region?: number;
+  /** Nothing could confirm a headquarters in the run's states, on its own site or in a look-up; also named in
+   *  `left_out_by_location` (basis "unconfirmed"). Nothing is stored for it, so a later run may find it again. */
+  headquarters_unconfirmed?: number;
   /** Qualified in any earlier run, suppressed or disqualified. */
   settled?: number;
 }
@@ -154,6 +157,9 @@ export interface RunResult {
   /** Candidates left out before research because they were already researched. */
   excluded_before_discovery?: ExcludedBeforeDiscovery;
   /** Companies left out before research because of where they are headquartered, and what says so. */
+  /** Companies only research itself placed outside the region: not counted toward the target, replaced while the
+   *  search still found others, and kept for their own region. */
+  outside_after_research?: { domain: string; name?: string | null; reason?: string }[];
   left_out_by_location?: { domain: string; name?: string | null; reason?: string; url?: string; excerpt?: string; basis?: string }[];
   /** Eligible companies that matched a stored company with no known state. */
   unlocated_matches?: number;

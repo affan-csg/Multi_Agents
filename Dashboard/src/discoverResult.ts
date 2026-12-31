@@ -86,8 +86,11 @@ export function describeDiscoveryTarget(run: Partial<RunResult>): { parts: strin
   const rounds = run.discovery_rounds ?? 0;
   const searches = `${plural(rounds, "search", "searches")}`;
   let headline = `Found ${found} of ${target} requested new ${target === 1 ? "company" : "companies"}`;
-  if (reason === "target_reached" || short === 0) {
+  if (short === 0) {
     headline += " (target reached)";
+  } else if (reason === "target_reached") {
+    // Research placed them outside the region, or found them to be companies already held.
+    headline += `; ${short} left the count during research: outside the region, or already known`;
   } else if (reason === "exhausted") {
     headline += `; discovery exhausted${where}: ${searches} in a row stopped finding new eligible companies (${short} short)`;
   } else if (reason === "round_limit") {
@@ -106,7 +109,7 @@ export function describeDiscoveryTarget(run: Partial<RunResult>): { parts: strin
   const region = skipped.researched_in_region ?? 0;
   const sameBatch = skipped.same_company_in_batch ?? 0;
   const settled = skipped.settled ?? 0;
-  const outOfRegion = skipped.out_of_region ?? 0;
+  const outOfRegion = (skipped.out_of_region ?? 0) + (skipped.headquarters_unconfirmed ?? 0);
   const left: string[] = [];
   if (state) left.push(`${state} already researched in this state`);
   if (sameSearch) left.push(`${sameSearch} already found by this region's search with no known state`);
@@ -119,6 +122,12 @@ export function describeDiscoveryTarget(run: Partial<RunResult>): { parts: strin
     const named = placed.slice(0, 5).map((c) => (c.reason ? `${c.domain} (${c.reason})` : c.domain)).join("; ");
     const more = named && outOfRegion > 5 ? `; and ${outOfRegion - 5} more` : "";
     parts.push(`${plural(outOfRegion, "company", "companies")} left out before research because of location${named ? `: ${named}${more}` : ""}`);
+  }
+  const after = run.outside_after_research ?? [];
+  if (after.length) {
+    const named = after.slice(0, 5).map((c) => (c.reason ? `${c.domain} (${c.reason})` : c.domain)).join("; ");
+    const more = after.length > 5 ? `; and ${after.length - 5} more` : "";
+    parts.push(`${plural(after.length, "company", "companies")} found by research to be outside the region, not counted and kept for ${after.length === 1 ? "its" : "their"} own region: ${named}${more}`);
   }
   if (run.unlocated_matches) {
     parts.push(`${plural(run.unlocated_matches, "company", "companies")} matched a stored company with no known state and stayed eligible`);

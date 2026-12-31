@@ -1583,23 +1583,37 @@ def get_qualifications(conn: SupabaseConn, run_id: str) -> dict[str, dict[str, A
     return {r["domain"]: r for r in rows}
 
 
-def settled_domains(conn: SupabaseConn, domains: list[str]) -> set[str]:
+# How scoring words a disqualification that rests only on the openings it saw that day. Staffing competitors and
+# companies of the wrong size are worded otherwise: those reasons hold in every region.
+OPENINGS_DISQUALIFICATIONS = ("no reqs in enabled practice areas", "no US presence detected")
+
+
+def settled_domains(conn: SupabaseConn, domains: list[str], away: Iterable[str] = ()) -> set[str]:
     """Of `domains`, those a later run must NOT pick up again: already
     successfully qualified in ANY run, or terminal (suppressed/disqualified,
     or on the suppression list). Merely discovered/scored/errored companies
     are not settled -- they never won a top-N slot and stay eligible.
+
+    ``away`` names those only a run of another region has judged (``RunScope.found_away_from_home``). Disqualified
+    there for the openings of that day alone, a company is not settled for its own region, which reads its openings
+    again; qualified or suppressed it is settled everywhere, since it may already have been written to.
 
     Looked up in bounded batches, so neither the request nor the answer can
     reach a server row cap."""
     if not domains:
         return set()
     settled: set[str] = set()
+    away = set(away)
     for i in range(0, len(domains), _LOOKUP_CHUNK):
         in_list = f"in.({','.join(domains[i:i + _LOOKUP_CHUNK])})"
         settled |= {r["domain"] for r in conn.select("qualifications", domain=in_list, select="domain")}
-        for r in conn.select("companies", domain=in_list, select="domain,status"):
-            if r.get("status") in ("suppressed", "disqualified"):
-                settled.add(r["domain"])
+        for r in conn.select("companies", domain=in_list, select="domain,status,dq_reason"):
+            if r.get("status") not in ("suppressed", "disqualified"):
+                continue
+            if (r["status"] == "disqualified" and r["domain"] in away
+                    and str(r.get("dq_reason") or "").startswith(OPENINGS_DISQUALIFICATIONS)):
+                continue
+            settled.add(r["domain"])
     settled |= set(domains) & load_suppression(conn)
     return settled
 

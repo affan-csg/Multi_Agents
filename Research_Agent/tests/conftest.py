@@ -27,16 +27,10 @@ def offline_site_screen(monkeypatch):
     monkeypatch.setattr(site_screen, "screen", screen)
 
 
-# The free headquarters check reads the company's own pages: only with a test's own fetcher.
+# The headquarters check reads the company's own pages and then searches: off unless a test turns it on with fakes.
 @pytest.fixture(autouse=True)
-def offline_hq_screen(monkeypatch):
-    from csg import hq_screen
-    real = hq_screen.screen
-
-    async def screen(candidates, scope, fetcher=None):
-        return await real(candidates, scope, fetcher) if fetcher is not None else {}
-
-    monkeypatch.setattr(hq_screen, "screen", screen)
+def offline_hq_check(monkeypatch):
+    monkeypatch.setenv("RESEARCH_DISCOVERY_CHECK_HQ", "false")
 
 
 # --- ATS detection retry delay -----------------------------------------------

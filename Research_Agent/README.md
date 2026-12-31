@@ -548,12 +548,12 @@ in the meantime):
 | A candidate matches a stored company that is... | Result |
 |---|---|
 | scored under this same run id, named for this run on the saved company (`research_outcomes._run_claims`; no job needed), or already researched by this run's job (an `enrich:` checkpoint) | kept (a resume or re-run of the run; a worker that stopped before scoring loses nothing) |
-| qualified in any run, suppressed, or disqualified | left out, in every state |
+| qualified in any run, suppressed, or disqualified | left out, in every state (disqualified by a region that does not cover its state, only for the openings of that day: free for its own region, which reads them again) |
 | in a state this run covers (qualified or not) | left out: `researched_in_state` |
 | in a state this run covers, but only ever found by a region that does not cover that state, so never considered at home | eligible; stored research is reused |
 | of no known state, and this same region's search already surfaced it | left out: `same_search_unlocated` |
 | found by this run's own region, wherever its headquarters is (another state, outside the US) | left out: `researched_in_region` |
-| found by another region, with a headquarters outside this run's states | left out: `out_of_region` (its site is read again first when the stored headquarters is over a year old or low-confidence) |
+| found by another region, with a headquarters outside this run's states | left out: `out_of_region` (its site is read again first when the stored headquarters is over a year old or low-confidence, and one over a year old is also looked up) |
 | of no known state, found under another region (or none) | eligible again; counted as `unlocated_matches` |
 
 A region is never researched twice for one company, whatever its headquarters
@@ -573,12 +573,40 @@ model, no cost):
 | the site says its headquarters is in the region | kept, researched first |
 | the site says its headquarters is elsewhere | left out: `out_of_region`, with the page and sentence in `left_out_by_location` |
 | the site shows an address elsewhere that matches the headquarters the search named, and none in the region | left out: `out_of_region` |
-| only the search places it elsewhere | held back; researched only if the run would otherwise end short |
-| nothing says, or the site cannot be read | kept; research decides, as before |
+| nothing settles it, or the site cannot be read | looked up before any research |
 
-A company left out does not use up the requested number. An office in the region
-is not a headquarters there. A region with no configured states excludes nobody.
-`RESEARCH_DISCOVERY_CHECK_HQ=false` turns off the site check.
+**The look-up** ([hq_lookup.py](src/csg/hq_lookup.py)) costs a fraction of a cent: one
+Serper search ($0.001), then one Exa search ($0.007) only if that settles nothing
+(both only when `RESEARCH_SEARCH_PROVIDER` lets research use them). The returned
+sentences are read by code; a source counts only when it can be tied to this company's
+web address or full name, and publishers that disagree settle nothing. Companies
+neither could answer for are put to Google ten at a time. Only as many are looked up as
+the target still needs. In the usage log these requests have the stage `hq_check`.
+
+| After the look-up | Result |
+|---|---|
+| a source places the headquarters in the region | kept |
+| sources place it elsewhere | left out: `out_of_region`, with the source and sentence (one directory alone does not outweigh an address in the region on the company's own site) |
+| still unsettled; discovery named a headquarters in the region, or the only address on its site is there, and nothing points elsewhere | kept |
+| still unsettled, anything else | left out: `headquarters_unconfirmed`; nothing is stored, so a later run may find it again |
+
+A company left out does not use up the requested number: searching goes on until
+others fill it, and a round that brought only companies from elsewhere does not count
+as the region running out (`RESEARCH_DISCOVERY_MAX_ROUNDS` still ends it).
+
+**One that only research places outside is replaced too.** It is saved and scored with
+its research for its own region, marked for this run, listed in
+`outside_after_research`, and not counted. The same search then goes on for the number
+still missing: first the companies it had left over (V2, no new search), then the
+rounds it has not used. Only the new companies are researched, and the same is done
+again if one of them is outside too, or turns out to be a company already held. The run
+ends short only when the search stops for one of its usual reasons, or at the spending
+limit. Every step is saved, so a restart repeats no search and no research. A resume of
+stalled companies (`resume_stalled`) marks but does not replace.
+
+An office in the region is not a headquarters there. A region with no
+configured states excludes nobody. `RESEARCH_DISCOVERY_CHECK_HQ=false` turns off both
+the site check and the look-up.
 
 **Reused research is refreshed only where it is out of date**
 ([refresh.py](src/csg/refresh.py)). Each accepted value has an age limit (who and
@@ -643,7 +671,8 @@ The companies are found from the run's name on each saved company, not from job 
 **Result fields:** `discovery_target`, `eligible_found`, `discovery_shortfall`,
 `discovery_rounds`, `discovery_stop_reason` (`target_reached`, `exhausted`,
 `round_limit`, `provider_error`, `no_results`, `single_pass`),
-`discovery_exhausted`, `excluded_before_discovery`, `unlocated_matches`. The
+`discovery_exhausted`, `excluded_before_discovery`, `outside_after_research`,
+`unlocated_matches`. The
 Dashboard and `csg discover` show found-versus-requested and why it stopped.
 
 **Reading the database.** Every full-table read goes through `db.select_all`,

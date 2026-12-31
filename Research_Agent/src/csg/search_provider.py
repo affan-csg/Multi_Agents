@@ -421,19 +421,19 @@ def _retry_after(response: httpx.Response) -> float:
 
 
 async def _ask(client: httpx.AsyncClient, provider: str, query: str, *, domain: str,
-               run_id: Optional[str]) -> tuple[list[Result], float]:
+               run_id: Optional[str], stage: str = "research_search") -> tuple[list[Result], float]:
     """One search, asked once more after a throttle, an outage or a lost connection. Each search is a request of
     its own in the usage log, and only its second attempt is a retry."""
     with operation(separate=True):
-        return await _attempts(client, provider, query, domain=domain, run_id=run_id)
+        return await _attempts(client, provider, query, domain=domain, run_id=run_id, stage=stage)
 
 
 async def _attempts(client: httpx.AsyncClient, provider: str, query: str, *, domain: str,
-                    run_id: Optional[str]) -> tuple[list[Result], float]:
+                    run_id: Optional[str], stage: str) -> tuple[list[Result], float]:
     url, headers, payload = _request(provider, query)
     for attempt in (1, 2):
         wait = 1.5
-        with track(provider, "web_search", run_id=run_id, domain=domain, stage="research_search",
+        with track(provider, "web_search", run_id=run_id, domain=domain, stage=stage,
                    attempt_no=attempt) as usage:
             usage.retry_count = attempt - 1
             try:
@@ -530,7 +530,7 @@ def _add_people(result: Result) -> None:
 
 
 async def find(company: Company, provider: str, queries: list[str], *, run_id: Optional[str] = None,
-               client: Any = None) -> Found:
+               client: Any = None, stage: str = "research_search") -> Found:
     """Run the searches. Never raises: what went wrong is on the result."""
     running = _TRIAL.get()
     if running is not None:
@@ -553,7 +553,7 @@ async def find(company: Company, provider: str, queries: list[str], *, run_id: O
             if by in refused:       # a refused key is not tried once for every query
                 return ProviderError("not sent", refused=True)
             try:
-                results, cost = await _ask(client, by, query, domain=company.domain, run_id=run_id)
+                results, cost = await _ask(client, by, query, domain=company.domain, run_id=run_id, stage=stage)
             except ProviderError as exc:
                 if exc.refused:
                     refused.add(by)

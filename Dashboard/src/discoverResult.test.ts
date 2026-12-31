@@ -167,6 +167,20 @@ describe("discovery found-versus-requested", () => {
     expect(text).toContain("c4.com");
     expect(text).not.toContain("c5.com");
     expect(text).toContain("; and 2 more");
+    // One nothing could place in the region is counted and named with them.
+    const unsure = describeDiscoveryTarget({
+      ...run, excluded_before_discovery: { out_of_region: 1, headquarters_unconfirmed: 1 },
+      left_out_by_location: [{ domain: "a.com", reason }, { domain: "b.com", reason: "headquarters not confirmed" }],
+    }).parts.join(" ");
+    expect(unsure).toContain("2 companies left out before research because of location");
+    expect(unsure).toContain("b.com (headquarters not confirmed)");
+    // One research itself placed elsewhere does not count, and the headline says so.
+    expect(describeDiscoveryTarget({ ...run, eligible_found: 9 }).parts[0]).toContain(
+      "Found 9 of 10 requested new companies; 1 left the count during research");
+    // Replaced, the target is met; the company is still named, with the reason.
+    const replaced = describeDiscoveryTarget({ ...run, outside_after_research: [{ domain: "far.com", reason }] }).parts.join(" ");
+    expect(replaced).toContain("(target reached)");
+    expect(replaced).toContain(`1 company found by research to be outside the region, not counted and kept for its own region: far.com (${reason})`);
     // A run saved before the names were kept still shows the count.
     expect(describeDiscoveryTarget(run).parts).toContain("7 companies left out before research because of location");
   });

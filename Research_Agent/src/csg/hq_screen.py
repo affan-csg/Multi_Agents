@@ -7,8 +7,8 @@ reader research uses. No model and no search is involved.
 
 * ``inside``   the site says its headquarters is in a state the run covers;
 * ``outside``  the site itself says it is headquartered somewhere else. Only this leaves a company out;
-* ``unknown``  the site does not say, cannot be read, or contradicts itself. The company stays eligible and
-               research decides, as before.
+* ``unknown``  the site does not say, cannot be read, or contradicts itself. It is then looked up for about a
+               tenth of a cent before anything else is paid for it (``hq_lookup``).
 
 What counts as saying so is strict in one direction only. "Outside" needs a sentence or a labelled address naming
 the headquarters (never an office, a regional headquarters, a former one, or a page the reader could not open),
@@ -16,8 +16,8 @@ or a weaker statement (a postal address, an address in the page's structured dat
 agrees with the headquarters the search named independently, on a site that shows no address inside the region.
 A headquarters stated inside the region keeps the company whatever else is said.
 
-``rank`` orders what is left, so the companies most likely to be in the region are researched first and one the
-search itself places elsewhere, unconfirmed, only when the others run out.
+``rank`` orders what is left, so the companies most likely to be in the region are looked up and researched first
+and one the search itself places elsewhere last.
 """
 
 from __future__ import annotations
@@ -60,7 +60,8 @@ class Verdict:
     reason: str = ""                 # why it is outside, in the words every list uses
     url: Optional[str] = None
     excerpt: Optional[str] = None
-    basis: str = ""                  # "own_site" | "own_site_and_search" | "stored_research"
+    basis: str = ""                  # "own_site" | "own_site_and_search" | "stored_research" | "search_sources" | "unconfirmed"
+    printed: str = ""                # UNKNOWN only: whether every address the site shows is INSIDE or OUTSIDE the run
 
     def as_dict(self) -> dict[str, Any]:
         return {k: v for k, v in asdict(self).items() if v}
@@ -204,7 +205,8 @@ def judge(said: list[_Said], scope: RunScope, claim: Optional[str]) -> Verdict:
                     same_city and one.strong and one.where.kind == "unlocated"):
                 return Verdict(OUTSIDE, geo_scope.describe_outside(scope, searched) or "", one.url, one.excerpt,
                                "own_site_and_search")
-    return _UNKNOWN
+    shown = {INSIDE if scope.covers(one.where) else OUTSIDE for one in said if one.where.kind != "unlocated"}
+    return Verdict(UNKNOWN, printed=shown.pop()) if len(shown) == 1 else _UNKNOWN
 
 
 async def _check(fetcher: Any, candidate: Any, scope: RunScope) -> Verdict:
@@ -280,7 +282,7 @@ CONFIRMED, LIKELY, OPEN, DOUBTFUL = range(4)
 
 def rank(candidate: Any, verdict: Optional[Verdict], scope: RunScope) -> int:
     """Confirmed in the region, then named there by the search, then nothing known, then named elsewhere by the
-    search but not confirmed (``DOUBTFUL``: researched only when the others run out)."""
+    search but not confirmed (``DOUBTFUL``)."""
     if verdict is not None and verdict.place == INSIDE:
         return CONFIRMED
     if not scope.states:

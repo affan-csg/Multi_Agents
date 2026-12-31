@@ -14,7 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from csg import discover, geo_scope, hq_screen
+from csg import discover, geo_scope, hq_screen, search_provider
 from csg.config import load_config
 from csg.discovery import exclusion, web_search
 from csg.discovery.base import CompanyCandidate
@@ -25,6 +25,11 @@ from pg_fake import FakeConn
 CFG = load_config()
 GA = geo_scope.run_scope(CFG, "GA")
 REAL_SCREEN = hq_screen.screen
+
+
+@pytest.fixture(autouse=True)
+def checking(monkeypatch):
+    monkeypatch.setenv("RESEARCH_DISCOVERY_CHECK_HQ", "true")
 
 
 class Sites:
@@ -188,6 +193,8 @@ def test_the_command_line_names_a_company_left_out_for_its_location_and_never_ca
     text = " ".join(cli._discovery_target_lines(stats))
     assert "because of location: 1: zinnia.com (headquartered in Connecticut)" in text
     assert "already researched" not in text
+    stats.outside_after_research = [{"domain": "far.com", "reason": "headquartered in Ohio"}]
+    assert "kept for their own region: 1: far.com (headquartered in Ohio)" in " ".join(cli._discovery_target_lines(stats))
 
 
 def test_a_site_that_cannot_be_read_is_unknown_and_robots_is_respected():
@@ -254,8 +261,28 @@ def test_the_region_searched_is_never_taken_as_the_companys_location():
 
 # --- the search loop -------------------------------------------------------------------------------
 
-def search(monkeypatch, rounds, sites, *, region="GA", limit=10, stored=(), partial=None, saves=None, surplus=(), v2=False):
-    """One discovery over ``rounds`` of answers. Returns (domains to research, stats, searches made)."""
+class NoClient:
+    """Stands for the HTTP client the look-up shares: building a real one takes most of a second."""
+
+    async def aclose(self):
+        pass
+
+
+def search(monkeypatch, rounds, sites, *, region="GA", limit=10, stored=(), partial=None, saves=None, surplus=(), v2=False,
+           says=None, asked=None):
+    """One discovery over ``rounds`` of answers. Returns (domains to research, stats, searches made). ``says`` is
+    what a profile page found by the look-up states for a domain; ``asked`` collects the look-ups made."""
+    async def find(company, provider, queries, **kw):
+        if asked is not None:
+            asked.append((company.domain, provider))
+        line = (says or {}).get(company.domain)
+        slug = company.domain.split(".")[0]
+        return search_provider.Found(provider=provider, queries=list(queries), results=[search_provider.Result(
+            url=f"https://www.linkedin.com/company/{slug}", title=company.name, text=line, shown=line)] if line else [])
+
+    monkeypatch.setattr(search_provider, "choice", lambda: ("hybrid", None))
+    monkeypatch.setattr(search_provider, "find", find)
+    monkeypatch.setattr(search_provider, "new_client", NoClient)
     if v2:
         monkeypatch.setenv("RESEARCH_PIPELINE", "v2")
     calls = []
@@ -306,20 +333,86 @@ def test_out_of_state_companies_never_use_up_the_target(monkeypatch):
     assert stats.as_dict()["left_out_by_location"] == stats.left_out_by_location
 
 
-def test_confirmed_companies_come_before_claimed_ones_and_those_before_unknown(monkeypatch):
-    kept, _, _ = search(monkeypatch, [[found("silent.com"), found("silent2.com", headquarters="Macon, GA"), found("in1.com")]],
-                        SITES, limit=3)
-    assert kept == ["in1.com", "silent2.com", "silent.com"]
+UNCONFIRMED = "headquarters not confirmed in the states this run covers"
+
+
+def test_confirmed_companies_come_before_claimed_ones_and_an_unknown_one_is_not_researched(monkeypatch):
+    kept, stats, _ = search(monkeypatch, [[found("silent.com"), found("silent2.com", headquarters="Macon, GA"), found("in1.com")]],
+                            SITES, limit=3)
+    assert kept == ["in1.com", "silent2.com"]
+    assert stats.left_out_by_location == [
+        {"domain": "silent.com", "name": "Silent", "reason": UNCONFIRMED, "basis": "unconfirmed"}]
+    assert stats.excluded_before_discovery["headquarters_unconfirmed"] == 1
+    assert "out_of_region" not in stats.excluded_before_discovery       # nobody said it is elsewhere
     kept, _, _ = search(monkeypatch, [[found("silent.com"), found("in1.com")]], SITES, limit=1)
     assert kept == ["in1.com"]
 
 
-def test_one_the_search_alone_places_elsewhere_waits_until_the_others_run_out(monkeypatch):
+def test_one_the_search_alone_places_elsewhere_is_researched_only_when_a_source_places_it_here(monkeypatch):
     away = found("silent.com", headquarters="Austin, TX")
-    kept, stats, _ = search(monkeypatch, [[away, found("in1.com")], [found("in2.com")]], SITES, limit=2)
-    assert kept == ["in1.com", "in2.com"] and stats.left_out_by_location == []
     kept, stats, _ = search(monkeypatch, [[away, found("in1.com")]], SITES, limit=2)
-    assert kept == ["in1.com", "silent.com"]                             # never lost: research has the last word
+    assert kept == ["in1.com"] and [o["domain"] for o in stats.left_out_by_location] == ["silent.com"]
+    kept, stats, _ = search(monkeypatch, [[away, found("in1.com")]], SITES, limit=2,
+                            says={"silent.com": "Headquartered in Macon, Georgia, United States."})
+    assert kept == ["in1.com", "silent.com"] and stats.left_out_by_location == []
+
+
+def test_the_run_that_let_ten_companies_through(monkeypatch):
+    """Their sites did not say, and "does not say" went on to paid research. Two were claimed for Atlanta."""
+    quiet = Sites({f"{n}.com": html("We make software.") for n in ("away1", "away2", "away3", "home1")} | SITES.pages)
+    says = {"away1.com": "Away1 is located in Miami, Florida, United States .",
+            "away2.com": "Headquartered in Denver, Colorado, United States, with an office in Atlanta.",
+            "away3.com": "Ellicott City, Maryland, United States", "home1.com": "Home1 is located in Tucker, Georgia, United States ."}
+    first = [found("away1.com"), found("away2.com", headquarters="Atlanta, GA"), found("away3.com"), found("home1.com")]
+    kept, stats, calls = search(monkeypatch, [first, [found("in1.com")], [found("in2.com")]], quiet, limit=3, says=says)
+    assert kept == ["home1.com", "in1.com", "in2.com"] and stats.discovery_stop_reason == "target_reached"
+    assert {o["domain"]: o["reason"].split(",")[0] for o in stats.left_out_by_location} == {
+        "away1.com": "headquartered in Florida", "away2.com": "headquartered in Colorado",
+        "away3.com": "headquartered in Maryland"}
+    assert all(o["basis"] == "search_sources" and o["url"] and o["excerpt"] for o in stats.left_out_by_location)
+    assert {"away1.com", "away2.com", "away3.com"} <= set(calls[1])
+
+
+@pytest.mark.parametrize("region, home, away", [
+    ("GA", "Macon, Georgia", "Austin, Texas"), ("East Coast", "Boston, Massachusetts", "Atlanta, Georgia"),
+    ("Midwest", "Columbus, Ohio", "Columbus, Georgia"), ("West Coast", "Portland, Oregon", "Portland, Maine"),
+    ("Texas", "Austin, Texas", "Toronto, Ontario, Canada")])
+def test_every_region_is_filled_only_with_its_own(monkeypatch, region, home, away):
+    quiet = Sites({f"{n}.com": html("We make software.") for n in ("one", "two", "three", "four")})
+    says = {"one.com": f"Headquartered in {away}.", "two.com": f"Headquartered in {home}.",
+            "three.com": f"Headquartered in {away}.", "four.com": f"Headquartered in {home}."}
+    kept, stats, _ = search(monkeypatch, [[found("one.com"), found("two.com"), found("three.com")], [found("four.com")]],
+                            quiet, region=region, limit=2, says=says)
+    assert kept == ["two.com", "four.com"] and stats.excluded_before_discovery["out_of_region"] == 2
+
+
+def test_rounds_that_bring_only_companies_from_elsewhere_do_not_mean_the_region_has_run_out(monkeypatch):
+    away = [[found(f"away{r}{i}.com") for i in range(2)] for r in range(4)]
+    says = {c.domain: "Headquartered in Austin, Texas." for batch in away for c in batch}
+    kept, stats, _ = search(monkeypatch, [*away, [found("in1.com")]], SITES, limit=1, says=says)
+    assert kept == ["in1.com"] and stats.discovery_rounds == 5
+    # With nothing new at all it still stops, and the searching is never endless.
+    kept, stats, calls = search(monkeypatch, [away[0]], SITES, limit=1, says=says)
+    assert kept == [] and stats.discovery_stop_reason == "exhausted" and len(calls) == 1 + discover.DISCOVERY_STALL_ROUNDS
+    endless = [[found(f"far{r}.com")] for r in range(50)]
+    kept, stats, calls = search(monkeypatch, endless, SITES, limit=1)
+    assert kept == [] and stats.discovery_stop_reason == "round_limit" and len(calls) == discover.DISCOVERY_MAX_ROUNDS
+
+
+def test_only_the_companies_the_target_still_needs_are_looked_up(monkeypatch):
+    asked = []
+    batch = [found("in1.com"), *(found(f"quiet{i}.com", headquarters="Macon, GA") for i in range(6))]
+    kept, stats, _ = search(monkeypatch, [batch], SITES, limit=3, v2=True, asked=asked,
+                            says={f"quiet{i}.com": "Headquartered in Macon, Georgia." for i in range(6)})
+    assert len(kept) == 3 and asked == [("quiet0.com", "serper"), ("quiet1.com", "serper")]     # never in1, never the rest
+    assert len(stats.discovery_surplus) == 4                             # kept for a later run, which looks them up itself
+
+
+def test_with_the_check_off_nothing_is_read_looked_up_or_left_out(monkeypatch):
+    monkeypatch.setenv("RESEARCH_DISCOVERY_CHECK_HQ", "false")
+    asked, idle = [], Sites(SITES.pages)
+    kept, stats, _ = search(monkeypatch, [[found("out1.com"), found("silent.com")]], idle, limit=2, asked=asked)
+    assert set(kept) == {"out1.com", "silent.com"} and asked == [] and idle.asked == [] and not stats.left_out_by_location
 
 
 def test_a_region_with_no_states_leaves_nobody_out(monkeypatch):
@@ -341,15 +434,21 @@ def test_a_restart_keeps_the_verdicts(monkeypatch):
     first = saves[0]
     again = Sites(SITES.pages)
     kept, stats, _ = search(monkeypatch, [[], [found("out1.com"), found("in2.com")]], again, limit=3, partial=first)
-    assert kept == ["in1.com", "in2.com", "silent.com"]
-    assert [o["domain"] for o in stats.left_out_by_location] == ["out1.com"]
+    assert kept == ["in1.com", "in2.com"]
+    assert [o["domain"] for o in stats.left_out_by_location] == ["out1.com", "silent.com"]
     assert stats.excluded_before_discovery["out_of_region"] == 1 and not any("out1.com" in u for u in again.asked)
+    assert stats.excluded_before_discovery["headquarters_unconfirmed"] == 1
+    # One held back by the earlier version, to be researched if the run ended short, is checked like any other.
+    older = {**first, "held_back": [found("silent2.com", headquarters="Austin, TX").model_dump(mode="json")]}
+    kept, stats, _ = search(monkeypatch, [], SITES, limit=3, partial=older)
+    assert kept == ["in1.com"] and "silent2.com" in [o["domain"] for o in stats.left_out_by_location]
 
 
 def test_the_single_pass_leaves_them_out_too(monkeypatch):
     monkeypatch.setenv("RESEARCH_DISCOVERY_EXCLUDE_RESEARCHED", "false")
     kept, stats, _ = search(monkeypatch, [[found("out1.com"), found("silent.com"), found("in1.com")]], SITES, limit=5)
-    assert kept == ["in1.com", "silent.com"] and stats.excluded_before_discovery == {"out_of_region": 1}
+    assert kept == ["in1.com"]
+    assert stats.excluded_before_discovery == {"out_of_region": 1, "headquarters_unconfirmed": 1}
 
 
 # --- stored companies: ineligible here, eligible where they are headquartered -------------------------
@@ -421,9 +520,9 @@ def test_an_old_or_weak_stored_headquarters_is_checked_before_it_excludes(monkey
     here = Sites({"acme.com": html("Acme is headquartered in Atlanta, Georgia.")})
     there = Sites({"acme.com": html("Acme is headquartered in Austin, Texas.")})
 
-    def run(site, rows):
+    def run(site, rows, says=None):
         idle = Sites(site.pages)
-        kept, stats, _ = search(monkeypatch, [[found("acme.com", "Acme")]], idle, stored=rows)
+        kept, stats, _ = search(monkeypatch, [[found("acme.com", "Acme")]], idle, stored=rows, says=says)
         return kept, bool(idle.asked), stats
 
     assert run(here, away())[:2] == ([], False)                             # recent and well sourced: no page is read
@@ -431,7 +530,9 @@ def test_an_old_or_weak_stored_headquarters_is_checked_before_it_excludes(monkey
         assert run(here, away(**doubt))[0] == ["acme.com"]                  # the company says it is here now
         assert run(there, away(**doubt))[0] == []
     assert run(Sites({}), away(confidence="low"))[0] == []                  # nothing better: the accepted value stands
-    assert run(Sites({}), away(days=500))[0] == ["acme.com"]                # out of date: research asks again
+    # Out of date: looked up again. It is believed until a source says the company has moved here.
+    assert run(Sites({}), away(days=500))[0] == []
+    assert run(Sites({}), away(days=500), {"acme.com": "Headquartered in Atlanta, Georgia."})[0] == ["acme.com"]
 
 
 # --- what a stored company costs when it is taken in ----------------------------------------------------
@@ -510,6 +611,24 @@ def test_a_refresh_that_finds_nothing_or_fails_costs_nothing_that_was_stored(mon
     assert row["research_outcomes"]["revenue"] == before["revenue"]
     assert stats.enrich_failures == {} and env.pipeline_domains == [["zinnia.com"]]
     assert row["research_outcomes"]["_summary"]["status"] in ("complete", "complete_with_gaps")
+
+
+@pytest.mark.usefixtures("lineage_ok")
+def test_a_company_research_itself_places_elsewhere_does_not_count_toward_the_target(monkeypatch):
+    from test_dedupe import _Env
+    monkeypatch.setenv("RESEARCH_DISCOVERY_CHECK_HQ", "false")
+    env = _Env(monkeypatch, FakeConn())
+    env.region_states = {"GA": {"GA"}}
+    env.found = [("one.com", "One Works"), ("two.com", "Two Works")]
+
+    async def research_it(company, **_kw):
+        company.hq_state = "FL" if company.domain == "one.com" else "GA"
+
+    monkeypatch.setattr(discover, "enrich_company_firmographics", research_it)
+    stats = env.run("ga-run", region="GA", limit=2)
+    assert (stats.discovery_target, stats.eligible_found, stats.discovery_shortfall) == (2, 1, 1)
+    assert {c["domain"] for c in env.companies} == {"one.com", "two.com"}      # its research is kept for its own region
+    assert stats.discovery_exhausted                       # it was looked for: replacing is in test_region_replacement.py
 
 
 def test_the_refresh_can_be_switched_off(monkeypatch):

@@ -10,12 +10,16 @@ A candidate that matches a stored company is judged in this order:
   1. the run's own company (scored under this run id)   -> kept, as on a resume
   2. settled anywhere (qualified in any run, suppressed,
      disqualified)                                        -> excluded (``settled``)
+     (disqualified only for the openings a region that
+     does not cover its state saw: not settled at home)
   3. stored state is one this run covers, and a run that
      covers it has already researched the company          -> excluded
                                                              (``researched_in_state``)
      (one only found by a region that does not cover its
      state was never considered for its own state: it is
-     eligible here, once, with its stored research reused)
+     eligible here, once, with its stored research reused;
+     so is one no run ever scored and no region is
+     recorded for)
   4. stored location unknown and the same search region
      already surfaced it                                  -> excluded
                                                              (``same_search_unlocated``)
@@ -79,7 +83,7 @@ DOUBT_LOW_CONFIDENCE = "low_confidence"
 # How long an accepted headquarters is relied on (the age at which research is refreshed, csg/refresh.py).
 HQ_AGE_DAYS = 365
 
-_COLUMNS = "domain,name,region,hq_state,headquarters,last_checked"
+_COLUMNS = "domain,name,region,hq_state,headquarters,last_checked,status"
 # The proven aliases live inside research_outcomes, which is far too large to read for every
 # company: only the identity record is asked for.
 _IDENTITY_COLUMN = "identity:research_outcomes->_identity"
@@ -113,6 +117,7 @@ class Stored:
     aliases: tuple[str, ...] = ()      # domains this company is proven to own
     group: tuple[str, ...] = ()        # this company and every stored company it is the same as
     hq_doubt: Optional[str] = None     # DOUBT_*: the stored headquarters is worth checking again
+    never_run: bool = False            # saved, but no run scored it and no region is recorded
 
 
 @dataclass(frozen=True)
@@ -147,6 +152,7 @@ class ExclusionCounts:
     same_company_in_batch: int = 0   # a second record of a company this batch already holds
     unlocated_matches: int = 0   # eligible, but matched a company with no known state
     out_of_region: int = 0       # headquartered in a state (or country) this run does not cover
+    headquarters_unconfirmed: int = 0    # nothing places it in the run, on its own site or in the look-up
 
     def add(self, decision: Decision) -> None:
         if decision.verdict == EXCLUDED_STATE:
@@ -162,10 +168,19 @@ class ExclusionCounts:
         elif decision.verdict == REELIGIBLE and decision.unlocated:
             self.unlocated_matches += 1
 
+    def add_location(self, basis: str) -> None:
+        if basis == "unconfirmed":
+            self.headquarters_unconfirmed += 1
+        else:
+            self.out_of_region += 1
+
+    def location(self) -> dict[str, int]:
+        return {k: v for k in ("out_of_region", "headquarters_unconfirmed") if (v := getattr(self, k))}
+
     @property
     def excluded(self) -> int:
         return (self.researched_in_state + self.same_search_unlocated + self.researched_in_region
-                + self.settled + self.same_company_in_batch + self.out_of_region)
+                + self.settled + self.same_company_in_batch + self.out_of_region + self.headquarters_unconfirmed)
 
     def as_dict(self) -> dict[str, int]:
         return {"researched_in_state": self.researched_in_state,
@@ -173,7 +188,7 @@ class ExclusionCounts:
                 "researched_in_region": self.researched_in_region,
                 "same_company_in_batch": self.same_company_in_batch,
                 "settled": self.settled,
-                **({"out_of_region": self.out_of_region} if self.out_of_region else {})}
+                **self.location()}
 
 
 def _row_aliases(row: dict[str, Any]) -> tuple[str, ...]:
@@ -222,7 +237,8 @@ class ResearchedIndex:
         for row in sorted(rows, key=lambda r: r["domain"]):
             key = normalize_name(row.get("name"))
             stored = Stored(row["domain"], row.get("name"), key, row_location(row, scope.resolve),
-                            row.get("last_checked"), _row_aliases(row), hq_doubt=_hq_doubt(row, now))
+                            row.get("last_checked"), _row_aliases(row), hq_doubt=_hq_doubt(row, now),
+                            never_run=row.get("status") == "discovered" and not row.get("region"))
             built.append(stored)
             self._by_domain.setdefault(normalize_domain(row["domain"]), stored)
         # Companies proven to be one (an alias that is itself a stored company) share a group.
@@ -296,6 +312,9 @@ class ResearchedIndex:
             return self.scope.covers(stored.location)
         return stored.location.kind == "unlocated"
 
+    def _researched_at_home(self, stored: Stored) -> bool:
+        return self.scope.already_researched(stored.location) and not stored.never_run
+
     def decide(self, match: Optional[Match], candidate_domain: str, settled: set[str]) -> Decision:
         if match is None:
             return Decision(FRESH, candidate_domain)
@@ -307,7 +326,7 @@ class ResearchedIndex:
         if settled.intersection(stored.group or (stored.domain,)):
             return Decision(EXCLUDED_SETTLED, **base)
         if not self.legacy:
-            if self.scope.already_researched(stored.location):
+            if self._researched_at_home(stored):
                 return Decision(EXCLUDED_STATE, **base)
             if self.scope.same_search(stored.location):
                 return Decision(EXCLUDED_SAME_SEARCH, **base)
@@ -323,8 +342,10 @@ class ResearchedIndex:
         """A decision per candidate (anything with `.domain` and `.name`), using one
         settled lookup for every company they matched."""
         matches = [self.match(c.domain, c.name) for c in candidates]
+        away = {m.stored.domain for m in matches if m is not None and self.scope.covers(m.stored.location)
+                and self.scope.found_away_from_home(m.stored.location)}
         settled = db.settled_domains(conn, sorted({d for m in matches if m is not None
-                                                   for d in (m.stored.group or (m.stored.domain,))}))
+                                                   for d in (m.stored.group or (m.stored.domain,))}), away)
         return [self.decide(m, c.domain, settled) for c, m in zip(candidates, matches)]
 
     def prompt_exclusions(self, limit: Optional[int] = None) -> list[tuple[str, str]]:
@@ -335,7 +356,7 @@ class ResearchedIndex:
             return []
         chosen = [s for s in self._by_domain.values()
                   if s.domain not in self._own
-                  and (self.scope.already_researched(s.location) or self.scope.same_search(s.location)
+                  and (self._researched_at_home(s) or self.scope.same_search(s.location)
                        or self.scope.same_region(s.location))]
         chosen.sort(key=lambda s: s.domain)
         chosen.sort(key=lambda s: s.last_checked or "", reverse=True)
