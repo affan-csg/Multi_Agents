@@ -85,6 +85,26 @@ def is_us_country(raw: Any) -> Optional[bool]:
     return key in _COUNTRY_WORDS
 
 
+def same_place(a: Any, b: Any) -> bool:
+    """Two stored headquarters that name one place in different words: "Atlanta, GA, US" and "Atlanta, Georgia,
+    United States". The city must be the same; a state or country only one of them gives is no disagreement."""
+    if not (isinstance(a, dict) and isinstance(b, dict)):
+        return False
+    city = [_clean(str(v.get("city") or "")) for v in (a, b)]
+    if not city[0] or city[0] != city[1]:
+        return False
+    states = [v.get("state") for v in (a, b)]
+    if all(states):
+        known = [normalize_state(s) for s in states]
+        if not (known[0] == known[1] if all(known) else _clean(str(states[0])) == _clean(str(states[1]))):
+            return False
+    countries = [v.get("country") for v in (a, b)]
+    if all(countries):
+        us = [is_us_country(c) for c in countries]
+        return us[0] == us[1] and (bool(us[0]) or _clean(str(countries[0])) == _clean(str(countries[1])))
+    return True
+
+
 def region_key(raw: Any) -> str:
     """The comparison key for a discovery region name ("" when there is none)."""
     return _clean(str(raw)) if raw else ""

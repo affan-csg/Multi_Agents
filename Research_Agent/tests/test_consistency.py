@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 
@@ -89,7 +89,7 @@ def headcount(number, band=None, trend=None):
 
 @pytest.mark.parametrize("c", [
     headcount(348, band="501-1000 employees"),
-    headcount(4000, trend="Fieldstone had 1,200 employees in 2026."),
+    headcount(4000, trend=f"Fieldstone had 1,200 employees in {datetime.now(timezone.utc).year}."),
 ])
 def test_two_headcounts_that_cannot_both_be_true_are_reported(c):
     assert consistency.review(c).get("headcount")

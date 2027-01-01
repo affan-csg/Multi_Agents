@@ -65,6 +65,39 @@ export function presentedEnrichmentStatus(status?: string, failureReason?: strin
   return "research_incomplete";
 }
 
+const SERPER_NOT_USED: Record<string, string> = {
+  no_key: "its key is missing",
+  permission_not_confirmed: "permission to store its results is not recorded",
+  unknown_provider: "the setting names an unknown provider",
+};
+
+const GOOGLE_ASKED: Record<string, string> = {
+  exhausted: "Serper stopped finding new companies",
+  round_limit: "Serper reached its search limit",
+  no_results: "Serper found no companies",
+  serper_refused: "Serper refused the requests (key or credits)",
+  serper_unavailable: "Serper did not answer",
+  reading_failed: "the Serper results could not be read",
+};
+
+/** How a run set to find companies with Serper went: what was filtered out, and when Google Search was used. */
+function describeDiscoverySearch(search: NonNullable<RunResult["discovery_search"]>): string[] {
+  if (search.serper_not_used) {
+    return [`Companies were found with Google Search, not Serper: ${SERPER_NOT_USED[search.serper_not_used] ?? search.serper_not_used}`];
+  }
+  const out: string[] = [];
+  const left: string[] = [];
+  if (search.left_out_it_services) left.push(`${search.left_out_it_services} IT service firms or agencies`);
+  const noCompany = (search.left_out_not_a_company ?? 0) + (search.left_out_closed ?? 0);
+  if (noCompany) left.push(`${noCompany} that are not operating companies`);
+  if (search.left_out_no_website) left.push(`${search.left_out_no_website} without a confirmed website`);
+  if (search.names) out.push(`Serper named ${plural(search.names, "company", "companies")}${left.length ? `; left out ${left.join(", ")}` : ""}`);
+  if (search.google_asked_because) {
+    out.push(`Google Search was asked as well: ${GOOGLE_ASKED[search.google_asked_because] ?? search.google_asked_because}`);
+  }
+  return out;
+}
+
 function plural(count: number, one: string, many: string): string {
   return `${count} ${count === 1 ? one : many}`;
 }
@@ -102,6 +135,7 @@ export function describeDiscoveryTarget(run: Partial<RunResult>): { parts: strin
     problems.push(`Discovery stopped early${run.discovery_error ? `: ${run.discovery_error}` : "."}`);
   }
   parts.push(headline);
+  if (run.discovery_search) parts.push(...describeDiscoverySearch(run.discovery_search));
 
   const skipped = run.excluded_before_discovery ?? {};
   const state = skipped.researched_in_state ?? 0;
@@ -122,6 +156,12 @@ export function describeDiscoveryTarget(run: Partial<RunResult>): { parts: strin
     const named = placed.slice(0, 5).map((c) => (c.reason ? `${c.domain} (${c.reason})` : c.domain)).join("; ");
     const more = named && outOfRegion > 5 ? `; and ${outOfRegion - 5} more` : "";
     parts.push(`${plural(outOfRegion, "company", "companies")} left out before research because of location${named ? `: ${named}${more}` : ""}`);
+  }
+  const unsuitable = skipped.unsuitable ?? 0;
+  if (unsuitable) {
+    const named = (run.left_out_by_fit ?? []).slice(0, 5).map((c) => (c.reason ? `${c.domain} (${c.reason})` : c.domain)).join("; ");
+    const more = named && unsuitable > 5 ? `; and ${unsuitable - 5} more` : "";
+    parts.push(`${plural(unsuitable, "company", "companies")} left out before research because CSG could not sell to ${unsuitable === 1 ? "it" : "them"}${named ? `: ${named}${more}` : ""}`);
   }
   const after = run.outside_after_research ?? [];
   if (after.length) {

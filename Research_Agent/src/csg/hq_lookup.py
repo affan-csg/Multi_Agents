@@ -15,6 +15,10 @@ side must have twice as many.
 ``settle`` makes the decision. A company enters research when something places it in the run and nothing better
 places it elsewhere. One that nothing places anywhere is left out as unconfirmed: nothing is stored for it, so a
 later run may find it again.
+
+A company found by plain searches (``discovery/serper_search.py``) needs more, because the place beside its name is often
+only where a job is: its own word or two publishers (``proof_needed``). What the search for its website already said is
+judged first (``said_before``), so Exa is paid only when that is not enough.
 """
 
 from __future__ import annotations
@@ -25,6 +29,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Awaitable, Callable, Iterable, Optional
 
 from . import geo_scope, hq_screen, search_provider
+from .discovery.base import SERPER_SEARCH
 from .geo_scope import Location, RunScope
 from .hq_screen import INSIDE, OUTSIDE, UNKNOWN, Verdict
 from .models import Company
@@ -263,18 +268,42 @@ def _queries(company: Company, providers: tuple[str, ...]) -> list[Any]:
     return asked if providers != (search_provider.SERPER,) else [*asked, text(providers[0], "office address city state")]
 
 
+def proof_needed(candidate: Any) -> bool:
+    """Whether one publisher, or the place beside its name in a search result, is not enough to place this company."""
+    return getattr(candidate, "source", None) == SERPER_SEARCH
+
+
+def _settled(candidate: Any, said: list[Said], scope: RunScope) -> tuple[Verdict, int, bool]:
+    """(what the sources say, how many publishers say so, whether that settles it for this company)."""
+    verdict, count = judge(said, scope)
+    enough = verdict.place == OUTSIDE or count > 1 or any(s.own and scope.covers(s.where) for s in said)
+    return verdict, count, verdict.place != UNKNOWN and (enough or not proof_needed(candidate))
+
+
 async def look_up(candidates: list[Any], scope: RunScope, *, run_id: Optional[str] = None,
-                  ask_google: Optional[AskGoogle] = None, client: Any = None) -> dict[str, Looked]:
-    """domain -> what was found. Never raises; a company nothing answered for is unknown."""
+                  ask_google: Optional[AskGoogle] = None, client: Any = None,
+                  said_before: Optional[dict[str, list[Said]]] = None) -> dict[str, Looked]:
+    """domain -> what was found. Never raises; a company nothing answered for is unknown. ``said_before`` holds what
+    the search for a company's website already returned about where it is: that search is not made again."""
+    said_before = said_before or {}
     found: dict[str, Looked] = {c.domain: Looked() for c in candidates}
+    for candidate in candidates:
+        if said_before.get(candidate.domain):
+            verdict, count, settled = _settled(candidate, said_before[candidate.domain], scope)
+            found[candidate.domain] = Looked(verdict if settled else Verdict(UNKNOWN), count, settled)
+    everyone, candidates = candidates, [c for c in candidates if not found[c.domain].answered]
     providers = _providers()
     if providers and candidates:
         gate, refused = asyncio.Semaphore(CONCURRENCY), set()
 
         async def one(candidate: Any, shared: Any) -> None:
-            company, said = Company(domain=candidate.domain, name=candidate.name), []
+            company = Company(domain=candidate.domain, name=candidate.name)
+            said = list(said_before.get(candidate.domain) or ())
+            asked = _queries(company, providers)
+            if candidate.domain in said_before and asked[0].provider == search_provider.SERPER:
+                asked = asked[1:]
             async with gate:
-                for query in _queries(company, providers):
+                for query in asked:
                     if query.provider in refused:      # a refused key is not tried once for every company
                         continue
                     got = await search_provider.find(company, query.provider, [query], run_id=run_id, client=shared,
@@ -284,9 +313,9 @@ async def look_up(candidates: list[Any], scope: RunScope, *, run_id: Optional[st
                     if got.failed or not got.queries:
                         continue
                     said += read(got.results, candidate)
-                    verdict, count = judge(said, scope)
-                    found[candidate.domain] = Looked(verdict, count, True)
-                    if verdict.place != UNKNOWN:
+                    verdict, count, settled = _settled(candidate, said, scope)
+                    found[candidate.domain] = Looked(verdict if settled else Verdict(UNKNOWN), count, True)
+                    if settled:
                         return
 
         shared = client or search_provider.new_client()
@@ -299,7 +328,7 @@ async def look_up(candidates: list[Any], scope: RunScope, *, run_id: Optional[st
             await asyncio.gather(*tasks, return_exceptions=True)
             if client is None:
                 await shared.aclose()
-    left = [c for c in candidates if not found[c.domain].answered]
+    left = [c for c in everyone if not found[c.domain].answered]
     for start in range(0, len(left) if ask_google else 0, GOOGLE_BATCH):
         batch = left[start:start + GOOGLE_BATCH]
         try:
@@ -313,8 +342,10 @@ async def look_up(candidates: list[Any], scope: RunScope, *, run_id: Optional[st
             stated, url = answers[candidate.domain]
             where = places(f"{stated}") or [hq_screen.read_place(stated)]
             said = [Said(w, _publisher(url or ""), url or "", stated[:300]) for w in where if w.kind != "unlocated"]
-            verdict, count = judge(said, scope)
-            found[candidate.domain] = Looked(replace(verdict, url=url or None), count, True)
+            said += said_before.get(candidate.domain) or ()
+            verdict, count, settled = _settled(candidate, said, scope)
+            found[candidate.domain] = Looked(
+                replace(verdict, url=url or None) if settled else Verdict(UNKNOWN), count, True)
     return found
 
 
@@ -334,6 +365,6 @@ def settle(candidate: Any, site: Optional[Verdict], looked: Optional[Looked], sc
     claim = hq_screen.read_place(hq_screen.claimed(candidate, scope))
     if scope.is_outside(claim) or site.printed == OUTSIDE:
         return Verdict(OUTSIDE, NOT_CONFIRMED, basis="unconfirmed")
-    if scope.covers(claim) or site.printed == INSIDE:
+    if (scope.covers(claim) and not proof_needed(candidate)) or site.printed == INSIDE:
         return None
     return Verdict(OUTSIDE, NOT_CONFIRMED, basis="unconfirmed")

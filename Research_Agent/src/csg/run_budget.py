@@ -24,7 +24,7 @@ from .diagnostics import log_event
 
 ENV_LIMIT = "RESEARCH_RUN_MAX_USD"
 # What one request of each kind is expected to cost, from measured runs.
-EXPECTED_USD = {"discovery_search": 0.50, "hq_check": 0.20, "enrich_firmographics": 0.30, "qualify": 0.03}
+EXPECTED_USD = {"discovery_search": 0.50, "discovery_reading": 0.05, "hq_check": 0.20, "enrich_firmographics": 0.30, "qualify": 0.03}
 DEFAULT_EXPECTED_USD = 0.30
 # Held back from research for each company, so qualification is not starved by it.
 QUALIFY_HEADROOM_USD = 0.02

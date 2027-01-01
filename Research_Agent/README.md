@@ -415,6 +415,10 @@ no code changes:
 - `financials` — the `$10M+` revenue target and how revenue/funding score.
 - `practice_areas` — CSG's ten practice areas as keyword patterns, each
   weighted so AI/ML and MLOps count for more than generic software roles.
+- `unrelated_roles` — titles that share words with those patterns but are other work
+  (civil, mechanical, electrical, manufacturing and hardware engineering, trades). They
+  count as no technical role; a title that names software, data, cloud, IT or the like
+  always keeps its label. Remove the block and nothing is left out.
 - `disqualifiers` — competitors and agencies that are hard-excluded.
 - `weights` — the six scoring dimensions. **Must total 100** (enforced at load).
 - `tiers` — the A/B/C score cutoffs.
@@ -590,6 +594,10 @@ the target still needs. In the usage log these requests have the stage `hq_check
 | still unsettled; discovery named a headquarters in the region, or the only address on its site is there, and nothing points elsewhere | kept |
 | still unsettled, anything else | left out: `headquarters_unconfirmed`; nothing is stored, so a later run may find it again |
 
+With `RESEARCH_DISCOVERY_PROVIDER=serper` (off by default) plain Serper searches find the companies instead of Google
+Search. Such a company needs its own word or two publishers for its headquarters; the place named beside it in a
+search result is not enough. See [docs/serper_discovery.md](docs/serper_discovery.md).
+
 A company left out does not use up the requested number: searching goes on until
 others fill it, and a round that brought only companies from elsewhere does not count
 as the region running out (`RESEARCH_DISCOVERY_MAX_ROUNDS` still ends it).
@@ -607,6 +615,18 @@ stalled companies (`resume_stalled`) marks but does not replace.
 An office in the region is not a headquarters there. A region with no
 configured states excludes nobody. `RESEARCH_DISCOVERY_CHECK_HQ=false` turns off both
 the site check and the look-up.
+
+**A company CSG could not sell to is left out before anything is paid for it**
+([fit_screen.py](src/csg/fit_screen.py), free). Industry alone never decides, because
+insurers, carriers and manufacturers hire software people too. A company is left out when
+its own front page, its LinkedIn page or the search says its business is not technology
+**and** its openings could not bring it to Tier C whatever research found, or none can be
+confirmed; when its job pages could not be read, only if its own page and the search or
+LinkedIn both say so. One found by plain searches is also left out when its front page says it is an
+IT services firm. The run names them with the reason (`left_out_by_fit`, counted as
+`unsuitable`), other companies take their places, and nothing is stored, so a later run may
+find them again. It is on when Serper finds the companies and off otherwise;
+`RESEARCH_DISCOVERY_CHECK_FIT=true` or `false` decides either way.
 
 **Reused research is refreshed only where it is out of date**
 ([refresh.py](src/csg/refresh.py)). Each accepted value has an age limit (who and

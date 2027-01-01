@@ -124,6 +124,34 @@ def moved_permanently_to_front_page(domain: str, page: Any) -> Optional[str]:
     return target
 
 
+# A page that only points to other sites has little text of its own; a real front page has more.
+_SIGNPOST_CHARS = 2000
+
+
+def signposted(domain: str, page: Any) -> Optional[str]:
+    """The other site a front page sends its visitors to under a longer form of the same name, without redirecting:
+    "Northwind Retail and Northwind Money" on northwind.com, linking to northwindretail.com. Only a short page that
+    names the other site's company in its title counts. It is a hint to recognise a stored company by, no more."""
+    from .job_links import anchors
+
+    own = domain.lower().removeprefix("www.")
+    body = getattr(page, "body", "") or ""
+    title = re.search(r"<title[^>]*>(.*?)</title>", body, re.I | re.S)
+    if getattr(page, "status", None) != 200 or bare_host(getattr(page, "url", "")) != own or title is None:
+        return None
+    text = re.sub(r"(?is)<(script|style|noscript)\b.*?</\1>|<[^>]+>", " ", body)
+    if len(re.sub(r"\s+", " ", text)) > _SIGNPOST_CHARS:
+        return None
+    label, named = _squash(own.split(".")[0]), _squash(unescape(title[1]))
+    places: dict[str, int] = {}
+    for anchor in anchors(page.url, body):
+        target = _registrable(bare_host(anchor.url))
+        other = _squash(target.split(".")[0])
+        if target != own and len(label) >= 3 and other.startswith(label) and other != label and other in named:
+            places.setdefault(target, named.index(other))
+    return min(places, key=lambda t: places[t], default=None)
+
+
 async def renamed_to(fetcher: Any, domain: str, name: Optional[str], page: Any) -> Optional[dict[str, str]]:
     """Proof that the company moved to a new name: the redirect and the statement."""
     target = moved_permanently_to_front_page(domain, page)

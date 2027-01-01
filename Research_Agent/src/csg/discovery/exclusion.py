@@ -153,6 +153,7 @@ class ExclusionCounts:
     unlocated_matches: int = 0   # eligible, but matched a company with no known state
     out_of_region: int = 0       # headquartered in a state (or country) this run does not cover
     headquarters_unconfirmed: int = 0    # nothing places it in the run, on its own site or in the look-up
+    unsuitable: int = 0          # no customer of CSG's (csg/fit_screen.py)
 
     def add(self, decision: Decision) -> None:
         if decision.verdict == EXCLUDED_STATE:
@@ -175,12 +176,13 @@ class ExclusionCounts:
             self.out_of_region += 1
 
     def location(self) -> dict[str, int]:
-        return {k: v for k in ("out_of_region", "headquarters_unconfirmed") if (v := getattr(self, k))}
+        return {k: v for k in ("out_of_region", "headquarters_unconfirmed", "unsuitable") if (v := getattr(self, k))}
 
     @property
     def excluded(self) -> int:
         return (self.researched_in_state + self.same_search_unlocated + self.researched_in_region
-                + self.settled + self.same_company_in_batch + self.out_of_region + self.headquarters_unconfirmed)
+                + self.settled + self.same_company_in_batch + self.out_of_region + self.headquarters_unconfirmed
+                + self.unsuitable)
 
     def as_dict(self) -> dict[str, int]:
         return {"researched_in_state": self.researched_in_state,

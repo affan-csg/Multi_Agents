@@ -324,3 +324,105 @@ def test_a_caller_that_may_not_spend_or_a_company_owed_nothing_is_left_alone(mon
     assert told == [] and stats.leadership_checks == {}
     told, stats = scored(monkeypatch, "B", Company(domain="acme.com", name="Acme"), leaders=True)
     assert told == [] and "leadership_check" not in stats.company_outcomes[0]
+
+
+# --- Exa's second search for people waits as well (RESEARCH_SECOND_LEADER_SEARCH_AFTER_TIER) ------------------
+
+MANAGERS = "https://www.northwind.com/managers"
+LEE = person("Lee Park", "Chief Technology Officer", url=MANAGERS, excerpt="Lee Park is Chief Technology Officer of Northwind.")
+STAFF = "Northwind has 250 employees."
+
+
+def searched(monkeypatch, *, both=True, held=True, size=STAFF, main=MAIN, people=None):
+    """One company whose second leader search alone returns Lee Park; also gives every Exa search sent."""
+    sent = []
+
+    class Exa(hybrid.Both):
+        def answer(self, request):
+            reply = super().answer(request)
+            name, query = self.sent[-1]
+            if name != "exa":
+                return reply
+            sent.append(query)
+            row = (MANAGERS, "Northwind managers", LEE["excerpt"]) if "COO president" in query else (
+                TEAM, "Northwind leadership", f"Dana Fox is Chief Financial Officer of Northwind. {size}")
+            return hybrid.httpx.Response(200, json=exa(row))
+
+    monkeypatch.setattr(hybrid, "Both", Exa)
+    if both:
+        monkeypatch.setenv(lc.SECOND_SEARCH, "true")
+    research = held_back if held else two_readings
+    company, _calls, asked = research(monkeypatch, main=main, people=people or {"leadership": [LEE]})
+    return company, sent, asked
+
+
+def second(sent):
+    return [q for q in sent if "COO president" in q]
+
+
+def test_the_second_leader_search_is_made_during_research_by_default(monkeypatch):
+    company, sent, _asked = searched(monkeypatch, both=False)
+    assert len(second(sent)) == 1 and "searches_waiting" not in lc.record(company)
+
+
+def test_its_switch_does_nothing_without_the_first_one(monkeypatch):
+    company, sent, asked = searched(monkeypatch, held=False)
+    assert len(second(sent)) == 1 and stages(asked) == ["search_people"] and not lc.record(company)
+    assert leaders(company) == {"Dana Fox", "Lee Park"}
+
+
+def test_it_waits_for_the_tier_and_then_gives_the_same_leaders(monkeypatch):
+    with monkeypatch.context() as first:
+        now, before, _asked = searched(first, both=False)
+        settle(now)
+    company, sent, asked = searched(monkeypatch)
+    assert second(sent) == [] and lc.record(company) == {"status": "pending", "searches_waiting": 1}
+    spent = company.research_outcomes["_v2"]["spent_usd"]
+    assert settle(company) == "done" and len(second(sent)) == 1
+    assert shown(company) == shown(now) and leaders(company) == {"Dana Fox", "Lee Park"}
+    assert sorted(sent) == sorted(before)           # every search once, whenever it was made
+    record, state, same = lc.record(company), company.research_outcomes["_v2"], now.research_outcomes["_v2"]
+    assert record["searches_made"] == 1 and "searches_waiting" not in record
+    assert state["spent_usd"] == pytest.approx(same["spent_usd"]) == pytest.approx(spent + record["usd"])
+    assert state["requests"] == same["requests"] and state["search_queries"] == same["search_queries"]
+    assert company.research_outcomes["_summary"]["counts"] == now.research_outcomes["_summary"]["counts"]
+
+
+def test_it_is_never_made_for_tier_d_and_nothing_else_changes(monkeypatch):
+    company, sent, asked = searched(monkeypatch)
+    before, requests = company.research_evidence, len(asked)
+    assert settle(company, wanted=False, why="tier_d") == "skipped"
+    assert second(sent) == [] and len(asked) == requests and company.research_evidence == before
+    assert leaders(company) == {"Dana Fox"} and lc.record(company)["searches_not_made"] == 1
+
+
+def test_a_later_run_that_scores_it_higher_makes_it(monkeypatch):
+    company, sent, _asked = searched(monkeypatch)
+    settle(company, wanted=False, why="tier_d")
+    monkeypatch.delenv(lc.SECOND_SEARCH)
+    assert settle(company) == "done" and len(second(sent)) == 1 and leaders(company) == {"Dana Fox", "Lee Park"}
+
+
+def test_after_a_restart_it_is_made_with_the_others(monkeypatch):
+    company, sent, _asked = searched(monkeypatch)
+    lc._HELD.clear()
+    assert settle(company) == "done" and len(second(sent)) == 1 and leaders(company) == {"Dana Fox", "Lee Park"}
+
+
+def test_it_is_made_at_once_when_nothing_states_how_many_people_work_there(monkeypatch):
+    """The number of employees is scored, and this search is sometimes the only one to state it."""
+    company, sent, _asked = searched(monkeypatch, size="Northwind moved to a new office.")
+    assert len(second(sent)) == 1 and lc.record(company) == {"status": "pending"}
+    settle(company)
+    assert leaders(company) == {"Dana Fox", "Lee Park"} and len(second(sent)) == 1
+
+
+def test_another_companys_headcount_is_not_this_ones(monkeypatch):
+    _company, sent, _asked = searched(monkeypatch, size="Contoso has 900 employees.")
+    assert len(second(sent)) == 1
+
+
+def test_it_is_made_at_once_when_too_many_companies_wait(monkeypatch):
+    monkeypatch.setattr(lc, "MAX_HELD", 0)
+    company, sent, asked = searched(monkeypatch)
+    assert len(second(sent)) == 1 and stages(asked) == ["search_people"] and not lc.record(company)

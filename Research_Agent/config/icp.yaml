@@ -156,6 +156,45 @@ practice_areas:
                accounting operations, back office, order management, billing operations,
                customer support, desktop support, user support, administrative]
 
+# --- Work outside the practice areas ---------------------------------------
+# CSG recruits software, data, cloud, security and similar IT roles. Civil,
+# mechanical, construction and other physical engineering is not among them,
+# although its titles share words with them ("Civil Engineer", "Project
+# Manager - Site Development", "Hardware Test Engineer"). Such an opening is
+# in no technical practice area; it may still count as non_tech_ops.
+unrelated_roles:
+  # Named in any title, these say the work is not IT.
+  any_title: [civil, mechanical, electrical, structural, construction, geotechnical,
+              wastewater, stormwater, water resources, water resource, site development, land development,
+              land survey, land surveyor, surveyor, landscape, hvac, plumbing, roadway, highway,
+              bridge engineer, engineer in training, "\\bEIT\\b", driver, machinist, mechanic, welder,
+              assembler, buyer, vehicle service, engineering technician, "\\bcadd?\\b technician"]
+  # Only for an engineering title, or one that nothing but its department makes technical: a
+  # "Product Manager, Manufacturing" builds software for manufacturers.
+  engineering_title: [chemical, petroleum, reservoir, drilling, mining, nuclear, environmental,
+                      transportation, traffic, hydraulic, hydraulics, hydrology, manufacturing, supply chain,
+                      industrial, tooling, machining, welding, packaging, propulsion, thermal, aerodynamics,
+                      aerospace, avionics, airworthiness, structures, mechanisms, mechatronics, mechatronic,
+                      "\\bloads (?:and|&) dynamics\\b", stress, harness, material, materials, metallurgical,
+                      maintenance, facilities, utility, substation, power electronics, power systems, electronics,
+                      process engineer, process engineering, project engineer, project engineering,
+                      engineering project, field service, controls engineer, system safety, supplier quality,
+                      quality systems, "\\b(?<!site )reliability engineer\\b", "\\brf\\b", mm-wave, cmos, amplifier,
+                      analog, radar engineer, cae engineer, biomedical, fire protection,
+                      "\\bhardware (?:(?:design|test|integration|validation|development) )?engineer"]
+  # A title that names software or IT work as well is always kept ("Software Engineer, Construction").
+  unless: [software, firmware, embedded, developer, programmer, full stack, full-stack, fullstack, backend, back-end,
+           back end, frontend, front-end, front end, devops, devsecops, mlops, "\\bsre\\b", site reliability,
+           web engineer, mobile engineer, "\\bdata (?:\\w+ )?(?:engineer|scientist|analyst|architect)", analytics engineer,
+           database, machine learning, "\\b(?:ai|ml|ai/ml|llm|nlp) (?:\\w+ )?(?:engineer|architect)",
+           "\\bcloud (?:\\w+ )?(?:engineer|architect)", platform engineer, network engineer, security engineer,
+           security architect, security analyst, cybersecurity, cyber security, "\\bit\\b", "\\bqa\\b", sdet, robotics,
+           python, java, "\\bc\\+\\+", linux, kubernetes, "\\bsap\\b", "\\berp\\b", salesforce, product manager,
+           product management, product owner, business analyst, systems analyst, scrum master, solutions architect,
+           solution architect, agile, solutions engineer, forward deployed, "\\b(?:test|qa) automation\\b",
+           release engineer, application support, technical support engineer,
+           "\\b(?:device|kernel|gpu|graphics|display|linux|windows|network|storage|camera|audio|usb) drivers?\\b"]
+
 # --- Financial Thresholds -------------------------------------------------
 # Explicitly a soft "prefer" signal, not a disqualifier: revenue below the
 # sweet minimum gets partial credit scaled to how close it is (see

@@ -47,7 +47,9 @@ but it was the one marked Verified: a search copy of a page counts as a source, 
   check would have lost 9 verified facts in 40 companies.
 * None of these fields is read by scoring.
 
-## Not built: holding back the second Exa search for leaders
+## Not built here: holding back the second Exa search for leaders
+
+**Built since, with the check described below: see `serper_discovery.md`, step 7.**
 
 It would save about $4.90 per 1,000, but it cannot be shown to leave scores alone. In the live run the headcount,
 which is a scoring input, rested only on pages Exa returned for 21 of 40 companies, 9 of the 12 in Tier A-C, nearly

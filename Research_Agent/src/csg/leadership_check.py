@@ -12,6 +12,12 @@ it back until job discovery is done and the tier can be worked out, and then
 * leaves it out for the others. What the main answer found stays; ``_v2.leadership_check`` says what was
   left out and why, and a later run that scores the company higher does it then.
 
+``RESEARCH_SECOND_LEADER_SEARCH_AFTER_TIER=true`` (with the switch above) holds back one search more: Exa's second one
+for people ("CFO COO president ..."), which returns further leaders and hardly anything else. It is then made first
+thing in the second reading, so a company left out of that reading is not searched for them either. It is made at once,
+as without the switch, when nothing found so far states how many people the company employs (size is scored), or when
+there is no second reading to wait for.
+
 Who leads a company is not a scoring input, so holding this back cannot change a score or a tier.
 What the first reading returned waits in memory (it is a provider's content and is not stored). After a
 restart the searches for people are made again, for the companies that need them.
@@ -35,6 +41,7 @@ from .models import Company
 from .usage_tracker import operation, spend_meter
 
 SWITCH = "RESEARCH_LEADERSHIP_AFTER_TIER"
+SECOND_SEARCH = "RESEARCH_SECOND_LEADER_SEARCH_AFTER_TIER"
 KEY = "leadership_check"            # on the company's _v2 record
 PENDING, DONE, SKIPPED, FAILED = "pending", "done", "skipped", "failed"
 # About half a megabyte each. Past this many the second reading is done at once, as without the switch.
@@ -52,6 +59,7 @@ class Reading:
     queries: list[str]
     made: list[str]
     data: dict[str, Any] = field(default_factory=dict)     # the main answer, for _prove
+    waiting: list[str] = field(default_factory=list)       # searches not made yet (can_wait)
 
 
 @dataclass
@@ -81,17 +89,27 @@ def scored_next() -> Iterator[None]:
         _SCORED_NEXT.reset(token)
 
 
+def holding(ctx: Any) -> bool:
+    """Whether the second reading of this company would be kept for later."""
+    key = (str(ctx.run_id or ""), ctx.company.domain)
+    return enabled() and _SCORED_NEXT.get() and (key in _HELD or len(_HELD) < MAX_HELD)
+
+
+def search_later(ctx: Any) -> bool:
+    """Whether the searches that only add leaders wait as well."""
+    return os.environ.get(SECOND_SEARCH, "").strip().lower() in {"1", "true", "yes"} and holding(ctx)
+
+
 def hold(ctx: Any, reading: Reading, state: dict[str, Any]) -> bool:
     """Keep a stage's results for later; False when the second reading is to be done now."""
-    if not (enabled() and _SCORED_NEXT.get()):
+    if not holding(ctx):
         return False
     key = (str(ctx.run_id or ""), ctx.company.domain)
-    if key not in _HELD and len(_HELD) >= MAX_HELD:
-        return False
     held = _HELD.setdefault(key, Held(ctx.documents, ctx.timeout_seconds, ctx.late_grace_seconds))
     held.readings = [r for r in held.readings if r.stage != reading.stage] + [reading]
     # When the company's own pages already settled its leaders, the reading is only asked who joined or left.
-    state[KEY] = {"status": PENDING, **({} if "leadership" in reading.asked else {"changes_only": True})}
+    state[KEY] = {"status": PENDING, **({} if "leadership" in reading.asked else {"changes_only": True}),
+                  **({"searches_waiting": len(reading.waiting)} if reading.waiting else {})}
     return True
 
 
@@ -135,10 +153,12 @@ async def settle(company: Company, run_id: Optional[str], wanted: bool, why: str
         return None
     if wanted and search_provider.choice()[0] != search_provider.HYBRID:
         return None         # still owed; Google never makes this reading
-    changes_only = bool(record(company).get("changes_only"))
+    changes_only, waiting = bool(record(company).get("changes_only")), record(company).get("searches_waiting")
     details: dict[str, Any] = {"changes_only": True} if changes_only else {}
     if not wanted:
         status = SKIPPED
+        if waiting:
+            details["searches_not_made"] = waiting
     else:
         before = {titles.person_key(n) for n, _t, _u in decision_makers.held(company)}
         try:
@@ -196,6 +216,13 @@ async def _read(company: Company, run_id: Optional[str], held: Optional[Held], d
                         or float(state.get("spent_usd") or 0) + spend.usd >= cap["usd"]):
                     details["problem"], status = "company_limit", FAILED
                     break
+                if reading.waiting:
+                    later = await search_provider.find(
+                        company, search_provider.HYBRID, reading.waiting, run_id=run_id)
+                    spent.count(later)
+                    spent.targeted -= len(later.queries)
+                    details["searches_made"] = len(later.queries)
+                    reading.found.results = search_provider.merged(reading.found.results, later.results)
                 everything = list(reading.found.results)
                 reader.offer(reading.found)
                 needed = decision_makers.needs(

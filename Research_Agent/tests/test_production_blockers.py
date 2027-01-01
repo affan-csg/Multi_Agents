@@ -110,6 +110,22 @@ def test_a_stated_rename_is_kept_and_a_silent_move_is_not():
     assert (move.target, move.renamed) == ("newco.com", False)
 
 
+LINKS = "<a href='https://www.northwindretail.com'>Visit</a> <a href='https://northwindmoney.com'>Visit</a>"
+
+
+@pytest.mark.parametrize("body, expected", [
+    ("<title>Northwind Retail and Northwind Money</title> Two separate companies. " + LINKS, "northwindretail.com"),
+    ("<title>Northwind Money and Northwind Retail</title>" + LINKS, "northwindmoney.com"),     # the one named first
+    ("<title>Northwind</title>" + LINKS, None),                                     # names neither of them
+    ("<title>Northwind Retail</title> No link.", None),
+    ("<title>Northwind Retail</title>" + LINKS + "<p>" + "Our software plans the week. " * 100, None),  # a real site
+    ("<title>Contoso Retail</title><a href='https://contosoretail.com'>Visit</a>", None),       # not its own name
+])
+def test_a_page_that_only_points_to_the_companies_that_followed_names_the_first(body, expected):
+    move = screened(Site({"https://northwind.com": body}), "northwind.com", "Northwind Corporation").get("northwind.com")
+    assert (move.target, move.renamed) == (expected, True) if expected else move is None
+
+
 def test_a_company_that_did_not_move_is_left_alone():
     site = Site({"https://oldco.com": "<title>Oldco</title>"})
     assert screened(site, "oldco.com", "Oldco") == {}
@@ -127,9 +143,9 @@ def test_leftover_companies_are_reused_only_for_their_own_region():
                "discovered_at": "2026-12-28T00:00:00+00:00"}
     rows = Rows([{"payload": {"region": "TX", "surplus": [dict(company, domain="t.com")]}},
                  {"payload": {"region": "GA", "surplus": [company]}}])
-    assert [c.domain for c in discover._saved_surplus(rows, "GA")] == ["a.com"]
-    assert discover._saved_surplus(rows, "CA") == []
-    assert discover._saved_surplus(object(), "GA") == []
+    assert [c.domain for c in discover._surplus_of(discover._last_discovery(rows, "GA"))] == ["a.com"]
+    assert discover._surplus_of(discover._last_discovery(rows, "CA")) == []
+    assert discover._surplus_of(discover._last_discovery(object(), "GA")) == []
 
 
 def discovered(domain, location="GA"):
@@ -155,7 +171,7 @@ def search_once(monkeypatch, found, *, limit, moved=None, saved=()):
         return moved or {}
 
     monkeypatch.setattr(site_screen, "screen", screen)
-    monkeypatch.setattr(discover, "_saved_surplus", lambda conn, region: list(saved))
+    monkeypatch.setattr(discover, "_surplus_of", lambda _last: list(saved))
     cfg = SimpleNamespace(resolve_region=lambda r: r or "GA", region_states=lambda r: {"GA"})
     stats = discover.DiscoveryStats()
     kept = asyncio.run(discover._discover_candidates(
@@ -187,3 +203,28 @@ def test_a_renamed_company_and_its_new_domain_are_one(monkeypatch):
     moved = {"a1.com": site_screen.Move("newa.com", True, "Newa")}
     kept, _, _ = search_once(monkeypatch, ["a1.com", "newa.com", "b1.com"], limit=2, moved=moved)
     assert kept == ["a1.com", "b1.com"]
+
+
+def test_a_page_pointing_to_a_stored_company_is_that_company_and_otherwise_stays(monkeypatch):
+    from csg.discovery import exclusion
+
+    moved = {"a1.com": site_screen.Move("a1retail.com", True)}
+    assert search_once(monkeypatch, ["a1.com", "b1.com"], limit=1, moved=moved)[0] == ["a1.com"]
+    stored = {"domain": "a1retail.com", "name": "A1 Retail", "region": "GA", "hq_state": "GA", "status": "scored"}
+    monkeypatch.setattr(exclusion.ResearchedIndex, "load", classmethod(
+        lambda cls, conn, scope, own=(), *, legacy=False: cls([stored], scope, own, legacy=legacy)))
+    kept, stats, _ = search_once(monkeypatch, ["a1.com", "b1.com"], limit=1, moved=moved)
+    assert kept == ["b1.com"] and not stats.moved_domains
+
+
+def test_a_site_that_answers_only_under_www_is_still_read():
+    class OnlyWww(Site):
+        async def fetch(self, url, **_):
+            if "//www." not in url:
+                return SimpleNamespace(url=url, status=0, body="", error="transport_error: ConnectError", redirects=())
+            return await super().fetch(url)
+
+    body = "<title>Northwind Retail and Northwind Money</title>" + LINKS
+    assert screened(OnlyWww({"https://www.northwind.com": body}), "northwind.com", "Northwind")["northwind.com"].target \
+        == "northwindretail.com"
+    assert screened(OnlyWww({}), "northwind.com", "Northwind") == {}

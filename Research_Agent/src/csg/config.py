@@ -95,6 +95,13 @@ def _any(patterns: list[re.Pattern[str]], text: str) -> bool:
     return any(p.search(text) for p in patterns)
 
 
+NON_TECHNICAL = "non_tech_ops"
+_ENGINEERING_TITLE = re.compile(r"\bengineer(?:s|ing)?\b", re.I)
+# Titles that say what the job is in any department: a systems engineer of a factory still runs its systems.
+_OWN_MEANING = re.compile(r"\b(?:systems?|networks?|applications?|support|solutions?|infrastructure|cloud|data|analytics|ai"
+                          r"|automation|security|technology|digital)\b", re.I)
+
+
 @dataclass
 class PracticeArea:
     key: str
@@ -116,6 +123,8 @@ class Config:
     urgency_patterns: list[re.Pattern[str]] = field(default_factory=list)
     contract_patterns: list[re.Pattern[str]] = field(default_factory=list)
     growth_signal_patterns: list[re.Pattern[str]] = field(default_factory=list)
+    # Work that shares words with the practice areas and is in none of them: any_title, engineering_title, unless.
+    unrelated_roles: dict[str, list[re.Pattern[str]]] = field(default_factory=dict)
 
     # -- convenience accessors -------------------------------------------
     @property
@@ -226,7 +235,29 @@ class Config:
         silently left unclassified. Returns *all* matches: a req can sit in
         more than one practice, and keeping only the first label discarded
         that overlap.
+
+        Civil, mechanical and other physical engineering is no technical
+        practice, whatever words its title shares with one (``_unrelated``).
         """
+        keys = self._matches(title, context)
+        if any(k != NON_TECHNICAL for k in keys) and self._unrelated(title or "", context or ""):
+            return [k for k in keys if k == NON_TECHNICAL]
+        return keys
+
+    def _unrelated(self, title: str, context: str) -> bool:
+        """Whether an opening is for work outside every technical practice (icp.yaml, unrelated_roles). The
+        department speaks only for a title that says too little by itself ("Project Manager", Civil/Site)."""
+        rules = self.unrelated_roles
+        if not rules or _any(rules["unless"], title):
+            return False
+        if _any(rules["any_title"], title):
+            return True
+        engineering = bool(_ENGINEERING_TITLE.search(title))
+        if (engineering or not self._matches(title, "")) and _any(rules["engineering_title"], title):
+            return True
+        return not _OWN_MEANING.search(title) and _any(rules["any_title"] + rules["engineering_title"], context)
+
+    def _matches(self, title: str, context: str) -> list[str]:
         direct = [a.key for a in self.enabled_areas if a.matches(title or "")]
         if direct:
             return direct
@@ -401,4 +432,6 @@ def load_config(path: str | Path | None = None) -> Config:
         urgency_patterns=_compile(raw["scoring"]["fill_pain"]["urgency_patterns"]),
         contract_patterns=_compile(raw["scoring"]["buying_signals"]["contract_patterns"]),
         growth_signal_patterns=_compile(raw["scoring"]["buying_signals"].get("growth_signal_patterns", [])),
+        unrelated_roles={k: _compile((raw.get("unrelated_roles") or {}).get(k) or [])
+                         for k in ("any_title", "engineering_title", "unless")} if raw.get("unrelated_roles") else {},
     )

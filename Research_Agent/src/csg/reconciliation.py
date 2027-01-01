@@ -30,7 +30,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Optional
 
-from . import headcount, research_fields
+from . import geo_scope, headcount, research_fields
 
 SOURCE_TIER_UNCLASSIFIED = 4
 ACCEPTED_STATUSES = frozenset({"accepted_and_mapped", "carried_forward"})
@@ -186,7 +186,10 @@ def resolve(candidates: list[Candidate]) -> Optional[Candidate]:
 
 def _agrees(field: str, a: Candidate, b: Candidate) -> bool:
     """Different wordings of one headcount band, or a number inside a band, are
-    not a disagreement. Only ranges that do not overlap are."""
+    not a disagreement. Only ranges that do not overlap are. Nor is one
+    headquarters written in two ways."""
+    if field == "headquarters":
+        return geo_scope.same_place(a.value, b.value)
     if field != "employee_range":
         return False
     left, right = headcount.range_bounds(a.value), headcount.range_bounds(b.value)

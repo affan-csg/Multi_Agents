@@ -203,11 +203,12 @@ class WebSearchProvider(DiscoveryProvider):
     _NETWORK_RETRIES = 2
     _NETWORK_RETRY_DELAY = 3.0
 
-    def _generate(self, prompt: str, *, kind: str = "discovery_search"):
+    def _generate(self, prompt: str, *, kind: str = "discovery_search", config: Optional[dict] = None):
         """One generate_content call, rotating through the key pool on daily
         quota exhaustion and retrying the same key on transient network
         errors. Raises the last error if every key is exhausted, every
-        network retry is spent, or no pool is configured."""
+        network retry is spent, or no pool is configured. `config` replaces the
+        request's settings, search tool included (serper_search reads with none)."""
         from .gemini_keys import make_gemini_client
 
         contents = prompt
@@ -218,14 +219,14 @@ class WebSearchProvider(DiscoveryProvider):
                 contents += "\n\n" + pipeline_v2.discovery_rule()
             elif budget := cost_controls.search_budget_rule("discovery"):
                 contents += "\n\n" + budget
-        config = {"temperature": 0.3, "tools": [{"google_search": {}}]}
-        if cap := cost_controls.max_output_tokens():
+        config = dict(config) if config is not None else {"temperature": 0.3, "tools": [{"google_search": {}}]}
+        if "max_output_tokens" not in config and (cap := cost_controls.max_output_tokens()):
             config["max_output_tokens"] = cap
 
         def call(key: str):
             client = make_gemini_client(key)
             with track("gemini", kind, run_id=self.run_id, model=_GEMINI_MODEL,
-                       stage="discovery" if kind == "discovery_search" else kind, prompt=contents) as u:
+                       stage="discovery" if kind.startswith("discovery_") else kind, prompt=contents) as u:
                 model_guard.enforce(_GEMINI_MODEL, where="web_search.discovery")
                 def send():
                     options = flex.next_attempt("discovery")

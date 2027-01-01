@@ -33,6 +33,12 @@ def offline_hq_check(monkeypatch):
     monkeypatch.setenv("RESEARCH_DISCOVERY_CHECK_HQ", "false")
 
 
+# The fit check reads front pages and careers pages: off unless a test turns it on with fakes.
+@pytest.fixture(autouse=True)
+def offline_fit_check(monkeypatch):
+    monkeypatch.setenv("RESEARCH_DISCOVERY_CHECK_FIT", "false")
+
+
 # --- ATS detection retry delay -----------------------------------------------
 # A board check that failed on a throttle or an outage is asked once more after a pause
 # (csg.ats.diagnostics). Tests answer 429/5xx from fakes, so they never wait for it.

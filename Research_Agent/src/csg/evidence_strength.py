@@ -508,8 +508,10 @@ def evidence_strength(outcome: dict[str, Any], evidence: list[dict[str, Any]], *
     """Class of one accepted field; see EVIDENCE_CLASSES (navigation_text is
     applied by the caller, which inspects the values)."""
     # A headcount band that overlaps another statement of it is not a conflict;
-    # ``conflicted`` already carries that judgement (see real_conflict).
-    if conflicted or (outcome.get("conflict") and field_name != "employee_range"):
+    # ``conflicted`` already carries that judgement (see real_conflict, which
+    # also says whether two headquarters are one place in other words).
+    if conflicted or (outcome.get("conflict") and field_name != "employee_range"
+                      and real_conflict(company, field_name, outcome, evidence, True)):
         return "contradicted"
     if outcome.get("previous_rejection"):
         return "contested"
@@ -535,7 +537,12 @@ def evidence_strength(outcome: dict[str, Any], evidence: list[dict[str, Any]], *
 def real_conflict(company: dict[str, Any], field_name: str, outcome: dict[str, Any],
                   evidence: list[dict[str, Any]], flagged: bool) -> bool:
     """A recorded conflict that still stands. Headcount bands that overlap were
-    flagged by an older rule that compared a band with its own lower bound."""
+    flagged by an older rule that compared a band with its own lower bound, and
+    headquarters by one that read "US" and "United States" as two places."""
+    if flagged and field_name == "headquarters":
+        accepted = (company.get("headquarters") or {}).get("value") if isinstance(company.get("headquarters"), dict) else None
+        others = [(c or {}).get("value") for c in outcome.get("conflicts") or []]
+        return not others or not all(geo_scope.same_place(accepted, other) for other in others)
     if not flagged or field_name != "employee_range":
         return flagged
     stated = [outcome.get("value"), (company.get("employee_count") or {}).get("value")

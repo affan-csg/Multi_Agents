@@ -296,7 +296,7 @@ def search(monkeypatch, rounds, sites, *, region="GA", limit=10, stored=(), part
         return await REAL_SCREEN(candidates, scope, sites)
 
     monkeypatch.setattr(hq_screen, "screen", screen)
-    monkeypatch.setattr(discover, "_saved_surplus", lambda conn, region: list(surplus))
+    monkeypatch.setattr(discover, "_surplus_of", lambda _last: list(surplus))
     conn = FakeConn()
     if stored:
         conn.add("companies", *stored)

@@ -6,9 +6,11 @@ is deterministic: no provider, no clock, no network.
 
 from __future__ import annotations
 
-from csg import reconciliation, research_fields
+import pytest
+
+from csg import evidence_strength, reconciliation, research_fields
 from csg.discovery import research
-from csg.models import Company
+from csg.models import Company, ProvenanceValue
 
 OFFICIAL = "https://acme.com/about"
 PRESS = "https://prnewswire.com/acme"
@@ -225,3 +227,33 @@ def test_reconciliation_details_do_not_leak_into_the_presented_summary():
     }
     presented = research.present_stored_enrichment_summary(company.research_outcomes)
     assert "_reconciliation" in presented
+
+
+# --- one headquarters, written in two ways ----------------------------------
+
+ATLANTA = {"city": "Atlanta", "state": "GA", "country": "United States"}
+
+
+@pytest.mark.parametrize("other, conflict", [
+    ({"city": "Atlanta", "state": "GA", "country": "US"}, False),
+    ({"city": "Atlanta", "state": "Georgia", "country": "USA"}, False),
+    ({"city": "atlanta", "state": "Georgia"}, False),
+    ({"city": "Austin", "state": "TX", "country": "US"}, True),
+    ({"city": "Atlanta", "state": "TX", "country": "US"}, True),            # a namesake city in another state
+    ({"city": "Atlanta", "state": "GA", "country": "Georgia Republic"}, True),
+    ({"state": "GA", "country": "US"}, True),                                 # names no city: not the same statement
+])
+def test_one_headquarters_in_other_words_is_no_conflict(other, conflict):
+    company = Company(domain="acme.com", name="Acme", headquarters=ProvenanceValue(
+        value=ATLANTA, source="gemini_grounded_search", url=OFFICIAL), research_evidence=[
+        _evidence("headquarters", ATLANTA, OFFICIAL, tier=1, retrieved_at="2026-12-30T00:00:00+00:00"),
+        _evidence("headquarters", other, OFFICIAL, tier=1, retrieved_at="2026-12-29T00:00:00+00:00"),
+    ], research_outcomes={"headquarters": {"status": "accepted_and_mapped", "criterion": "automatic_headquarters"}})
+    record = reconciliation.reconcile_field(company, "headquarters")
+    outcome = company.research_outcomes["headquarters"]
+    assert bool(record.get("conflicts")) is conflict and bool(outcome.get("conflict")) is conflict
+    # A record saved before this rule still carries the mark; it is judged when it is read.
+    outcome.update(conflict=True, conflicts=[{"value": other}])
+    stored = company.model_dump(mode="json")
+    strength = evidence_strength.accepted_field_strength(stored, "headquarters")
+    assert (strength == "contradicted") is conflict

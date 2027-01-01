@@ -185,6 +185,30 @@ describe("discovery found-versus-requested", () => {
     expect(describeDiscoveryTarget(run).parts).toContain("7 companies left out before research because of location");
   });
 
+  it("names the companies left out because they do not fit", () => {
+    const run = { discovery_target: 2, eligible_found: 2, discovery_stop_reason: "target_reached" as const };
+    const reason = "not a technology company (its own site: brewery); no open job could be confirmed";
+    const one = describeDiscoveryTarget({ ...run, excluded_before_discovery: { unsuitable: 1 }, left_out_by_fit: [{ domain: "a.com", reason }] });
+    expect(one.parts).toContain(`1 company left out before research because CSG could not sell to it: a.com (${reason})`);
+    const many = describeDiscoveryTarget({ ...run, excluded_before_discovery: { unsuitable: 6 },
+      left_out_by_fit: Array.from({ length: 6 }, (_, i) => ({ domain: `c${i}.com` })) }).parts.join(" ");
+    expect(many).toContain("6 companies left out before research because CSG could not sell to them: c0.com");
+    expect(many).toContain("; and 1 more");
+    expect(many).not.toContain("c5.com");
+  });
+
+  it("says how discovery with Serper went, and when Google Search was used", () => {
+    const run = { discovery_target: 5, eligible_found: 5, discovery_rounds: 2, discovery_stop_reason: "target_reached" as const };
+    expect(describeDiscoveryTarget(run).parts).toHaveLength(1);
+    const used = describeDiscoveryTarget({ ...run, discovery_search: {
+      provider: "serper_search", names: 40, left_out_it_services: 6, left_out_not_a_company: 1, left_out_closed: 1,
+      left_out_no_website: 3, google_asked_because: "serper_refused" } }).parts;
+    expect(used).toContain("Serper named 40 companies; left out 6 IT service firms or agencies, 2 that are not operating companies, 3 without a confirmed website");
+    expect(used).toContain("Google Search was asked as well: Serper refused the requests (key or credits)");
+    const unused = describeDiscoveryTarget({ ...run, discovery_search: { serper_not_used: "no_key" } }).parts;
+    expect(unused).toContain("Companies were found with Google Search, not Serper: its key is missing");
+  });
+
   it("names the round limit", () => {
     const { parts } = describeDiscoveryTarget({
       discovery_target: 50, eligible_found: 20, discovery_rounds: 8, discovery_stop_reason: "round_limit",

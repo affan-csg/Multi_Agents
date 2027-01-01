@@ -35,13 +35,14 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Optional
 
-from . import contacts as contacts_mod, db, export, geo_scope, job_search, jobs_first_monitor, leadership_check, pipeline, qualify as qualify_mod, snapshots, handoff, run_budget, site_screen, research_gate, hq_lookup, hq_screen, refresh
+from . import contacts as contacts_mod, db, export, geo_scope, job_search, jobs_first_monitor, leadership_check, pipeline, qualify as qualify_mod, snapshots, handoff, run_budget, site_screen, research_gate, fit_screen, hq_lookup, hq_screen, refresh
 from .discovery import pipeline_v2
 from .dedupe import Match, normalize_domain
 from .config import Config, load_config
 from .db import SupabaseConn
 from .discovery import (DiscoveryError, WebSearchProvider, deduplicate_and_resolve,
                         enrich_company_firmographics)
+from .discovery import serper_search
 from .discovery import exclusion, identity, reply_journal, site_profile
 from .discovery.research import (
     ENRICH_REQUEST_VERSION, completed_enrichment_stages, enrichment_completeness,
@@ -441,6 +442,9 @@ class DiscoveryStats:
     """Why the search stopped: target_reached, exhausted (stall rounds in a row
     found nothing new), round_limit, provider_error, no_results or single_pass."""
     discovery_exhausted: bool = False
+    discovery_search: Optional[dict[str, Any]] = None
+    """How plain Serper searches found the companies (serper_search.report): names read, left out and why, websites,
+    and why Google was asked as well. None, and left out of the result, when Google alone is asked."""
     discovery_error: Optional[str] = None
     moved_domains: list[dict[str, str]] = field(default_factory=list)
     """Companies left out before research because their domain now leads to another
@@ -451,6 +455,9 @@ class DiscoveryStats:
     """Companies left out before research because they are headquartered outside the run, or nothing could
     confirm that they are in it (`basis: unconfirmed`): why, and the page (or stored research) that says so. The
     counts are `out_of_region` and `headquarters_unconfirmed` in `excluded_before_discovery`."""
+    left_out_by_fit: list[dict[str, Any]] = field(default_factory=list)
+    """Companies left out before research because CSG could not sell to them (`fit_screen`): not a technology company and
+    no opening that could make it a prospect, or an IT services firm. Counted as `unsuitable`; nothing is stored."""
     outside_after_research: list[dict[str, Any]] = field(default_factory=list)
     """Companies only research itself placed outside the run: stored with their research for their own region, never
     counted toward the target, and replaced while the search still finds others."""
@@ -523,6 +530,7 @@ class DiscoveryStats:
             "discovery_error": self.discovery_error,
             "excluded_before_discovery": self.excluded_before_discovery,
             "left_out_by_location": self.left_out_by_location,
+            "left_out_by_fit": self.left_out_by_fit,
             "outside_after_research": self.outside_after_research,
             "unlocated_matches": self.unlocated_matches,
             "same_company_in_batch": self.same_company_in_batch,
@@ -579,6 +587,8 @@ class DiscoveryStats:
             "advancement_error": self.advancement_error,
             "outreach": self.outreach,
         }
+        if self.discovery_search is not None:
+            payload["discovery_search"] = self.discovery_search
         if self.jobs_first_monitor is not None:
             payload["jobs_first_monitor"] = self.jobs_first_monitor
         return present_discover_result(payload)
@@ -1055,9 +1065,11 @@ def _discovery_state(payload: dict[str, Any]) -> dict[str, Any]:
     }
     for name in ("candidates", "surplus"):
         state[name] = list(payload.get(name) or [])
-    state["left_out_by_location"] = list(figures.get("left_out_by_location") or [])
+    for name in ("left_out_by_location", "left_out_by_fit"):
+        state[name] = list(figures.get(name) or [])
     state["seen"] = sorted({*(state.get("seen") or []), *(
-        c["domain"] for name in ("candidates", "surplus", "left_out_by_location") for c in state[name])})
+        c["domain"] for name in ("candidates", "surplus", "left_out_by_location", "left_out_by_fit")
+        for c in state[name])})
     return state
 
 
@@ -1078,14 +1090,16 @@ def _discovery_stats_snapshot(stats: DiscoveryStats) -> dict[str, Any]:
         "discovery_error": stats.discovery_error,
         "excluded_before_discovery": stats.excluded_before_discovery,
         "left_out_by_location": stats.left_out_by_location,
+        "left_out_by_fit": stats.left_out_by_fit,
         "unlocated_matches": stats.unlocated_matches,
         "moved_domains": stats.moved_domains,
+        **({"discovery_search": stats.discovery_search} if stats.discovery_search else {}),
     }
 
 
 def _restore_discovery_stats(stats: DiscoveryStats, checkpoint: Optional[dict[str, Any]]) -> None:
     saved = ((checkpoint or {}).get("payload") or {}).get("discovery_stats") or {}
-    for name in _discovery_stats_snapshot(stats):
+    for name in (*_discovery_stats_snapshot(stats), "discovery_search"):
         if name in saved:
             setattr(stats, name, saved[name])
     stats.discovery_surplus = list(((checkpoint or {}).get("payload") or {}).get("surplus") or [])
@@ -1153,23 +1167,23 @@ _SURPLUS_KEPT = 30
 _SURPLUS_DAYS = 45
 
 
-def _saved_surplus(conn: Any, region: str) -> list[CompanyCandidate]:
-    """What the newest discovery of this region left over. Nothing when it cannot be read."""
+def _last_discovery(conn: Any, region: str) -> dict[str, Any]:
+    """What the newest finished discovery of this region saved. Nothing when it cannot be read."""
     since = (datetime.now(timezone.utc) - timedelta(days=_SURPLUS_DAYS)).isoformat()
     try:
         rows = conn.select("agent_job_checkpoints", checkpoint_key="eq.discovery", status="eq.done",
                            updated_at=f"gte.{since}", select="payload", order="updated_at.desc", limit=10)
     except Exception:
+        return {}
+    return next((p for row in rows if (p := row.get("payload") or {}).get("region") == region), {})
+
+
+def _surplus_of(discovery: dict[str, Any]) -> list[CompanyCandidate]:
+    """What a saved discovery left over."""
+    try:
+        return [CompanyCandidate.model_validate(c) for c in discovery.get("surplus") or []]
+    except Exception:
         return []
-    for row in rows:
-        payload = row.get("payload") or {}
-        if payload.get("region") != region:
-            continue
-        try:
-            return [CompanyCandidate.model_validate(c) for c in payload.get("surplus") or []]
-        except Exception:
-            return []
-    return []
 
 
 def _placed(
@@ -1234,7 +1248,19 @@ async def _discover_candidates(
             return {}
         if on_progress:
             on_progress("discover", done, limit, "checking headquarters")
-        return await hq_lookup.look_up(some, scope, run_id=run_id, ask_google=getattr(provider, "locate", None))
+        return await hq_lookup.look_up(some, scope, run_id=run_id, ask_google=getattr(provider, "locate", None),
+                                       said_before=getattr(provider, "said", None))
+
+    async def unfit(some: list[CompanyCandidate], done: int) -> dict[str, fit_screen.Misfit]:
+        """Free, and asked before the headquarters look-up, which is not."""
+        if not some or not fit_screen.enabled(isinstance(provider, serper_search.SerperDiscovery)):
+            return {}
+        if on_progress:
+            on_progress("discover", done, limit, "checking that the companies fit")
+        found = await fit_screen.screen(some, cfg)
+        stats.left_out_by_fit += [{"domain": c.domain, "name": c.name, **found[c.domain].as_dict()}
+                                  for c in some if c.domain in found]
+        return found
 
     def leave_out(candidate: CompanyCandidate, why: hq_screen.Verdict) -> None:
         stats.left_out_by_location.append(
@@ -1244,10 +1270,12 @@ async def _discover_candidates(
     if not exclusion.enabled():
         stats.discovery_rounds, stats.discovery_stop_reason = 1, "single_pass"
         once = deduplicate_and_resolve(await provider.discover(region=region, limit=limit))
+        misfits = await unfit(once, 0)
+        once = [c for c in once if c.domain not in misfits]
         checked = await hq_screen.screen(once, scope)
         looked = await look_up(
             [c for c in once if checked.get(c.domain, hq_lookup.OPEN).place == hq_screen.UNKNOWN], 0)
-        kept, tally = [], exclusion.ExclusionCounts()
+        kept, tally = [], exclusion.ExclusionCounts(unsuitable=len(misfits))
         for candidate in once:
             why = hq_lookup.settle(candidate, checked.get(candidate.domain), looked.get(candidate.domain),
                                    scope) if checking else None
@@ -1256,7 +1284,7 @@ async def _discover_candidates(
                 leave_out(candidate, why)
             else:
                 kept.append(candidate)
-        if stats.left_out_by_location:
+        if stats.left_out_by_location or misfits:
             stats.excluded_before_discovery = tally.location()
         return sorted(kept, key=lambda c: hq_screen.rank(c, checked.get(c.domain), scope))[:limit]
 
@@ -1287,10 +1315,22 @@ async def _discover_candidates(
         waiting = [CompanyCandidate.model_validate(c)
                    for c in [*partial.get("held_back", []), *partial.get("surplus", [])]]
         stats.left_out_by_location = list(partial.get("left_out_by_location", []))
+        stats.left_out_by_fit = list(partial.get("left_out_by_fit", []))
     eligible_keys = {normalize_domain(c.domain) for c in eligible}
     same_batch = identity.IdentityRegistry()
     for held in eligible:
         same_batch.hold(held.domain, held.name)
+    # Discovery with plain searches (discovery/serper_search.py) goes on where this run, or the last run of this
+    # region, stopped. It recognises stored companies by itself, before paying to look one up.
+    plain = provider if isinstance(provider, serper_search.SerperDiscovery) else None
+    last = _last_discovery(conn, region) if (plain or pipeline_v2.enabled()) and not partial else {}
+    if plain:
+        plain.resume((partial or last.get("state") or {}).get("search"), same_run=bool(partial))
+
+    def known(domain: str, name: str) -> Optional[str]:
+        match = index.match(domain, name)
+        return match.stored.domain if match else None
+
     cap = exclusion.prompt_exclude_max()
     last_returned = last_added = 0
     stop: Optional[str] = None
@@ -1345,6 +1385,11 @@ async def _discover_candidates(
                 break
             # Only the next companies the target still needs are looked up, so nothing is paid for the rest.
             now, ranked = ranked[:room], ranked[room:]
+            # A company already stored was judged by its research; only a new one is asked about.
+            misfits = await unfit([c for _, c, d, _ in now if not d.matched_by and d.verdict != exclusion.OWN_RUN], len(eligible))
+            counts.unsuitable += len(misfits)
+            rejected.extend((c.name or c.domain, c.domain) for _, c, _, _ in now if c.domain in misfits)
+            now = [item for item in now if item[1].domain not in misfits]
             looked = await look_up([c for order, c, _, _ in now if order != hq_screen.CONFIRMED], len(eligible))
             for order, candidate, decision, move in now:
                 key = normalize_domain(decision.domain)
@@ -1386,7 +1431,7 @@ async def _discover_candidates(
 
     # Companies an earlier search of this region returned and did not need: judged like
     # any other candidate, so anything researched since is left out, and free.
-    reused = _saved_surplus(conn, region) if pipeline_v2.enabled() and not partial else []
+    reused = _surplus_of(last) if pipeline_v2.enabled() else []
     if reused:
         seen.update(c.domain for c in reused)
         await admit(reused, {})
@@ -1395,6 +1440,8 @@ async def _discover_candidates(
         stats.discovery_rounds = rounds
         stats.excluded_before_discovery = counts.as_dict()
         stats.unlocated_matches = counts.unlocated_matches
+        if plain:
+            stats.discovery_search = plain.report()
         if on_progress:
             on_progress("discover", len(eligible), limit,
                         f"new companies found (search round {rounds})")
@@ -1405,17 +1452,20 @@ async def _discover_candidates(
             "candidates": [c.model_dump(mode="json") for c in eligible],
             "surplus": list(stats.discovery_surplus),
             "rejected": [list(r) for r in rejected],
-            "left_out_by_location": stats.left_out_by_location,
+            "left_out_by_location": stats.left_out_by_location, "left_out_by_fit": stats.left_out_by_fit,
             "counts": {k: getattr(counts, k) for k in exclusion.ExclusionCounts.__dataclass_fields__},
+            **({"search": plain.state()} if plain else {}),
         }
 
     while stop is None:
         if len(eligible) >= limit:
             stop = "target_reached"
-        elif rounds >= DISCOVERY_MAX_ROUNDS:
+        elif rounds >= (plain.rounds_allowed(DISCOVERY_MAX_ROUNDS) if plain else DISCOVERY_MAX_ROUNDS):
             stop = "round_limit"
         elif stalled >= DISCOVERY_STALL_ROUNDS:
             stop = "exhausted"
+        if stop in ("round_limit", "exhausted") and plain and plain.widen(rounds, stop):
+            stop, stalled = None, 0         # companies are missing: Google is asked for the rest
         if stop:
             break
         if ensure_owned:
@@ -1436,7 +1486,8 @@ async def _discover_candidates(
                         f"Searching (round {rounds + 1})...")
         try:
             found = await _call_with_compatible_kwargs(
-                provider.discover, region=region, limit=ask, round_index=rounds, exclude=hint[:cap])
+                provider.discover, region=region, limit=ask, round_index=rounds, exclude=hint[:cap],
+                **({"known": known} if plain else {}))
         except DiscoveryError as exc:
             if rounds == 0 and not partial:
                 raise  # nothing was ever found: a broken provider, not an empty region
@@ -1446,13 +1497,14 @@ async def _discover_candidates(
         batch = [c for c in returned if c.domain not in seen]
         seen.update(c.domain for c in batch)
         moved = await site_screen.screen(batch) if pipeline_v2.enabled() else {}
-        placed_before = len(stats.left_out_by_location)
+        placed_before = len(stats.left_out_by_location) + len(stats.left_out_by_fit)
         added = await admit(batch, moved)
         rounds += 1
         last_returned, last_added = len(returned), added
-        # New companies in the wrong place do not show that the region has run out: the next round looks elsewhere.
-        stalled = 0 if added or len(stats.left_out_by_location) > placed_before else stalled + 1
-        if rounds == 1 and not returned:
+        # New companies in the wrong place, or that do not fit, do not show that the region has run out.
+        new_ones = len(stats.left_out_by_location) + len(stats.left_out_by_fit) > placed_before
+        stalled = 0 if added or new_ones else stalled + 1
+        if rounds == 1 and not returned and not (plain and plain.widen(rounds, "no_results")):
             stop = "no_results"  # an empty answer is an answer; same as before top-up existed
         rejected[:] = rejected[-cap:] if cap else []
         _report()
@@ -1543,7 +1595,12 @@ async def run_discovery(
                 timeout=float(h["timeout_seconds"]), cache_ttl_hours=float(h["cache_ttl_hours"]),
                 max_concurrency=int(h["max_concurrency"]), use_cache=use_cache,
             ) as fetcher:
-                provider = WebSearchProvider(fetcher=fetcher, cfg=cfg, run_id=rid)
+                plain, why_not = serper_search.choice()
+                provider = (serper_search.SerperDiscovery if plain else WebSearchProvider)(
+                    fetcher=fetcher, cfg=cfg, run_id=rid)
+                if why_not:     # asked for, but not allowed or not set up: Google is used, and this says why
+                    print(f"  [WARN] {serper_search.SWITCH} is set but not used: {why_not}")
+                    stats.discovery_search = {"provider": provider.name, "serper_not_used": why_not}
                 found = await _discover_candidates(
                     provider, conn, cfg, region, target, rid, stats, report if on_progress else None,
                     checkpoint_save, ensure_owned, state)
@@ -1555,7 +1612,7 @@ async def run_discovery(
             if ensure_owned:
                 ensure_owned()
             state = {k: v for k, v in (stats.discovery_state or {}).items()
-                     if k in ("rounds", "stalled", "seen", "rejected", "counts")}
+                     if k in ("rounds", "stalled", "seen", "rejected", "counts", "search")}
             if checkpoint_save and not checkpoint_save("discovery", "done", {
                 "provider_name": provider_name,
                 "candidates": [candidate.model_dump(mode="json") for candidate in candidates],
@@ -1635,7 +1692,7 @@ async def run_discovery(
                     matches.setdefault(decision.domain, Match(decision.domain, decision.matched_by or "domain"))
                     match_reasons.setdefault(decision.domain, decision.verdict)
                     provider_rows = [{
-                        "domain": decision.domain, "provider_name": provider_name, "url": c.source_url,
+                        "domain": decision.domain, "provider_name": c.source or provider_name, "url": c.source_url,
                         "discovered_at": c.discovered_at.isoformat() if c.discovered_at else None,
                     }]
                     try:
@@ -1727,7 +1784,7 @@ async def run_discovery(
                 pairs.append((candidate, company))
                 rows.append({
                     "domain": candidate.domain,
-                    "provider_name": provider_name,
+                    "provider_name": candidate.source or provider_name,
                     "url": candidate.source_url,
                     "discovered_at": (candidate.discovered_at.isoformat()
                                       if candidate.discovered_at else None),

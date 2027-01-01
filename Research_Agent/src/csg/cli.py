@@ -307,6 +307,7 @@ def _discovery_target_lines(stats) -> list[str]:
              f"[dim]({text}; {stats.discovery_rounds} search round(s))[/dim]"]
     skipped = dict(stats.excluded_before_discovery or {})
     outside = skipped.pop("out_of_region", 0) + skipped.pop("headquarters_unconfirmed", 0)
+    unsuitable = skipped.pop("unsuitable", 0)
     if any(skipped.values()):
         lines.append("[dim]skipped as already researched: "
                      + ", ".join(f"{count} {name.replace('_', ' ')}" for name, count in skipped.items() if count)
@@ -317,6 +318,10 @@ def _discovery_target_lines(stats) -> list[str]:
         lines.append(f"[dim]left out before research because of location: {outside}"
                      + (f": {named}" if named else "") + (f", and {more} more" if named and more > 0 else "")
                      + "[/dim]")
+    if unsuitable:
+        named = ", ".join(f"{c['domain']} ({c['reason']})" for c in stats.left_out_by_fit[:10])
+        lines.append(f"[dim]left out before research because they do not fit: {unsuitable}"
+                     + (f": {named}" if named else "") + "[/dim]")
     if stats.outside_after_research:
         named = ", ".join(f"{c['domain']} ({c['reason']})" for c in stats.outside_after_research[:10])
         lines.append(f"[dim]placed outside the region by research, not counted, kept for their own region: "

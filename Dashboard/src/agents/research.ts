@@ -66,6 +66,9 @@ export interface ExcludedBeforeDiscovery {
   /** Nothing could confirm a headquarters in the run's states, on its own site or in a look-up; also named in
    *  `left_out_by_location` (basis "unconfirmed"). Nothing is stored for it, so a later run may find it again. */
   headquarters_unconfirmed?: number;
+  /** Not a technology company and no opening that could make it a prospect, or an IT services firm; named in
+   *  `left_out_by_fit`. Nothing is stored for it. */
+  unsuitable?: number;
   /** Qualified in any earlier run, suppressed or disqualified. */
   settled?: number;
 }
@@ -159,8 +162,17 @@ export interface RunResult {
   /** Companies only research itself placed outside the region: not counted toward the target, replaced while the
    *  search still found others, and kept for their own region. */
   outside_after_research?: { domain: string; name?: string | null; reason?: string }[];
+  /** Present when Serper was set to find the companies (RESEARCH_DISCOVERY_PROVIDER): what it read and left out,
+   *  why Google was asked as well, or why Serper was not used at all. */
+  discovery_search?: {
+    provider?: string; names?: number; websites?: number; left_out_it_services?: number;
+    left_out_not_a_company?: number; left_out_closed?: number; left_out_no_website?: number;
+    google_asked_because?: string; serper_not_used?: string;
+  };
   /** Companies left out before research because of where they are headquartered, and what says so. */
   left_out_by_location?: { domain: string; name?: string | null; reason?: string; url?: string; excerpt?: string; basis?: string }[];
+  /** Companies left out before research because CSG could not sell to them, and why. */
+  left_out_by_fit?: { domain: string; name?: string | null; code?: string; reason?: string; url?: string; excerpt?: string }[];
   /** Eligible companies that matched a stored company with no known state. */
   unlocated_matches?: number;
   existing_matches?: Array<{ domain: string; matched_by: "domain" | "name" }>;

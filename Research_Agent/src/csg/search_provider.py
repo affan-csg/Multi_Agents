@@ -228,23 +228,25 @@ class Query(str):
 
     provider: str = ""
     people: bool = False        # it looks for who leads the company
+    can_wait: bool = False      # it only adds more leaders: leadership_check may make it once the tier is known
 
     @classmethod
-    def of(cls, provider: str, text: str, people: bool = False) -> "Query":
+    def of(cls, provider: str, text: str, people: bool = False, can_wait: bool = False) -> "Query":
         made = cls(text)
-        made.provider, made.people = provider, people
+        made.provider, made.people, made.can_wait = provider, people, can_wait
         return made
 
 
 _PEOPLE = frozenset({"leadership", "founders", "missing_roles", "leadership_changes", "office_conflict",
                      "unconfirmed_people"})
+_MORE_LEADERS = "{who} CFO COO president chief product officer"      # Exa's second search for people
 # The hybrid's first round. Two searches on Exa find most leaders and quote the page that names them; the
 # rest go to Serper, with people looked for in several places because each names different ones.
 _HYBRID: tuple[tuple[frozenset[str], str, str], ...] = (
     (_PEOPLE, EXA, "{who} leadership team CEO founder executives"),
     (frozenset({"funding", "total_funding", "funding_rounds", "investors", "valuation"}), EXA,
      "{who} funding round raised investors"),
-    (_PEOPLE, EXA, "{who} CFO COO president chief product officer"),
+    (_PEOPLE, EXA, _MORE_LEADERS),
     (_PEOPLE, SERPER, 'site:linkedin.com/in {quoted} CEO OR CTO OR CFO OR COO OR "vice president" OR founder'),
     (_PEOPLE, SERPER, '{quoted} appoints OR names OR joins chief officer OR "vice president"'),
     (_PEOPLE, SERPER, "{who} chief technology officer CTO vice president of engineering"),
@@ -286,7 +288,7 @@ def _hybrid_queries(company: Company, name: str, stage: str, wanted: set[str], m
         rows = [*_HYBRID, *((fields, SERPER, text) for fields, text in _FIRST if not fields & special
                             or fields - special >= {"recent_news"})]
     quoted = '"' + " ".join((name or company.domain.split(".")[0]).replace('"', " ").split()) + '"'
-    chosen = [Query.of(provider, text, fields == _PEOPLE) for fields, provider, template in rows
+    chosen = [Query.of(provider, text, fields == _PEOPLE, template == _MORE_LEADERS) for fields, provider, template in rows
               if fields & wanted and (text := template.format(
                   who=_who(company, name, provider), quoted=quoted, y=year)) not in made]
     room = max(0, HYBRID_MAX_QUERIES - len(made))
@@ -365,6 +367,11 @@ def join(results: list[Result], more: list[Result]) -> list[Result]:
         first.published = first.published or result.published
         out.append(first)
     return out
+
+
+def merged(results: list[Result], more: list[Result]) -> list[Result]:
+    """The results of two rounds of searches as one list, an address both returned as one entry with both texts."""
+    return _merge([results, more]) if more else results
 
 
 def new_client() -> httpx.AsyncClient:
@@ -840,6 +847,20 @@ def leave_out_former(company: Company, data: dict[str, Any], found: Found) -> di
     return data
 
 
+def states_headcount(company: Company, found: Found) -> bool:
+    """Whether a result gives a number of employees in a sentence about this company."""
+    subject = subject_for(company)
+    return any(_ours(page, about, line) and consistency.headcounts_in(line)
+               for result in found.results for page, about in ((document(result), subject(result.url)),)
+               for line in _sentences(page))
+
+
+def _ours(page: cm.Document, about: cm.Subject, line: str) -> bool:
+    """On a page about the company a line may leave its name out, but not name somebody else who employs."""
+    return len(line) <= 600 and about.about(page, line) and (
+        about.named_in(line) or not re.search(r"\b[A-Z][\w&]+,? (?:has|had|employs|with|counts)\b", line))
+
+
 def note_headcounts(company: Company, found: Found) -> None:
     """The hybrid keeps every headcount a result states of this company, so that sources that disagree are shown
     as such. One figure is still the value, chosen and checked as before."""
@@ -847,15 +868,10 @@ def note_headcounts(company: Company, found: Found) -> None:
         return
     key, subject = consistency.HEADCOUNTS_KEY, subject_for(company)
 
-    def ours(page: cm.Document, about: cm.Subject, line: str) -> bool:
-        """On a page about the company a line may leave its name out, but not name somebody else who employs."""
-        return len(line) <= 600 and about.about(page, line) and (
-            about.named_in(line) or not re.search(r"\b[A-Z][\w&]+,? (?:has|had|employs|with|counts)\b", line))
-
     held = list((company.research_outcomes.get(key) or {}).get("items") or [])
     for result in found.results:
         page, about = document(result), subject(result.url)
-        for low, high, text in dict.fromkeys(f for line in _sentences(page) if ours(page, about, line)
+        for low, high, text in dict.fromkeys(f for line in _sentences(page) if _ours(page, about, line)
                                              for f in consistency.headcounts_in(line)):
             if len(held) < 12 and not any(h["low"] == low and h["high"] == high for h in held):
                 when = recency.date_in(result.published)

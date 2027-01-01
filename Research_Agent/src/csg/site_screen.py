@@ -9,6 +9,10 @@ somebody else:
 * nothing states it: it is left out of this run and reported with where it went, so a
   search is not paid for a company that may no longer exist on its own.
 
+A front page that does not redirect but only points to a site under a longer form of its
+name (``aliases.signposted``) is treated like a rename: the company is left out when that
+site is already stored, and otherwise researched as before.
+
 Either way the new domain is returned, so a candidate that is already stored under it
 is recognised as the same company. A page that cannot be read says nothing.
 """
@@ -27,18 +31,24 @@ _PROOF_SECONDS = 60.0
 
 @dataclass(frozen=True)
 class Move:
-    target: str            # the domain the home page now lives on
-    renamed: bool          # the new site states that this company took that name
+    target: str            # the domain the home page now lives on, or points to
+    renamed: bool          # the new site states that this company took that name, or the old one points to it
     new_name: Optional[str] = None
 
 
 async def _check(fetcher: Any, domain: str, name: Optional[str]) -> Optional[Move]:
+    def unread(page: Any) -> bool:
+        return bool(getattr(page, "error", None)) and not getattr(page, "redirects", None)
+
     page = await fetcher.fetch(f"https://{domain}")
-    if getattr(page, "error", None) and not getattr(page, "redirects", None):
+    if unread(page) and not getattr(page, "status", 0) and not domain.startswith("www."):
+        page = await fetcher.fetch(f"https://www.{domain}")     # some sites answer only under "www."
+    if unread(page):
         return None
     target = aliases.moved_permanently_to_front_page(domain, page)
     if not target:
-        return None
+        other = aliases.signposted(domain, page)
+        return Move(other, True) if other else None
     if aliases.rebrand_alias(domain, name, page.url, page.body):
         return Move(target, True)          # the new name visibly continues the old one
     try:

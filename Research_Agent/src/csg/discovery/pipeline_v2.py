@@ -661,12 +661,26 @@ async def run(ctx: Context) -> None:
                 state["skipped"].append({"stage": stage, "why": "no_search_left"})
                 return False
             searches_made.extend(texts)
+            # A search that only adds leaders waits for the tier with the second reading, when that is switched on.
+            waiting = [t for t in texts if getattr(t, "can_wait", False)] if leadership_check.search_later(ctx) else []
+            if len(waiting) < len(texts):
+                texts = [t for t in texts if t not in waiting]
+            else:
+                waiting = []
             found = await search_provider.find(company, provider, texts, run_id=ctx.run_id)
             opened, done = 0, None
             async with search_provider.Reader() as reader:
                 if found.answered and provider in (search_provider.SERPER, search_provider.HYBRID):
                     opened = await search_provider.open_pages(company, found, reader)
                 if found.answered:
+                    if waiting and (not search_provider.people_prompt(company, ctx.name, asked, found, texts)[0]
+                                    or "employee_range" in asked and not search_provider.states_headcount(company, found)):
+                        # No second reading to wait for, or nothing states the company's size, which is scored.
+                        extra = await search_provider.find(company, provider, waiting, run_id=ctx.run_id)
+                        found.count(extra)
+                        found.targeted -= len(extra.queries)
+                        found.results = search_provider.merged(found.results, extra.results)
+                        texts, waiting = [*texts, *waiting], []
                     reader.offer(found)
                     note = (search_provider.AGAIN_NOTE if stage == "recover"
                             else "" if corpus.readable else search_provider.BLOCKED_NOTE)
@@ -676,7 +690,7 @@ async def run(ctx: Context) -> None:
                     # Held back until the tier is known, when that is switched on (csg/leadership_check.py).
                     later = bool(who) and leadership_check.hold(ctx, leadership_check.Reading(
                         stage, ctx.name, tuple(asked), dataclasses.replace(found, results=everything), list(texts),
-                        list(searches_made)), state)
+                        list(searches_made), waiting=waiting), state)
                     if who and not later:
                         state.pop(leadership_check.KEY, None)       # read again now: nothing is owed any more
                     read: list[dict[str, Any]] = []
