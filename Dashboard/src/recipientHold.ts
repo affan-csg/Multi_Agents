@@ -115,27 +115,12 @@ export function holdSummary(items: Held[]): string | null {
   return counts.length ? `${head}: ${counts.join(", ")}` : head;
 }
 
-/** Pending items Send would hold back and return to review (an address nobody approved, one that changed or
- *  that cannot be used): "2 pending prospects will be held at Send: 1 accept-all email, 1 recipient changed". */
-export function sendBlockSummary(items: Held[]): string | null {
-  const blocked = items.filter((i) => i.stage === "pending" && i.send_blocked);
-  if (blocked.length === 0) return null;
-  const counts = RECIPIENT_REASONS
-    .map((reason) => ({ reason, n: blocked.filter((i) => i.hold_reasons?.includes(reason)).length }))
-    .filter((c) => c.n > 0)
-    .map((c) => `${c.n} ${HOLD_LABEL[c.reason].toLowerCase()}`);
-  const head = `${blocked.length} pending prospect${blocked.length === 1 ? " will" : "s will"} be held at Send`;
-  return counts.length ? `${head}: ${counts.join(", ")}` : head;
-}
-
-/** What a pending card says about its recipient: the reasons Send would hold it, or how it is cleared. */
-export function pendingNote(item: Held): { label: string; tone: "warn" | "ok" } | null {
+/** What a pending card says about its recipient: a verified address, or nothing. An unverified address a person
+ *  approved is settled, so it is not warned about again. */
+export function pendingNote(item: Held): { label: string; tone: "ok" } | null {
   if (item.stage !== "pending") return null;
-  if (item.send_blocked) return null; // the hold chips say it
+  if (item.send_blocked) return null;
   if (item.recipient_status === "valid") return { label: "Verified email", tone: "ok" };
-  if (item.recipient_status === "unverified" && item.recipient_approved) {
-    return { label: "Approved unverified email", tone: "warn" };
-  }
   return null;
 }
 

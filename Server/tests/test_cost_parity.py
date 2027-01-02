@@ -20,6 +20,13 @@ from csg import model_guard as research_guard  # noqa: E402
 from outreach import model_guard as outreach_guard  # noqa: E402
 
 
+def test_the_guard_that_keeps_tests_off_live_databases_is_the_same_in_both_agents():
+    from csg import live_guard as ours
+    from outreach import live_guard as theirs
+
+    assert inspect.getsource(ours) == inspect.getsource(theirs)
+
+
 def test_cost_modules_are_byte_identical():
     research_src = inspect.getsource(research_cost)
     outreach_src = inspect.getsource(outreach_cost)

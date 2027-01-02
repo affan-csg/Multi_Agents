@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   HOLD_EXPLANATION, HOLD_LABEL, RECIPIENT_REASONS, bulkRedraftSummary, describeSendResult, holdExplanation, holdSummary,
-  keptDraftNotice, pendingNote, sendBlockSummary,
+  keptDraftNotice, pendingNote,
 } from "./recipientHold";
 import { describeDiscoverResult } from "./discoverResult";
 
@@ -39,25 +39,20 @@ describe("hold reasons", () => {
   });
 });
 
-describe("pending items Send would hold", () => {
-  it("counts them apart from the review column", () => {
+describe("pending items", () => {
+  it("are never counted as needing review", () => {
     const items = [
       { stage: "pending", send_blocked: true, hold_reasons: ["accept_all_recipient" as const] },
       { stage: "pending", send_blocked: true, hold_reasons: ["recipient_changed" as const] },
       { stage: "pending", send_blocked: false, hold_reasons: [] },
       { stage: "needs_review", hold_reasons: ["needs_contact" as const] },
     ];
-    expect(sendBlockSummary(items)).toBe(
-      "2 pending prospects will be held at Send: 1 accept-all email, 1 recipient changed",
-    );
-    expect(sendBlockSummary([{ stage: "pending" }])).toBeNull();
     expect(holdSummary(items)).toBe("1 prospect needs review: 1 contact needed");
   });
 
-  it("shows how a ready recipient was cleared", () => {
+  it("shows a verified recipient, and no warning once a person approved an unverified one", () => {
     expect(pendingNote({ stage: "pending", recipient_status: "valid" })).toEqual({ label: "Verified email", tone: "ok" });
-    expect(pendingNote({ stage: "pending", recipient_status: "unverified", recipient_approved: true }))
-      .toEqual({ label: "Approved unverified email", tone: "warn" });
+    expect(pendingNote({ stage: "pending", recipient_status: "unverified", recipient_approved: true })).toBeNull();
     expect(pendingNote({ stage: "pending", recipient_status: "unverified", send_blocked: true })).toBeNull();
     expect(pendingNote({ stage: "needs_review", recipient_status: "valid" })).toBeNull();
   });
@@ -129,7 +124,6 @@ describe("a draft the automatic check still finds problems with", () => {
 
   it("is never a reason Send would hold a pending card", () => {
     expect(RECIPIENT_REASONS).not.toContain("draft_quality");
-    expect(sendBlockSummary([{ stage: "pending", send_blocked: false, hold_reasons: ["draft_quality"] }])).toBeNull();
   });
 });
 

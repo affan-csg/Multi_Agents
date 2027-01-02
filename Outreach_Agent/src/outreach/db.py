@@ -21,7 +21,7 @@ from typing import Any, Optional
 import httpx
 from dotenv import load_dotenv
 
-from . import db_usage
+from . import db_usage, live_guard
 from .config import PROJECT_ROOT
 from .models import (
     AutomationState,
@@ -80,6 +80,7 @@ class SupabaseConn:
             base_url=self.base,
             headers=_supabase_headers(service_key),
             timeout=30.0,
+            event_hooks={"request": [live_guard.refuse_in_tests]},
         )
 
     def commit(self) -> None:

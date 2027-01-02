@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  QUALITY_FOOTNOTE, isUnchecked, qualityChip, qualityLines, qualitySummary, reviseNotice, uncheckedSummary, type DraftQuality,
+  QUALITY_FOOTNOTE, isUnchecked, qualityChip, qualityLines, qualitySummary, reviseNotice, showsReviewIssues, uncheckedSummary, type DraftQuality,
 } from "./draftQuality";
 import { cardPatch, redraftPatch } from "./draftEdit";
 import type { DraftEditOutcome } from "./agents/outreach";
@@ -75,6 +75,13 @@ describe("qualitySummary", () => {
     ]);
     expect(text).toBe("1 draft has errors, 1 has warnings in the automatic check");
   });
+  it("leaves out approved cards: their findings were reviewed", () => {
+    expect(qualitySummary([{ stage: "pending", draft_quality: mixed }])).toBeNull();
+    expect(qualitySummary([{ stage: "pending", draft_quality: mixed }, { stage: "needs_review", draft_quality: mixed }]))
+      .toBe("1 draft has errors in the automatic check");
+    expect(showsReviewIssues({ stage: "pending" })).toBe(false);
+    expect(showsReviewIssues({ stage: "needs_review" })).toBe(true); // an edit brings the card, and its findings, back
+  });
   it("is null when nothing needs a look", () => {
     expect(qualitySummary([{ stage: "needs_review", draft_quality: clean }, { stage: "needs_review" }])).toBeNull();
   });
@@ -102,6 +109,8 @@ describe("drafts with no recorded check", () => {
     expect(isUnchecked(unsent)).toBe(true);
     expect(isUnchecked({ ...unsent, draft_quality: clean })).toBe(false);
     expect(isUnchecked({ ...unsent, stage: "sent" })).toBe(false);
+    expect(isUnchecked({ ...unsent, stage: "pending" })).toBe(false);
+    expect(uncheckedSummary([{ ...unsent, stage: "pending" }])).toBeNull();
     expect(isUnchecked({ stage: "needs_review", subject: "", body: "" })).toBe(false);
   });
   it("is said once for the campaign", () => {

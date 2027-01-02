@@ -354,6 +354,7 @@ sends an email** -- a person's approval (`POST /items/{id}/approve`) is still th
   the better text is kept; a failed repair keeps the first draft). A draft that still has problems is kept **with them attached**.
   The result is stored as a `draft_checked` event (no migration) and shown on the board (`draft_quality`), in the drawer's
   "Draft check" panel and as a card chip; it is refreshed after every redraft, revision, manual save and re-check.
+  The Dashboard shows it only while a card is in Needs Review: once approved (Pending), the card, its drawer and the banners show no check, hold or recipient warning at all. An address Send would still refuse is not announced either: Send returns that card to Needs Review with the reason.
   Thresholds are in `personalization.quality` in `config/outreach.yaml`.
   Stock phrases are matched on normalised text (typographic apostrophes, dashes and spacing cannot hide one) and include the
   stock cold-email opener in any person or tense ("I'm / we are reaching out", "wanted to reach out", "writing to introduce");

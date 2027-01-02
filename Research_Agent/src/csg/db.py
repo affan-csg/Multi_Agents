@@ -25,7 +25,7 @@ from typing import Any, Iterable, Optional
 import httpx
 from dotenv import load_dotenv
 
-from . import db_usage, geo_scope, recipients
+from . import db_usage, geo_scope, live_guard, recipients
 from .config import PROJECT_ROOT
 from .dedupe import normalize_domain
 from .diagnostics import log_event
@@ -92,6 +92,7 @@ class SupabaseConn:
             base_url=self.base,
             headers=_supabase_headers(service_key),
             timeout=30.0,
+            event_hooks={"request": [live_guard.refuse_in_tests]},
         )
 
     def commit(self) -> None:

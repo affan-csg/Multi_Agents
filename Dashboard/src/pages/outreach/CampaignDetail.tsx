@@ -23,11 +23,11 @@ import { Avatar, EmptyState, Icon, ScorePill, type IconName } from "../../compon
 import { RunOverlay } from "../../components/RunOverlay";
 import { useCachedFetch, invalidate, patch } from "../../hooks/useCachedFetch";
 import {
-  HOLD_EXPLANATION, HOLD_LABEL, bulkRedraftSummary, describeSendResult, holdExplanation, holdSummary, keptDraftNotice,
-  pendingNote, sendBlockSummary,
+  HOLD_LABEL, bulkRedraftSummary, describeSendResult, holdExplanation, holdSummary, keptDraftNotice,
+  pendingNote,
 } from "../../recipientHold";
 import {
-  QUALITY_FOOTNOTE, isUnchecked, qualityChip, qualityLines, qualitySummary, reviseNotice, uncheckedSummary,
+  QUALITY_FOOTNOTE, isUnchecked, qualityChip, qualityLines, qualitySummary, reviseNotice, showsReviewIssues, uncheckedSummary,
 } from "../../draftQuality";
 import { AddProspectsModal } from "../../components/AddProspectsModal";
 import { addSummary } from "../../addProspects";
@@ -493,7 +493,6 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
   }
 
   const pendingCount = items.filter((i) => i.stage === "pending").length;
-  const heldAtSend = items.filter((i) => i.stage === "pending" && i.send_blocked).length;
   const sentCount = items.filter((i) => i.stage === "sent").length;
   const busy = activeJob?.status === "running" || activeJob?.status === "pending";
   const isDraft = sentCount === 0 && items.every((i) => i.stage === "pending" || i.stage === "needs_review" || i.stage === "failed");
@@ -502,7 +501,6 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
   const holdBanner = holdSummary(items);
   const qualityBanner = qualitySummary(items);
   const uncheckedBanner = uncheckedSummary(items);
-  const sendBlockBanner = sendBlockSummary(items);
   const genericPendingCount = items.filter(
     (i) => (i.stage === "pending" || i.stage === "needs_review") && i.personalized_from === "template_only",
   ).length;
@@ -782,6 +780,7 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
     setReviseError(null);
     try {
       await outreachApi.approveItem(selected.item_id);
+      setEditNote(null); // what the last edit still reported is settled by the approval
       const to_email = selected.recipient ?? selected.to_email;
       const cleared = { stage: "pending" as const, to_email, send_blocked: false,
                         recipient_approved: selected.recipient_status === "unverified", hold_reasons: [] };
@@ -976,7 +975,7 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
 
           <button type="button" className="mint" onClick={handleSend} disabled={busy || pendingCount === 0}>
             <Icon name="send" size={15} />
-            {busy ? "Sending…" : `Send ${pendingCount - heldAtSend} pending${heldAtSend ? ` (${heldAtSend} will be held)` : ""}`}
+            {busy ? "Sending…" : `Send ${pendingCount} pending`}
           </button>
           <div className="menu-wrap">
             <button
@@ -1265,12 +1264,6 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
           <span>{qualityBanner}. It only advises: open a card to see what it found. Nothing is held or blocked by it.</span>
         </div>
       )}
-      {sendBlockBanner && (
-        <div className="schedule-banner">
-          <Icon name="info" size={14} />
-          <span>{sendBlockBanner}. Open the card to approve the address, or Send will return it to Needs Review.</span>
-        </div>
-      )}
       {sendNote && (
         <div className="schedule-banner">
           <Icon name="info" size={14} />
@@ -1387,7 +1380,7 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
                             <span>Outreach angle:</span> {prospect.recommended_angle}
                           </div>
                         )}
-                        {(item.stage === "needs_review" || item.send_blocked) && item.hold_reasons && (
+                        {showsReviewIssues(item) && item.hold_reasons && (
                           <div className="kanban-card-holds">
                             {item.hold_reasons.map((reason) => (
                               <span className="kanban-hold-chip" key={reason}>{HOLD_LABEL[reason]}</span>
@@ -1402,7 +1395,7 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
                             </span>
                           </div>
                         )}
-                        {(item.stage === "needs_review" || item.stage === "pending") && (() => {
+                        {showsReviewIssues(item) && (() => {
                           const chip = qualityChip(item.draft_quality);
                           return chip && chip.tone !== "ok" && (
                             <div className="kanban-card-holds">
@@ -1504,7 +1497,7 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
                 matches what will actually send. Sending still requires clicking "Send pending" above.
               </p>
             )}
-            {isLiveDraft && selected.personalized_from === "template_only" && (
+            {showsReviewIssues(selected) && selected.personalized_from === "template_only" && (
               <p className="hint">
                 This is a generic template — every attempt to personalize it failed, including a live web
                 search for more information. Click "Re-draft" to try again (useful if the prospect has since
@@ -1526,7 +1519,7 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
             {editNote && editNote.itemId === selected.item_id && (
               <p className={editNote.problem ? "error-text" : "hint"} role="status">{editNote.text}</p>
             )}
-            {(selected.stage === "needs_review" || selected.stage === "pending") && selected.draft_quality && (() => {
+            {showsReviewIssues(selected) && selected.draft_quality && (() => {
               const chip = qualityChip(selected.draft_quality);
               const lines = qualityLines(selected.draft_quality);
               const similar = selected.draft_quality.similar_to ?? [];
@@ -1763,8 +1756,8 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
                           </span>
                           {selected.recipient_chosen_by_person && <span className="recipient-tag">Chosen manually</span>}
                         </p>
-                        {selected.recipient_why && <p className="hint">{selected.recipient_why}</p>}
-                        {selected.recipient_suitable === false && (
+                        {selected.recipient_why && (showsReviewIssues(selected) || selected.recipient_suitable !== false) && <p className="hint">{selected.recipient_why}</p>}
+                        {showsReviewIssues(selected) && selected.recipient_suitable === false && (
                           <p className="hint recipient-warning">
                             This person's role is not part of recruiting. Consider changing the recipient.
                           </p>
@@ -1814,25 +1807,6 @@ export function CampaignDetail({ campaignId, campaignName, onBack }: Props) {
                         {approving ? "Approving…" : "Approve → move to Pending"}
                       </button>
                     </div>
-                  </div>
-                </>
-              )}
-
-              {selected.stage === "pending" && selected.send_blocked && (
-                <>
-                  <h3 className="drawer-section-title">Send will hold this</h3>
-                  <div className="drawer-panel drawer-panel--attention">
-                    {(selected.hold_reasons ?? []).map((reason) => (
-                      <p className="hint" key={reason}>{HOLD_EXPLANATION[reason]}</p>
-                    ))}
-                    {selected.recipient && selected.recipient_status === "unverified" && (
-                      <div className="action-row">
-                        <button type="button" className="mint" onClick={handleApprove} disabled={approving}>
-                          <Icon name="check" size={14} />
-                          {approving ? "Approving…" : `Approve sending to ${selected.recipient}`}
-                        </button>
-                      </div>
-                    )}
                   </div>
                 </>
               )}

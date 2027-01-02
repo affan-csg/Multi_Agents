@@ -38,13 +38,20 @@ export function qualityChip(q?: DraftQuality | null): { label: string; tone: Qua
   return { label: parts.join(", "), tone: q.errors ? "error" : "warn" };
 }
 
-/** An unsent draft with an email but no recorded check (made before the check existed, or the record was lost). */
+/** Whether a card still shows what the automatic check found: only while a person has not approved it. Once it is
+ *  Pending the review is done, so neither the card, its drawer nor the campaign banners repeat those findings. An
+ *  edit takes the card back to Needs Review, where they show again. */
+export function showsReviewIssues(item: { stage: string }): boolean {
+  return item.stage === "needs_review";
+}
+
+/** A draft in review with an email but no recorded check (made before the check existed, or the record was lost). */
 export function isUnchecked(item: { stage: string; subject?: string | null; body?: string | null; draft_quality?: DraftQuality | null }): boolean {
-  return (item.stage === "needs_review" || item.stage === "pending") && !item.draft_quality
+  return showsReviewIssues(item) && !item.draft_quality
     && Boolean((item.subject ?? "").trim()) && Boolean((item.body ?? "").trim());
 }
 
-/** "3 drafts have not been checked yet", or null when every unsent draft has a check. */
+/** "3 drafts have not been checked yet", or null when every draft in review has a check. */
 export function uncheckedSummary(items: { stage: string; subject?: string | null; body?: string | null; draft_quality?: DraftQuality | null }[]): string | null {
   const n = items.filter(isUnchecked).length;
   return n ? `${n} draft${n === 1 ? " has" : "s have"} not been checked yet` : null;
@@ -70,11 +77,11 @@ export function reviseNotice(res: { applied?: boolean; note?: string | null }): 
   return note ? `Note: ${note}` : null;
 }
 
-/** Cards with something worth a look, for a one-line campaign summary: "3 drafts have warnings, 1 has errors". */
+/** Cards in review with something worth a look, for a one-line campaign summary: "3 drafts have warnings, 1 has errors". */
 export function qualitySummary(items: { stage: string; draft_quality?: DraftQuality | null }[]): string | null {
-  const unsent = items.filter((i) => i.stage === "needs_review" || i.stage === "pending");
-  const errors = unsent.filter((i) => (i.draft_quality?.errors ?? 0) > 0).length;
-  const warnings = unsent.filter((i) => (i.draft_quality?.errors ?? 0) === 0 && (i.draft_quality?.warnings ?? 0) > 0).length;
+  const inReview = items.filter(showsReviewIssues);
+  const errors = inReview.filter((i) => (i.draft_quality?.errors ?? 0) > 0).length;
+  const warnings = inReview.filter((i) => (i.draft_quality?.errors ?? 0) === 0 && (i.draft_quality?.warnings ?? 0) > 0).length;
   if (!errors && !warnings) return null;
   const bits = [
     errors ? `${errors} draft${errors === 1 ? " has" : "s have"} errors` : null,
