@@ -11,7 +11,8 @@ from .db import SupabaseConn, utcnow
 
 TABLE = "agent_jobs"
 CHECKPOINT_TABLE = "agent_job_checkpoints"
-LEASE_SECONDS = 600
+# How long a job waits for a worker that went away without a word. Renewed every minute while the worker is alive.
+LEASE_SECONDS = 300
 
 
 def _iso(value: Optional[datetime]) -> Optional[str]:
@@ -183,6 +184,15 @@ def requeue(conn: SupabaseConn, job_id: str, worker_id: str, *, delay_seconds: f
         lease_until=f"gt.{_iso(now)}",
     )
     return bool(rows)
+
+
+def release(conn: SupabaseConn, job_id: str, worker_id: str) -> bool:
+    """End this worker's lease now. The job stays "running", so whoever takes it resumes it rather than starts it."""
+    now = _iso(utcnow())
+    return bool(conn.update_returning(
+        TABLE, {"lease_until": now, "updated_at": now},
+        job_id=f"eq.{job_id}", status="eq.running", worker_id=f"eq.{worker_id}", lease_until=f"gt.{now}",
+    ))
 
 
 def update(conn: SupabaseConn, job_id: str, worker_id: str, **fields: Any) -> bool:

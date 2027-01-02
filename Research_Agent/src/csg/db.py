@@ -92,6 +92,8 @@ class SupabaseConn:
             base_url=self.base,
             headers=_supabase_headers(service_key),
             timeout=30.0,
+            # Only a connection that could not be opened is tried again: nothing was sent, so nothing is written twice.
+            transport=httpx.HTTPTransport(retries=2),
             event_hooks={"request": [live_guard.refuse_in_tests]},
         )
 

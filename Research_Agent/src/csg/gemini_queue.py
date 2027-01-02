@@ -9,7 +9,7 @@ import random
 import time
 from typing import Any, Awaitable, Callable
 
-from . import run_budget, usage_tracker
+from . import job_lease, run_budget, usage_tracker
 from .diagnostics import log_event
 
 START_RPM = float(os.environ.get("GEMINI_QUEUE_START_RPM", "2.0"))
@@ -376,6 +376,7 @@ async def _generate_content_async_impl(
                   queue_depth=admission.get("queue_depth", 0),
                   queue_backend="shared_supabase")
         state["reserved"] = True
+        job_lease.check()       # the wait may have outlasted the job's lease
         if _PRE_REQUEST_HOOK is not None:
             _PRE_REQUEST_HOOK()
         started = time.monotonic()

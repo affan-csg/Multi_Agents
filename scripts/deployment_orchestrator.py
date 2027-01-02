@@ -436,6 +436,12 @@ def deploy_revision(
         # every other existing setting (env, secrets, probes, scaling, CPU,
         # memory, timeout, ingress) because only --image/--command/--args are set.
         command.extend(["--command", "python", "--args=-m,csg.worker", "--no-allow-unauthenticated"])
+        # One worker for the whole service: --min/--max are the service-level limits (--min-instances/--max-instances
+        # would be each revision's own). The worker serves no requests, so a second instance only waits beside the
+        # first; while up to three were allowed, each run on 2027-01-02 stopped within seconds of another instance
+        # starting. Cloud Run may still run two for a while (a deploy, a replacement), and the job's lease is what
+        # keeps a run from being worked on twice then.
+        command.extend(["--min=1", "--max=1"])
     result = run(command)
     output = result.stdout or ""
     revision = _parse_revision_from_output(output, service)

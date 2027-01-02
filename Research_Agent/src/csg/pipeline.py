@@ -147,6 +147,64 @@ def label_postings(cfg: Config, postings: list[JobPosting]) -> None:
         p.delivery_fit = delivery.classify(p.title, p.description, p.location or "")
 
 
+# A company that was being worked on when the worker died may be what killed it. The job remembers how often that was:
+# such companies go last, then one at a time, so that only the one at fault is met again, and at last it is left out.
+ATTEMPTS_KEY = "pipeline:attempts"
+ALONE_AFTER = 2
+GIVE_UP_AFTER = 4
+
+
+# What a company is called until its result is saved: as it is found, then what job discovery ended in.
+UNFINISHED_STATUSES = ("discovered", "no_ats", "no_reqs", "ats_found")
+
+
+def _scored_in_full(conn: SupabaseConn, run_id: str) -> set[str]:
+    """Companies an earlier segment of this run finished. The score is saved first and the company's status (scored or
+    disqualified) right after: a worker that died between the two left a company that is scored again, free of charge,
+    so that a disqualified one is never taken for an ordinary one."""
+    scored = sorted({row["domain"] for row in conn.select("scores", run_id=f"eq.{run_id}", select="domain")})
+    half: set[str] = set()
+    try:
+        for i in range(0, len(scored), 100):
+            half |= {row["domain"] for row in conn.select(
+                "companies", domain=f"in.({','.join(scored[i:i + 100])})", select="domain,status",
+                status=f"in.({','.join(UNFINISHED_STATUSES)})") if row.get("status") in UNFINISHED_STATUSES}
+    except db.SupabaseError as exc:
+        print(f"  [WARN] could not read how far the scored companies got: {exc}")
+    return set(scored) - half
+
+
+class _Attempts:
+    """Companies started and not finished, by how often, in the job's checkpoints (nothing without a job)."""
+
+    def __init__(self, load: Optional[Callable], save: Optional[Callable]) -> None:
+        self._save = save
+        kept = (load(ATTEMPTS_KEY) if load and save else None) or {}
+        found = (kept.get("payload") or {}).get("unfinished")
+        self.unfinished: dict[str, int] = dict(found) if isinstance(found, dict) else {}
+
+    def of(self, domain: str) -> int:
+        return int(self.unfinished.get(domain) or 0)
+
+    def start(self, domain: str) -> None:
+        self.unfinished[domain] = self.of(domain) + 1
+        self._store()
+
+    def finish(self, domain: str) -> None:
+        self.unfinished.pop(domain, None)       # written with the next start, or by `close`
+
+    def close(self) -> None:
+        self._store("done")
+
+    def _store(self, status: str = "started") -> None:
+        if not self._save:
+            return
+        try:
+            self._save(ATTEMPTS_KEY, status, {"unfinished": dict(self.unfinished)})
+        except Exception as exc:        # a note for a later worker; never a reason to fail a company or the run
+            print(f"  [WARN] could not save which companies are unfinished: {type(exc).__name__}: {exc}")
+
+
 def better_with_other_headcount(cfg: Config, company: Company, postings: list[JobPosting], now: datetime,
                                 result: ScoreResult) -> dict[str, object]:
     """For the run's record only: the better tier a disputed headcount would give, so that a prospect lost to one
@@ -178,9 +236,31 @@ def _research_is_incomplete(company: Company) -> bool:
     return summary.get("status", "") in {"research_incomplete", "needs_review", "partial"} and verified == 0
 
 
+def _keep_reading(conn: SupabaseConn, company: Company, before: dict, load: Optional[Callable],
+                  save: Optional[Callable]) -> None:
+    """Save what a paid reading added the moment it is made, where a restart will read this company from: its research
+    checkpoint, else its stored record. (On 2027-01-02 six restarts bought one company's reading again.) Only what the
+    reading changed is written, so that what job discovery has put on the company is found anew, as always."""
+    key = f"enrich:{company.domain}"
+    kept = load(key) if load and save else None
+    payload = (kept or {}).get("payload") or {}
+    if not kept or not save or not isinstance(payload.get("company"), dict):
+        db.upsert_company(conn, company)
+        conn.commit()
+        return
+    after = company.model_dump(mode="json")
+    saved = {**payload["company"], **{k: v for k, v in after.items() if k != "research_outcomes" and v != before.get(k)}}
+    was, now = before.get("research_outcomes") or {}, after.get("research_outcomes") or {}
+    outcomes = {k: v for k, v in (saved.get("research_outcomes") or {}).items() if k in now or k not in was}
+    saved["research_outcomes"] = {**outcomes, **{k: v for k, v in now.items() if v != was.get(k)}}
+    if not save(key, kept["status"], {**payload, "company": saved}):
+        raise asyncio.CancelledError("Research job ownership was lost")
+
+
 async def _check_leaders(cfg: Config, company: Company, postings: list[JobPosting], now: datetime, run_id: str,
-                         job_result: object) -> dict[str, str]:
-    """{"leadership_check": status} when this company's second reading for leaders was still to be decided."""
+                         job_result: object, keep: Optional[Callable[[dict], None]] = None) -> dict[str, str]:
+    """{"leadership_check": status} when this company's second reading for leaders was still to be decided.
+    ``keep`` is called after a reading that was paid for, with the company as it was before."""
     if not leadership_check.record(company):
         return {}
     result = evaluate(cfg, company, postings, now)
@@ -188,7 +268,10 @@ async def _check_leaders(cfg: Config, company: Company, postings: list[JobPostin
         result.tier, better_tier=bool(better_with_other_headcount(cfg, company, postings, now, result)),
         unverified=_research_is_incomplete(company), job_outcome=getattr(job_result, "outcome", None),
         signal=getattr(job_result, "hiring_signal", ""))
+    before = company.model_dump(mode="json") if wanted and keep else {}
     status = await leadership_check.settle(company, run_id, wanted, why)
+    if before and keep and status == leadership_check.DONE:
+        keep(before)
     return {"leadership_check": status} if status else {}
 
 
@@ -199,6 +282,8 @@ async def _process_one(
     reader: Optional[page_confirmation.PageReader] = None,
     searcher: Optional[Searcher] = None,
     leaders: bool = False,
+    checkpoint_load: Optional[Callable[[str], Optional[dict]]] = None,
+    checkpoint_save: Optional[Callable[[str, str, dict], bool]] = None,
 ) -> None:
     # A grounded search an interrupted run already paid for is reused, not repeated.
     _restore_job_ledger(conn, company)
@@ -304,7 +389,9 @@ async def _process_one(
 
     # Who leads the company is no scoring input, so the tier can be read before the second reading for
     # leaders is bought, or left out for Tier D (leadership_check; nothing is owed unless it was held back).
-    checked = await _check_leaders(cfg, company, scoring_postings, now, run_id, job_result) if leaders else {}
+    checked = await _check_leaders(
+        cfg, company, scoring_postings, now, run_id, job_result,
+        keep=lambda before: _keep_reading(conn, company, before, checkpoint_load, checkpoint_save)) if leaders else {}
     for status in checked.values():
         stats.leadership_checks[status] = stats.leadership_checks.get(status, 0) + 1
     if checked and ensure_owned:
@@ -420,6 +507,8 @@ async def run(
     ensure_owned: Optional[Callable[[], None]] = None,
     job_searcher: Optional[Searcher] = None,
     leaders: bool = False,
+    checkpoint_load: Optional[Callable[[str], Optional[dict]]] = None,
+    checkpoint_save: Optional[Callable[[str, str, dict], bool]] = None,
 ) -> Stats:
     """``leaders`` lets the second reading for leaders that research held back be made here
     (``leadership_check``, a paid request). ``job_searcher`` is the grounded-search source of last resort for job
@@ -432,10 +521,7 @@ async def run(
 
     stats = Stats(companies=len(companies))
     suppressed = db.load_suppression(conn)
-    already_scored = (
-        {row["domain"] for row in conn.select("scores", run_id=f"eq.{run_id}", select="domain")}
-        if skip_scored else set()
-    )
+    already_scored = _scored_in_full(conn, run_id) if skip_scored else set()
     now = db.utcnow()
     h = cfg.http
 
@@ -484,15 +570,22 @@ async def run(
     ) as fetcher:
         sem = asyncio.Semaphore(int(h["max_concurrency"]))
         done = 0
+        attempts = _Attempts(checkpoint_load, checkpoint_save)
+        work.sort(key=lambda c: attempts.of(c.domain))      # stable: the usual order, unfinished ones last
 
         async def guarded(c: Company) -> None:
             nonlocal done
             async with sem:
+                tried = attempts.of(c.domain)
                 try:
+                    if tried >= GIVE_UP_AFTER:
+                        raise RuntimeError(f"the worker stopped {tried} times while reading this company")
+                    attempts.start(c.domain)
                     await _process_one(
                         fetcher, conn, cfg, c, stats, now, run_id, force,
                         ensure_owned=ensure_owned, reader=pages if confirming else None,
                         searcher=job_searcher, leaders=leaders,
+                        checkpoint_load=checkpoint_load, checkpoint_save=checkpoint_save,
                     )
                 except snapshots.LineageError as exc:
                     # The earlier score and company status are left in place.
@@ -519,11 +612,15 @@ async def run(
                         "error": error_detail[:1000],
                     })
                     conn.commit()
+                attempts.finish(c.domain)
                 done += 1
                 if on_progress:
                     on_progress(done, len(work), c.domain)
 
-        await asyncio.gather(*(guarded(c) for c in work))
+        await asyncio.gather(*(guarded(c) for c in work if attempts.of(c.domain) < ALONE_AFTER))
+        for c in [c for c in work if attempts.of(c.domain) >= ALONE_AFTER]:
+            await guarded(c)
+        attempts.close()
 
     # A restart skips what an earlier segment of this run already scored. The run's counters are
     # about the whole run, so what those companies contributed is read back from what they saved.

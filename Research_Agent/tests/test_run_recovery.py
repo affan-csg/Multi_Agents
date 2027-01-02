@@ -230,6 +230,20 @@ def test_a_restart_that_cannot_recover_what_detection_said_reports_it_unavailabl
     assert whole.no_ats_unavailable == 0 and whole.no_ats_reported == whole.no_ats      # an uninterrupted run always knows
 
 
+@pytest.mark.parametrize("status", pipeline.UNFINISHED_STATUSES)
+def test_a_company_whose_score_was_saved_but_not_its_status_is_scored_again(monkeypatch, status):
+    whole = _run(monkeypatch, Conn(), [_tempus(), _netspi(), _plain()])
+    conn = Conn()
+    _run(monkeypatch, conn, [_tempus(), _netspi()])
+    next(c for c in conn.tables["companies"] if c["domain"] == "netspi.com").update(     # the worker died in between
+        status=status, dq_reason=None)
+    restarted = _run(monkeypatch, conn, [_tempus(), _netspi(), _plain()], skip_scored=True)
+    assert _shape(restarted) == _shape(whole)
+    assert {o["domain"] for o in restarted.company_outcomes if o.get("scored_before_restart")} == {"tempus.com"}
+    assert {c["status"] for c in conn.tables["companies"]} <= {"scored", "disqualified"}
+    assert sorted(r["domain"] for r in conn.tables["scores"]) == ["netspi.com", "plain.com", "tempus.com"]
+
+
 def test_a_run_nobody_interrupted_is_reported_exactly_as_before(monkeypatch):
     stats = _run(monkeypatch, Conn(), [_tempus(), _plain()], skip_scored=True)
     assert stats.scored == 2 and not [o for o in stats.company_outcomes if o.get("scored_before_restart")]

@@ -324,7 +324,7 @@ def test_running_job_update_renews_only_the_owning_workers_lease():
     assert row["lease_until"] == (now + timedelta(seconds=1)).isoformat()
 
     jobs.update(conn, "job-lease", worker_id="worker-a", status="running")
-    assert datetime.fromisoformat(row["lease_until"]) > now + timedelta(minutes=5)
+    assert datetime.fromisoformat(row["lease_until"]) >= now + timedelta(seconds=jobs.LEASE_SECONDS)
 
 
 def test_expired_worker_cannot_mark_job_done():
@@ -366,7 +366,7 @@ def test_discovery_heartbeat_thread_renews_the_persisted_job(monkeypatch):
 
     try:
         assert conn.updated.wait(1)
-        assert datetime.fromisoformat(row["lease_until"]) > now + timedelta(minutes=5)
+        assert datetime.fromisoformat(row["lease_until"]) >= now + timedelta(seconds=jobs.LEASE_SECONDS)
     finally:
         api._stop_job_heartbeat(heartbeat)
     assert not heartbeat[1].is_alive()

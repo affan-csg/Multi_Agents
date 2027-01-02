@@ -35,6 +35,10 @@ _WORKER_ID = jobs.worker_id()
 _STOP = threading.Event()
 _STARTED = False
 _ACTIVE_JOB_ID: str | None = None
+_ACTIVE_JOB: research_api.Job | None = None
+# Cloud Run kills a container 10 seconds after asking it to stop. A job that does not end by itself in this time is
+# handed back, so that the next worker takes it at once.
+SHUTDOWN_GRACE_SECONDS = 4.0
 _LAST_SCAN_AT: str | None = None
 _SCAN_CONN: Any = None                       # one client for every scan, dropped after a failure
 _LAST_SCAN_OK: float | None = None           # time.monotonic() of the last scan that got an answer
@@ -78,7 +82,7 @@ async def _wait(seconds: float) -> None:
 
 def _dispatch(row: dict[str, Any]) -> None:
     """Run one persisted request; each runner performs the atomic claim."""
-    global _ACTIVE_JOB_ID
+    global _ACTIVE_JOB_ID, _ACTIVE_JOB
     job_id = row["job_id"]
     payload = row.get("request_payload") or {}
     job = research_api.Job(
@@ -123,7 +127,7 @@ def _dispatch(row: dict[str, Any]) -> None:
         log_event("worker_unsupported_job", job_id=job_id, kind=row.get("kind"), worker_id=_WORKER_ID)
         return
 
-    _ACTIVE_JOB_ID = job_id
+    _ACTIVE_JOB_ID, _ACTIVE_JOB = job_id, job
     log_event(
         "worker_dispatch",
         job_id=job_id,
@@ -136,7 +140,7 @@ def _dispatch(row: dict[str, Any]) -> None:
     try:
         runner(*args)
     finally:
-        _ACTIVE_JOB_ID = None
+        _ACTIVE_JOB_ID = _ACTIVE_JOB = None
 
 
 async def _worker_loop() -> None:
@@ -168,6 +172,16 @@ async def _worker_loop() -> None:
     log_event("worker_stopping", worker_id=_WORKER_ID, active_job_id=_ACTIVE_JOB_ID)
 
 
+async def _hand_back_active_job() -> None:
+    job = _ACTIVE_JOB
+    if job is None:
+        return
+    try:
+        await asyncio.to_thread(research_api.hand_back, job)
+    except Exception:       # the lease then runs out by itself
+        logger.exception("Research job %s could not be handed back", job.job_id)
+
+
 @asynccontextmanager
 async def _lifespan(_: FastAPI):
     global _STARTED, _LAST_SCAN_OK, _LAST_SCHEDULER_OK
@@ -179,6 +193,9 @@ async def _lifespan(_: FastAPI):
         yield
     finally:
         _STOP.set()
+        done, _pending = await asyncio.wait({task}, timeout=SHUTDOWN_GRACE_SECONDS)
+        if not done:
+            await _hand_back_active_job()
         await task
         _STARTED = False
 

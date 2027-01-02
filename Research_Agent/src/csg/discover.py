@@ -1889,6 +1889,7 @@ async def run_discovery(
             ensure_owned=ensure_owned,
             job_searcher=job_search.make_searcher(rid),
             leaders=True,
+            checkpoint_load=checkpoint_load, checkpoint_save=checkpoint_save,
         )
 
         # --- 5. export ---
@@ -2048,6 +2049,7 @@ async def resume_stalled(
             ensure_owned=ensure_owned,
             job_searcher=job_search.make_searcher(rid),
             leaders=True,
+            checkpoint_load=checkpoint_load, checkpoint_save=checkpoint_save,
         )
 
         stats.jobs_first_monitor = jobs_first_monitor.run_summary(conn, rid)

@@ -334,10 +334,22 @@ def test_deploy_only_sets_the_image_and_worker_command(monkeypatch):
             "--command", "--args=-m,csg.worker", "--no-allow-unauthenticated",
             "--tag", "deploy-check",
         }
+        if worker:      # the one setting a deploy does impose: see the test below
+            allowed |= {"--min=1", "--max=1"}
         assert set(flags) <= allowed, (worker, set(flags) - allowed)
         assert "--update-env-vars" not in command
         assert "--update-secrets" not in command
         assert "--allow-unauthenticated" not in command
+
+
+def test_the_worker_service_is_limited_to_exactly_one_instance(monkeypatch):
+    """At service level (--min/--max): a revision's own limits (--max-instances) do not hold across a deploy."""
+    worker = _capture_deploy_command(monkeypatch, worker=True)
+    assert "--min=1" in worker and "--max=1" in worker
+    api = _capture_deploy_command(monkeypatch, worker=False)
+    for command, scaling in ((worker, ["--min=1", "--max=1"]), (api, [])):
+        assert [f for f in command if f.startswith(("--min", "--max"))] == scaling
+        assert not [f for f in command if "throttling" in f]      # billing stays as the service has it
 
 
 def test_mint_identity_token_success(monkeypatch):

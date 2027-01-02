@@ -38,7 +38,7 @@ from .discovery import DiscoveryError
 from .discovery.research import present_discover_result, present_stored_enrichment_summary
 from .dossier import build_dossier, dossier_summary
 from . import found_values
-from . import jobs
+from . import job_lease, jobs
 from .diagnostics import log_event, log_only
 from .gemini_queue import GeminiQuotaBlocked, GeminiRetryLater, resume_global_quota, scheduler_status
 from .models import Prospect
@@ -48,6 +48,8 @@ from .outreach_client import OutreachClientError
 _MAIN_LOOP: Optional[asyncio.AbstractEventLoop] = None
 _RECOVERY_INTERVAL_SECONDS = 15
 _JOB_HEARTBEAT_INTERVAL_SECONDS = min(60, jobs.LEASE_SECONDS // 3)
+# A heartbeat that could not be written is tried again this soon, for as long as the lease can still be ours.
+_JOB_HEARTBEAT_RETRY_SECONDS = 5
 
 # --- domain-scoped resume ---------------------------------------------------
 # Ceiling on distinct stalled domains a single resume may select. The limit is
@@ -123,6 +125,7 @@ class Job:
     worker_id: Optional[str] = None
     _state_lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
     ownership_lost: threading.Event = field(default_factory=threading.Event, repr=False)
+    renewed_at: Optional[float] = None      # time.time() just before the lease was last taken or renewed
 
     def snapshot(self) -> dict[str, Any]:
         with self._state_lock:
@@ -138,6 +141,12 @@ class Job:
     def set_worker_id(self, worker_id: str) -> None:
         with self._state_lock:
             self.worker_id = worker_id
+            self.renewed_at = time.time()
+
+    def lease_over(self) -> bool:
+        """Whether another worker may have this job by now, as far as this process can tell by itself."""
+        return self.ownership_lost.is_set() or (
+            self.renewed_at is not None and time.time() - self.renewed_at >= jobs.LEASE_SECONDS)
 
     def publish(self, worker_id: str, **updates: Any) -> bool:
         with self._state_lock:
@@ -148,6 +157,7 @@ class Job:
             payload.update(updates)
             before = {"status": self.status, "done": self.done, "total": self.total,
                       "current_domain": self.current_domain, "run_id": self.run_id}
+            asked = time.time()
             conn = db.connect()
             try:
                 persisted = jobs.update(
@@ -172,6 +182,7 @@ class Job:
                     reason="stale_worker_or_lease",
                 )
                 return False
+            self.renewed_at = asked
             for name, value in updates.items():
                 setattr(self, name, value)
             snap = self.snapshot()
@@ -199,19 +210,29 @@ _JOBS: dict[str, Job] = {}
 
 
 def _start_job_heartbeat(job: Job, worker_id: str) -> tuple[threading.Event, threading.Thread]:
+    """Renew the lease while the job runs. A beat that fails (a dropped connection, a database that is briefly away,
+    an instance that was paused) says nothing about who owns the job, so it is tried again: the job is given up only
+    when the database says it is somebody else's, or when the lease must have run out."""
     stop = threading.Event()
 
     def pulse() -> None:
-        while not stop.wait(_JOB_HEARTBEAT_INTERVAL_SECONDS):
+        wait = _JOB_HEARTBEAT_INTERVAL_SECONDS
+        while not stop.wait(wait):
             try:
                 if not job.publish(worker_id):
                     job.ownership_lost.set()
                     return
+                wait = _JOB_HEARTBEAT_INTERVAL_SECONDS
             except Exception:
                 logger.exception("Research job heartbeat failed for %s", job.job_id)
-                job.ownership_lost.set()
-                return
+                if job.lease_over():
+                    job.ownership_lost.set()
+                    return
+                wait = min(_JOB_HEARTBEAT_INTERVAL_SECONDS, _JOB_HEARTBEAT_RETRY_SECONDS)
 
+    if job.renewed_at is None:
+        job.renewed_at = time.time()
+    job_lease.watch(job.lease_over)
     thread = threading.Thread(target=pulse, name=f"research-job-{job.job_id}", daemon=True)
     thread.start()
     return stop, thread
@@ -223,6 +244,24 @@ def _stop_job_heartbeat(heartbeat: Optional[tuple[threading.Event, threading.Thr
     stop, thread = heartbeat
     stop.set()
     thread.join()
+    job_lease.watch(None)
+
+
+def hand_back(job: Job) -> bool:
+    """This process is being stopped: end the lease now, so that the next worker goes on from the job's checkpoints
+    at once instead of after the lease runs out. Nothing more is written for the job from here."""
+    job.ownership_lost.set()        # first: a heartbeat that waits for the database may hold the lock
+    with job._state_lock:
+        worker_id, job.worker_id = job.worker_id, None
+        if not worker_id:
+            return False
+        conn = db.connect()
+        try:
+            released = jobs.release(conn, job.job_id, worker_id)
+        finally:
+            conn.close()
+    log_event("job_handed_back", job_id=job.job_id, kind=job.kind, worker_id=worker_id, released=released)
+    return released
 
 
 def _ensure_job_owned(job: Job) -> None:

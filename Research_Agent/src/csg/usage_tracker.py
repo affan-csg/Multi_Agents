@@ -27,7 +27,7 @@ from datetime import datetime, timezone
 from typing import Any, Iterator, Optional
 
 from . import cost as _cost
-from . import run_budget
+from . import job_lease, run_budget
 from .diagnostics import log_event, worker_version
 
 AGENT_NAME = "research"
@@ -301,6 +301,7 @@ def track(
     value with an incrementing ``attempt_no`` for each retry/repair so overhead
     is just the rows beyond attempt 1.
     """
+    job_lease.check()       # nothing is sent, or recorded, for a job that is no longer this worker's
     usage = _Usage(
         provider=provider, call_kind=call_kind, run_id=run_id, domain=domain,
         model=model, stage=stage or call_kind, campaign_id=campaign_id,
