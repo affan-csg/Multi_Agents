@@ -126,6 +126,9 @@ PROBEABLE_PROVIDERS = ("greenhouse", "lever", "ashby", "workable", "bamboohr", "
 OPAQUE_TOKEN_PROVIDERS = ("paylocity",)
 _OPAQUE_TOKEN = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 
+# A tenant's sub-domain, tried only from its first character. Tried from every character, one unbroken run of text
+# (an embedded picture or font in a page a browser drew) took minutes, and a pattern stops the whole worker while it runs.
+_TENANT = r"(?<![a-zA-Z0-9_-])([a-zA-Z0-9_-]+)"
 # Board links as they appear in page HTML. Single capture group = token.
 BOARD_LINK_PATTERNS: dict[str, list[re.Pattern[str]]] = {
     "greenhouse": [
@@ -149,21 +152,21 @@ BOARD_LINK_PATTERNS: dict[str, list[re.Pattern[str]]] = {
     ],
     "workable": [
         re.compile(r"apply\.workable\.com/([a-zA-Z0-9_-]+)", re.I),
-        re.compile(r"([a-zA-Z0-9_-]+)\.workable\.com", re.I),
+        re.compile(_TENANT + r"\.workable\.com", re.I),
     ],
-    "bamboohr": [re.compile(r"([a-zA-Z0-9_-]+)\.bamboohr\.com", re.I)],
+    "bamboohr": [re.compile(_TENANT + r"\.bamboohr\.com", re.I)],
     "rippling": [
         re.compile(r"ats\.rippling\.com/([a-zA-Z0-9_-]+)/jobs", re.I),
         # The same board under a language prefix: ats.rippling.com/en-GB/<token>/jobs.
         re.compile(r"ats\.rippling\.com/[a-z]{2}(?:-[A-Za-z]{2})?/([a-zA-Z0-9_-]+)/jobs", re.I),
     ],
-    "recruitee": [re.compile(r"([a-zA-Z0-9_-]+)\.recruitee\.com", re.I)],
-    "breezy": [re.compile(r"([a-zA-Z0-9_-]+)\.breezy\.hr", re.I)],
+    "recruitee": [re.compile(_TENANT + r"\.recruitee\.com", re.I)],
+    "breezy": [re.compile(_TENANT + r"\.breezy\.hr", re.I)],
     # Pinpoint board, one sub-domain per tenant (eptura.pinpointhq.com). Read only off a link a
     # page carries -- the token is never guessed (not in PROBEABLE_PROVIDERS), like SmartRecruiters.
-    "pinpoint": [re.compile(r"([a-zA-Z0-9_-]+)\.pinpointhq\.com", re.I)],
+    "pinpoint": [re.compile(_TENANT + r"\.pinpointhq\.com", re.I)],
     # ApplicantPro board, one sub-domain per tenant (carnow.applicantpro.com/jobs/...). Link-only.
-    "applicantpro": [re.compile(r"([a-zA-Z0-9_-]+)\.applicantpro\.com", re.I)],
+    "applicantpro": [re.compile(_TENANT + r"\.applicantpro\.com", re.I)],
     # Paylocity Recruiting board: the token is the company GUID in the path
     # (recruiting.paylocity.com/recruiting/jobs/All/<guid>[/<slug>]). Link-only.
     "paylocity": [re.compile(

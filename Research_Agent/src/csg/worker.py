@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import faulthandler
 import logging
 import os
 import threading
@@ -39,6 +40,10 @@ _ACTIVE_JOB: research_api.Job | None = None
 # Cloud Run kills a container 10 seconds after asking it to stop. A job that does not end by itself in this time is
 # handed back, so that the next worker takes it at once.
 SHUTDOWN_GRACE_SECONDS = 4.0
+# One endless step (a text pattern on an awkward page) stops every thread of this process, the heartbeat too, and nothing
+# in Python can interrupt it. After this long without any thread having run, the process prints where it stands and ends,
+# so that a new worker goes on without the company it was stuck on. Shorter than a job's lease; 0 switches it off.
+FREEZE_SECONDS = float(os.environ.get("RESEARCH_WORKER_FREEZE_SECONDS", "180"))
 _LAST_SCAN_AT: str | None = None
 _SCAN_CONN: Any = None                       # one client for every scan, dropped after a failure
 _LAST_SCAN_OK: float | None = None           # time.monotonic() of the last scan that got an answer
@@ -182,6 +187,18 @@ async def _hand_back_active_job() -> None:
         logger.exception("Research job %s could not be handed back", job.job_id)
 
 
+def _end_if_frozen(stop: threading.Event) -> None:
+    """Keep putting off the end of the process. The countdown is not a Python thread, so a frozen one cannot stop it."""
+    try:
+        while not stop.is_set():
+            faulthandler.dump_traceback_later(FREEZE_SECONDS, exit=True)
+            stop.wait(min(10.0, FREEZE_SECONDS / 4))
+    except (OSError, RuntimeError, ValueError):       # no real stderr to write to
+        logger.warning("the worker cannot watch itself for freezing")
+    finally:
+        faulthandler.cancel_dump_traceback_later()
+
+
 @asynccontextmanager
 async def _lifespan(_: FastAPI):
     global _STARTED, _LAST_SCAN_OK, _LAST_SCHEDULER_OK
@@ -189,6 +206,10 @@ async def _lifespan(_: FastAPI):
     _LAST_SCAN_OK = _LAST_SCHEDULER_OK = None
     _STARTED = True
     task = asyncio.create_task(_worker_loop())
+    awake = threading.Event()
+    guard = threading.Thread(target=_end_if_frozen, args=(awake,), name="freeze-guard", daemon=True)
+    if WORKER_ENABLED and FREEZE_SECONDS > 0:
+        guard.start()
     try:
         yield
     finally:
@@ -197,6 +218,9 @@ async def _lifespan(_: FastAPI):
         if not done:
             await _hand_back_active_job()
         await task
+        awake.set()
+        if guard.ident:
+            guard.join(5)
         _STARTED = False
 
 
